@@ -146,6 +146,7 @@ interface TavernConfig {
   enablePostHistoryInjection: boolean;
   statelessPerTurn?: boolean;
   directorMode?: boolean;
+  directorSubagentType?: 'self' | 'story-writer';
   uiScale?: number;
   proseFontSize?: number;
   proseLineHeight?: number;
@@ -1246,7 +1247,9 @@ export function AppView() {
                 placeholder={
                   canMessage
                     ? data.config.directorMode
-                      ? '导演模式（左侧请选 story-director）：每轮自动派发干净子体落笔…（Enter 发送）'
+                      ? data.config.directorSubagentType === 'story-writer'
+                        ? '导演模式（Legacy story-writer · 4x）：每轮自动派发子体落笔…（Enter 发送）'
+                        : '导演模式（内置 self · 1x 费率）：每轮自动派发干净子体落笔…（Enter 发送）'
                       : data.config.statelessPerTurn
                         ? '无状态单轮模式：每句自动新开干净上下文全量重拼…（Enter 发送）'
                         : '在此直接输入你的行动或对话…（Enter 发送，Shift+Enter 换行）'
@@ -2653,12 +2656,40 @@ export function AppView() {
                 <strong>运行架构（单窗口导演模式）</strong>
                 <div className="row">
                   <div>
-                    <div>单窗口导演模式（已启用 · 配合左侧 <code>story-director</code>）</div>
+                    <div>单窗口导演模式（已启用 · 推荐默认 Agent + <code>/rp</code>）</div>
                     <div className="muted">
-                      主窗口零注入、不刷屏左侧列表；每轮自动派发全新 <code>story-writer</code> 子智能体全量重拼上下文落笔，写完立即销毁。
+                      主窗口零注入、不刷屏左侧列表；每轮自动派发全新子智能体全量重拼上下文落笔，写完立即销毁。
                     </div>
                   </div>
-                  <span className="mem-badge full" style={{ flexShrink: 0 }}>默认启用</span>
+                  <span className="mem-badge full" style={{ flexShrink: 0 }}>
+                    {data.config.directorSubagentType === 'story-writer' ? 'Legacy 4x' : '1x 标准费率'}
+                  </span>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写作子智能体类型</div>
+                    <div className="muted">
+                      AGY 1.5.17+ 对插件自定义 Agent 计 4 倍额度；默认使用内置 <code>self</code> 保持 1x 费率，同时保留旧版 <code>story-writer</code> 供随时回切。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 180, flexShrink: 0 }}
+                    value={data.config.directorSubagentType ?? 'self'}
+                    onChange={(e) => {
+                      const nextType = e.target.value === 'story-writer' ? 'story-writer' : 'self';
+                      callTool('story_app_save_config', { directorSubagentType: nextType }).then(() =>
+                        setStatusMsg(
+                          nextType === 'self'
+                            ? '已切换为内置 self 子智能体（1x 标准费率）'
+                            : '已切换为旧版 story-writer 插件子智能体（AGY 1.5.17+ 计 4x 费率）',
+                        ),
+                      );
+                    }}
+                  >
+                    <option value="self">内置 self（推荐 · 1x 费率）</option>
+                    <option value="story-writer">插件 story-writer（Legacy · 4x）</option>
+                  </select>
                 </div>
               </div>
             </>

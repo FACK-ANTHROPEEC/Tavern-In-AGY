@@ -2,8 +2,13 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.2**（已推送 GitHub 并更新 `v0.8.2` 标签），全量 12 套件 / 68 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.3**（已推送 GitHub 并打 `v0.8.3` 标签），全量 12 套件 / 69 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
+  - **v0.8.3 · AGY 1.5.17+ 1x 标准费率适配（内置 `self` 子智能体默认路由 + Legacy 保留）**：
+    - `types.ts` / `mcp-server.ts` 新增 `directorSubagentType?: 'self' | 'story-writer'`（默认 `'self'`），避免 AGY 1.5.17+ 对插件自定义 Agent 的 4 倍额度扣减；
+    - `hook-pre-invocation.ts` 与 `plugin/skills/rp/SKILL.md` 默认派发内置 `TypeName="self"`，并按配置支持随时回切 `story-writer`；
+    - `prompt-assembler.ts` 将写作提交契约、免 `read_file` 读 schema 文件提示与反编程助手/全局规则串台约束合并进 `[Story Panel Delivery]`；
+    - `App.tsx` 在「设置 → 运行架构」新增 `self (1x)` / `story-writer (Legacy 4x)` 切换下拉框；完整保留 `story-writer.md` / `story-director.md` 并在 description 标注 `[Legacy · 4x]`；同步更新 `README.md` 与 `tests/director-hooks-and-sandbox.test.ts`。
   - **v0.8.2 P0/P1 五项严审修复 + 沙箱世界书按需零截断拉取**：
     - `hook-pre-invocation.ts`：严格校验 `isSidePanePlaceholder` 才允许提升 `stagedSidePaneInput`，孤立/过期的侧栏占位符直接拦截返回 `{}` 绝不当作正文输入（P0-3），主窗口直接输入及 `/rp` 绑定时清理残留暂存；
     - `sandbox-shim.ts` & `mcp-server.ts`：世界书改为 `story_app_get_worldbook` 按需零截断拉取；`getWorldbook` 失败/超时（12s）改为 `reject`；`replaceWorldbook` 校验数组、已加载缓存与非空保护（服务端同步拒绝无 `allowEmpty` 的空覆盖，根治 P0-1/P0-2）；
@@ -34,7 +39,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm test` **12 套件 / 68 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **12 套件 / 69 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：

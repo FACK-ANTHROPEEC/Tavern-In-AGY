@@ -206,7 +206,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                '[Story Director · OOC] The user is asking to open the side-pane story reader. Call call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_open_panel", Arguments={}) directly. Do NOT dispatch story-writer.',
+                '[Story Director · OOC] The user is asking to open the side-pane story reader. Call call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_open_panel", Arguments={}) directly. Do NOT dispatch a writer subagent.',
             },
           },
         ],
@@ -244,12 +244,13 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
+    const writerType = config.directorSubagentType === 'story-writer' ? 'story-writer' : 'self';
     return {
       injectSteps: [
         {
           systemMessage: {
             systemMessage:
-              '[Story Director · Turn Router] Delegate this story turn to `story-writer` via invoke_subagent(TypeName="story-writer", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.',
+              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt="开始，本轮所有输出内容均通过调用 story_commit_turn 完整包裹并提交至侧边栏。"), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
           },
         },
       ],

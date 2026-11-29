@@ -62,23 +62,26 @@ describe('Director Mode multi-agent hook lifecycle', () => {
       expect(oocOpen.injectSteps?.[0].systemMessage.systemMessage).toContain('story_open_panel');
       expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
 
-      // 2. User sends "继续" -> Director PreInvocation dispatches story-writer
+      // 2. User sends "继续" -> Director PreInvocation dispatches built-in `self` (1x quota) by default
       const dirPre1 = handlePreInvocation(
         { conversationId: 'director-conv', lastUserInput: '继续', invocationNum: 1 },
         storage,
       );
       expect(dirPre1.injectSteps?.length).toBe(1);
       expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain('[Story Director · Turn Router]');
+      expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="self"');
       expect(storage.getSession('default').directorTurnState).toBe('dispatched');
       expect(storage.getSession('default').pendingDirectorInput).toBe('继续');
 
-      // 3. story-writer subagent spawns -> SessionStart consumes pendingDirectorInput, injects [Current Turn User Input], and marks isWriterSubagent
+      // 3. writer subagent spawns -> SessionStart consumes pendingDirectorInput, injects [Current Turn User Input] + writer protocol, and marks isWriterSubagent
       const writerStart = handleSessionStart({ conversationId: 'writer-conv-1' }, storage);
       expect((writerStart.injectSteps?.length ?? 0)).toBeGreaterThan(0);
       const writerInjectedText = (writerStart.injectSteps ?? [])
         .map((s) => s.systemMessage.systemMessage)
         .join('\n');
       expect(writerInjectedText).toContain('[Current Turn User Input]');
+      expect(writerInjectedText).toContain('[Story Panel Delivery]');
+      expect(writerInjectedText).toContain('当前处于纯净互动小说创作模式');
       expect(writerInjectedText).toContain('继续');
       expect(storage.getSession('writer-conv-1').isWriterSubagent).toBe(true);
       expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
@@ -608,5 +611,49 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(TH.substitudeMacros('{{lastMessageId}}')).toBe('3');
     expect(seenTurn3InEvent).toBe('Turn 3 prose');
     expect(TH.getChatMessages(-1)[0].message).toBe('Turn 3 prose');
+  });
+
+  it('supports switching directorSubagentType between built-in self (1x) and legacy story-writer', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-director-subagent-type-'));
+    try {
+      const storage = new TavernStorage(tmpDir);
+      storage.saveCard({
+        id: 'card-1',
+        name: 'Shizi',
+        description: 'Maid',
+        personality: 'Warm',
+        scenario: 'Study',
+        firstMessage: 'Hello.',
+        messageExample: '',
+        systemPrompt: '',
+        postHistoryInstructions: '',
+        creatorNotes: '',
+        tags: [],
+        importedAt: new Date().toISOString(),
+      });
+      storage.saveConfig({
+        enabled: true,
+        directorMode: true,
+        directorSubagentType: 'story-writer',
+        activeCardId: 'card-1',
+      });
+
+      handlePreInvocation({ conversationId: 'dir-legacy', lastUserInput: '/rp', invocationNum: 1 }, storage);
+      const legacyDispatch = handlePreInvocation(
+        { conversationId: 'dir-legacy', lastUserInput: '推门进入书房', invocationNum: 2 },
+        storage,
+      );
+      expect(legacyDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
+
+      // Switch back to 1x built-in self
+      storage.saveConfig({ directorSubagentType: 'self' });
+      const selfDispatch = handlePreInvocation(
+        { conversationId: 'dir-legacy', lastUserInput: '坐下喝茶', invocationNum: 3 },
+        storage,
+      );
+      expect(selfDispatch.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="self"');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

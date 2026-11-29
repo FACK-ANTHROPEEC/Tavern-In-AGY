@@ -1,6 +1,6 @@
 ---
 name: story-writer
-description: "纯净互动小说写作模式：自动读取侧边栏当前激活的角色卡、风格预设与世界书，并实时驱动状态栏与 JSONL 剧情楼层。"
+description: "[Legacy · AGY 1.5.17+ 计 4x 费率，日常推荐使用默认 Agent + /rp（内置 self 为 1x）] 纯净互动小说写作模式：自动读取侧边栏当前激活的角色卡、风格预设与世界书，并实时驱动状态栏与 JSONL 剧情楼层。"
 ---
 
 # Story Writer (`story-writer`)

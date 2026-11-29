@@ -341,7 +341,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
 const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.2',
+  version: '0.8.3',
 });
 
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
@@ -1448,6 +1448,7 @@ server.registerTool(
       enablePostHistoryInjection: z.boolean().optional(),
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
+      directorSubagentType: z.enum(['self', 'story-writer']).optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
       proseLineHeight: z.number().min(1.4).max(2.2).optional(),
