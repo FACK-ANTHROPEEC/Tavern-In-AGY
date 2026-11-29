@@ -14,7 +14,12 @@ import {
   type PositionedPromptBlock,
 } from './preset-parser.js';
 import { scanLorebooks } from './lorebook-engine.js';
-import { applyMvuUpdates, extractInitVarFromLorebooks } from './mvu-engine.js';
+import {
+  applyMvuUpdates,
+  extractInitVarFromLorebooks,
+  extractInitVarFromText,
+  mergeInitVarDefaults,
+} from './mvu-engine.js';
 import { renderEjsTemplate } from './ejs-engine.js';
 import { buildMemoryPromptInstruction } from './memory-engine.js';
 import { resolveStoryKey } from './story-log.js';
@@ -151,16 +156,26 @@ export function assembleSessionStart(params: {
   const greetingIdx = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), rawGreetingIdx));
   const selectedGreeting = allGreetings[greetingIdx] || card.firstMessage;
 
-  // Initialize MVU stat_data from [initvar] + selected opening's <update> patch if session.statData is empty
+  // Initialize or backfill MVU stat_data from lorebook [initvar] + selected opening <initvar> / <update>
   let statData: Record<string, unknown> = { ...(session.statData ?? {}) };
   let initializedMvu = false;
-  if (Object.keys(statData).length === 0) {
-    const initVar = extractInitVarFromLorebooks(allBooks, userName, card.name);
-    if (initVar) {
+  const initFromBooks = extractInitVarFromLorebooks(allBooks, userName, card.name);
+  const initFromGreeting = selectedGreeting
+    ? extractInitVarFromText(selectedGreeting, userName, card.name)
+    : null;
+  const baseInit =
+    initFromBooks && initFromGreeting
+      ? mergeInitVarDefaults(initFromBooks, initFromGreeting)
+      : (initFromBooks ?? initFromGreeting);
+  if (baseInit) {
+    if (Object.keys(statData).length === 0) {
       statData =
         selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)
-          ? applyMvuUpdates(initVar, selectedGreeting, { userName, charName: card.name }).statData
-          : initVar;
+          ? applyMvuUpdates(baseInit, selectedGreeting, { userName, charName: card.name }).statData
+          : baseInit;
+      initializedMvu = true;
+    } else if (Object.keys(baseInit).some((k) => !(k in statData))) {
+      statData = mergeInitVarDefaults(baseInit, statData);
       initializedMvu = true;
     }
   }

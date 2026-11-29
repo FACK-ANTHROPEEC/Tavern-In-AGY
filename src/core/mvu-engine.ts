@@ -352,6 +352,63 @@ export function extractInitVarFromLorebooks(
   return foundAny ? merged : null;
 }
 
+/**
+ * Extracts and deep-merges initial MVU `stat_data` from `<initvar>...</initvar>` tags
+ * embedded inside opening greetings (`firstMessage` / `alternateGreetings`) or card text.
+ * Supports both JSON and YAML payloads and unwraps accidental double-nested `stat_data`.
+ */
+export function extractInitVarFromText(
+  text: string,
+  userName = 'User',
+  charName?: string,
+): Record<string, unknown> | null {
+  if (!text || !/<initvar>/i.test(text)) return null;
+  const merged: Record<string, unknown> = {};
+  let foundAny = false;
+  const tagRe = /<initvar>([\s\S]*?)<\/initvar>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = tagRe.exec(text)) !== null) {
+    let raw = match[1]
+      .trim()
+      .replace(/^```(?:jsonc?|yaml)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .replace(/<user>/gi, userName)
+      .replace(/\{\{user\}\}/gi, userName);
+    if (charName) {
+      raw = raw.replace(/<char>/gi, charName).replace(/\{\{char\}\}/gi, charName);
+    }
+    let parsed = tryParseJsonObject(raw) ?? tryParseYamlObject(raw);
+    if (parsed) {
+      const keys = Object.keys(parsed);
+      if (
+        keys.length === 1 &&
+        keys[0] === 'stat_data' &&
+        parsed.stat_data &&
+        typeof parsed.stat_data === 'object' &&
+        !Array.isArray(parsed.stat_data)
+      ) {
+        parsed = parsed.stat_data as Record<string, unknown>;
+      }
+      deepMergeObjects(merged, parsed);
+      foundAny = true;
+    }
+  }
+  return foundAny ? merged : null;
+}
+
+/**
+ * Non-destructively backfills missing initial MVU keys from `baseInit` into `current`
+ * while preserving all existing runtime updates in `current`.
+ */
+export function mergeInitVarDefaults(
+  baseInit: Record<string, unknown>,
+  current: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged = cloneDeep(baseInit);
+  deepMergeObjects(merged, current);
+  return merged;
+}
+
 interface JsonPatchOp {
   op: 'replace' | 'add' | 'remove';
   path: string;

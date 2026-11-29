@@ -308,6 +308,10 @@ export function sanitizeStaticHtml(html: string): string {
   return html
     .replace(/<(script|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<(script|iframe|object|embed)\b[^>]*\/?>/gi, '')
+    .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (full, css: string) => {
+      if (/@import|javascript:|expression\s*\(/i.test(css)) return '';
+      return full;
+    })
     .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/(?:href|src|xlink:href|formaction|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
       const val = d ?? s ?? u ?? '';
@@ -324,15 +328,58 @@ export function sanitizeStaticHtml(html: string): string {
     .replace(/javascript:/gi, '');
 }
 
-function needsSandboxWidget(html: string): boolean {
-  return (
+/**
+ * Returns true when an HTML fragment only contains tiny, scoped, script-free `<style>` tags
+ * (e.g. inline dialogue decorators like `<style>.hhz-dialogue q{...}</style><div class="hhz-dialogue">...</div>`)
+ * so it can render natively inline instead of swallowing surrounding narrative prose into an iframe widget.
+ */
+function isLightweightInlineStyleOnly(html: string): boolean {
+  if (
     /<!doctype\s+html/i.test(html) ||
     /<html\b/i.test(html) ||
     /<script\b/i.test(html) ||
-    /<style\b/i.test(html) ||
     /<(?:iframe|object|embed)\b/i.test(html) ||
     /[\s/]+on[a-z]+\s*=/i.test(html)
-  );
+  ) {
+    return false;
+  }
+  const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi);
+  if (!styleBlocks || styleBlocks.length === 0) return false;
+  for (const block of styleBlocks) {
+    if (block.length > 350) return false;
+    const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
+    if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
+    // Reject global page-level selectors that could leak into the host reader UI
+    if (/(?:^|[,}\s])(?:html|body|:root|\*)(?=[\s{,:>+~])/i.test(inner)) return false;
+  }
+  // Only inline-render when the lightweight <style> block is actually interleaved with
+  // trailing narrative prose paragraphs; standalone/trailing styled cards still stay isolated widgets.
+  const paras = html.split(/\n{2,}/).map((p) => p.trim()).filter(Boolean);
+  let seenStylePara = false;
+  for (const para of paras) {
+    if (/<style\b/i.test(para)) {
+      seenStylePara = true;
+    } else if (seenStylePara && !/<(?:!doctype|html|style|script|div|section|aside|article|table|nav|header|footer|blockquote)\b/i.test(para)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function needsSandboxWidget(html: string): boolean {
+  if (
+    /<!doctype\s+html/i.test(html) ||
+    /<html\b/i.test(html) ||
+    /<script\b/i.test(html) ||
+    /<(?:iframe|object|embed)\b/i.test(html) ||
+    /[\s/]+on[a-z]+\s*=/i.test(html)
+  ) {
+    return true;
+  }
+  if (/<style\b/i.test(html)) {
+    return !isLightweightInlineStyleOnly(html);
+  }
+  return false;
 }
 
 function extractHtmlTitle(html: string): string | undefined {
@@ -455,9 +502,37 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
     segments.push({ kind: 'widget', html: chunk, title: extractHtmlTitle(chunk) });
     return;
   }
-  // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>
-  if (/<(div|section|blockquote|table|aside|article|figure|hr)\b/i.test(chunk)) {
-    segments.push({ kind: 'html', html: sanitizeStaticHtml(chunk) });
+  // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>,
+  // split on blank lines (preserving multi-line open HTML containers) so surrounding plain prose
+  // paragraphs stay `kind: 'text'` and keep Warm Ink Serif Markdown rendering.
+  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk)) {
+    const rawParas = chunk.split(/\n{2,}/);
+    const mergedParas: string[] = [];
+    for (const p of rawParas) {
+      const trimmed = p.trim();
+      if (!trimmed) continue;
+      if (mergedParas.length > 0 && hasUnclosedContainerTag(mergedParas[mergedParas.length - 1])) {
+        mergedParas[mergedParas.length - 1] += `\n\n${trimmed}`;
+      } else {
+        mergedParas.push(trimmed);
+      }
+    }
+    let textBuf: string[] = [];
+    const flushText = () => {
+      if (textBuf.length > 0) {
+        segments.push({ kind: 'text', content: textBuf.join('\n\n') });
+        textBuf = [];
+      }
+    };
+    for (const para of mergedParas) {
+      if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(para)) {
+        flushText();
+        segments.push({ kind: 'html', html: sanitizeStaticHtml(para) });
+      } else {
+        textBuf.push(para);
+      }
+    }
+    flushText();
     return;
   }
   segments.push({ kind: 'text', content: chunk });

@@ -9,7 +9,12 @@ import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-pars
 import { parsePresetJson } from '../core/preset-parser.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import { applyMvuUpdates, extractInitVarFromLorebooks } from '../core/mvu-engine.js';
+import {
+  applyMvuUpdates,
+  extractInitVarFromLorebooks,
+  extractInitVarFromText,
+  mergeInitVarDefaults,
+} from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { createDefaultState, type CharacterCard, type Lorebook, type TavernConfig } from '../core/types.js';
 
@@ -129,17 +134,32 @@ function isHtmlBeautifyRegex(replaceString: string): boolean {
   return /<!doctype|<html|<style|<div|<script/i.test(replaceString);
 }
 
+function resolveCardBaseInitVar(
+  card: CharacterCard,
+  userName: string,
+  greetingIndex = 0,
+  extraLorebooks: Lorebook[] = [],
+): { base: Record<string, unknown>; selectedGreeting: string } {
+  const books = [...(card.embeddedLorebook ? [card.embeddedLorebook] : []), ...extraLorebooks];
+  const fromBooks = extractInitVarFromLorebooks(books, userName, card.name);
+  const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+  const clamped = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), greetingIndex));
+  const selectedGreeting = allGreetings[clamped] ?? '';
+  const fromGreeting = selectedGreeting ? extractInitVarFromText(selectedGreeting, userName, card.name) : null;
+  const base =
+    fromBooks && fromGreeting
+      ? mergeInitVarDefaults(fromBooks, fromGreeting)
+      : (fromBooks ?? fromGreeting ?? {});
+  return { base, selectedGreeting };
+}
+
 function initCardMvuIfEmpty(
   card: CharacterCard,
   userName: string,
   greetingIndex = 0,
   extraLorebooks: Lorebook[] = [],
 ): Record<string, unknown> {
-  const books = [...(card.embeddedLorebook ? [card.embeddedLorebook] : []), ...extraLorebooks];
-  const base = extractInitVarFromLorebooks(books, userName, card.name) ?? {};
-  const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-  const clamped = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), greetingIndex));
-  const selectedGreeting = allGreetings[clamped] ?? '';
+  const { base, selectedGreeting } = resolveCardBaseInitVar(card, userName, greetingIndex, extraLorebooks);
   if (selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)) {
     return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
   }
@@ -160,6 +180,19 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
 
   if (lastTurnWithStat?.statData) {
     session.statData = lastTurnWithStat.statData;
+    if (config.activeCardId) {
+      const card = storage.getCard(config.activeCardId);
+      if (card) {
+        const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+        const activeLorebooks = (config.activeLorebookIds ?? [])
+          .map((id) => storage.getLorebook(id))
+          .filter((b): b is Lorebook => b !== null);
+        const { base } = resolveCardBaseInitVar(card, config.userName || 'User', greetingIdx, activeLorebooks);
+        if (Object.keys(base).some((k) => !(k in (session.statData ?? {})))) {
+          session.statData = mergeInitVarDefaults(base, session.statData ?? {});
+        }
+      }
+    }
   } else if (config.activeCardId) {
     const card = storage.getCard(config.activeCardId);
     const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
@@ -330,7 +363,20 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     })),
     snapshots,
     sessionState: session.state,
-    statData: session.statData ?? {},
+    statData: (() => {
+      let currentStat = session.statData ?? {};
+      if (activeCardObj) {
+        const storyKey = getActiveStoryKey(config);
+        const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+        const { base } = resolveCardBaseInitVar(activeCardObj, config.userName || 'User', greetingIdx, lorebooks);
+        if (Object.keys(base).some((k) => !(k in currentStat))) {
+          currentStat = mergeInitVarDefaults(base, currentStat);
+          session.statData = currentStat;
+          storage.saveSession(session);
+        }
+      }
+      return currentStat;
+    })(),
     latestOptions: session.latestOptions,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,

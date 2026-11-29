@@ -980,6 +980,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getCharData,
   };
   const SillyTavern = {
+    name1: USER,
+    name2: CHAR,
+    characterId: 0,
+    groupId: null,
+    chatId: 'default',
+    onlineStatus: 'connected',
+    isSendPress: false,
+    getCurrentChatId: function(){ return 'default'; },
+    get characters(){ return [getCharData()]; },
+    get chat(){ return CHAT; },
+    get chatMetadata(){ return { variables: getVariables() }; },
     getContext: function(){
       return {
         name1: USER,
@@ -988,6 +999,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         groupId: null,
         chatId: 'default',
         onlineStatus: 'connected',
+        isSendPress: false,
         getCurrentChatId: function(){ return 'default'; },
         characters: [getCharData()],
         chat: CHAT,

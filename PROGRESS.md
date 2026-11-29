@@ -8,7 +8,8 @@
     - `types.ts` / `mcp-server.ts` 新增 `directorSubagentType?: 'self' | 'story-writer'`（默认 `'self'`），避免 AGY 1.5.17+ 对插件自定义 Agent 的 4 倍额度扣减；
     - `hook-pre-invocation.ts` 与 `plugin/skills/rp/SKILL.md` 默认派发内置 `TypeName="self"`，并按配置支持随时回切 `story-writer`；
     - `prompt-assembler.ts` 将写作提交契约、免 `read_file` 读 schema 文件提示与反编程助手/全局规则串台约束合并进 `[Story Panel Delivery]`；
-    - `App.tsx` 在「设置 → 运行架构」新增 `self (1x)` / `story-writer (Legacy 4x)` 切换下拉框；完整保留 `story-writer.md` / `story-director.md` 并在 description 标注 `[Legacy · 4x]`；同步更新 `README.md` 与 `tests/director-hooks-and-sandbox.test.ts`。
+    - `App.tsx` 在「设置 → 运行架构」新增 `self (1x)` / `story-writer (Legacy 4x)` 切换下拉框；完整保留 `story-writer.md` / `story-director.md` 并在 description 标注 `[Legacy · 4x]`；同步更新 `README.md` 与 `tests/director-hooks-and-sandbox.test.ts`；
+    - 社区卡三大通用兼容修复：`regex-engine.ts` 修复正文内轻量 `<style>` 装饰块吞噬后续正文进 iframe 的格式突变；`mvu-engine.ts`/`prompt-assembler.ts`/`mcp-server.ts` 支持解析开场白内 `<initvar>` 并无损补全缺失初始字段；`sandbox-shim.ts` 在 `window.SillyTavern` 顶层暴露 `getCurrentChatId`/`characters`/`characterId`/`isSendPress`。
   - **v0.8.2 P0/P1 五项严审修复 + 沙箱世界书按需零截断拉取**：
     - `hook-pre-invocation.ts`：严格校验 `isSidePanePlaceholder` 才允许提升 `stagedSidePaneInput`，孤立/过期的侧栏占位符直接拦截返回 `{}` 绝不当作正文输入（P0-3），主窗口直接输入及 `/rp` 绑定时清理残留暂存；
     - `sandbox-shim.ts` & `mcp-server.ts`：世界书改为 `story_app_get_worldbook` 按需零截断拉取；`getWorldbook` 失败/超时（12s）改为 `reject`；`replaceWorldbook` 校验数组、已加载缓存与非空保护（服务端同步拒绝无 `allowEmpty` 的空覆盖，根治 P0-1/P0-2）；
