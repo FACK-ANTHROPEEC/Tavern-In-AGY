@@ -349,8 +349,18 @@ function isLightweightInlineStyleOnly(html: string): boolean {
     if (block.length > 350) return false;
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
     if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
-    // Reject global page-level selectors that could leak into the host reader UI
-    if (/(?:^|[,}\s])(?:html|body|:root|\*)(?=[\s{,:>+~])/i.test(inner)) return false;
+    // Reject global page-level or bare element selectors that could leak into the host reader UI
+    const strippedCss = inner.replace(/\/\*[\s\S]*?\*\//g, '');
+    const selectorRe = /(?:^|\})\s*([^{}@]+)\{/g;
+    let selMatch: RegExpExecArray | null;
+    while ((selMatch = selectorRe.exec(strippedCss)) !== null) {
+      const selectors = selMatch[1].split(',').map((s) => s.trim()).filter(Boolean);
+      for (const sel of selectors) {
+        if (/(?:^|[\s>+~])(?:html|body|:root|\*)(?=[\s.:#[>+~]|$)/i.test(sel)) return false;
+        // Every top-level selector must be scoped with a class (`.foo`) or id (`#foo`)
+        if (!/[.#][a-zA-Z_-]/.test(sel)) return false;
+      }
+    }
   }
   // Only inline-render when the lightweight <style> block is actually interleaved with
   // trailing narrative prose paragraphs; standalone/trailing styled cards still stay isolated widgets.
@@ -393,7 +403,7 @@ function extractHtmlTitle(html: string): string | undefined {
 }
 
 function hasUnclosedContainerTag(fragment: string): boolean {
-  const tags = ['div', 'section', 'article', 'aside', 'blockquote'];
+  const tags = ['div', 'section', 'article', 'aside', 'blockquote', 'style', 'table'];
   for (const tag of tags) {
     const opens = (fragment.match(new RegExp(`<${tag}\\b[^>]*>`, 'gi')) ?? []).length;
     const closes = (fragment.match(new RegExp(`<\\/${tag}>`, 'gi')) ?? []).length;

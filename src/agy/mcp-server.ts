@@ -363,20 +363,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     })),
     snapshots,
     sessionState: session.state,
-    statData: (() => {
-      let currentStat = session.statData ?? {};
-      if (activeCardObj) {
-        const storyKey = getActiveStoryKey(config);
-        const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-        const { base } = resolveCardBaseInitVar(activeCardObj, config.userName || 'User', greetingIdx, lorebooks);
-        if (Object.keys(base).some((k) => !(k in currentStat))) {
-          currentStat = mergeInitVarDefaults(base, currentStat);
-          session.statData = currentStat;
-          storage.saveSession(session);
-        }
-      }
-      return currentStat;
-    })(),
+    statData: session.statData ?? {},
     latestOptions: session.latestOptions,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,

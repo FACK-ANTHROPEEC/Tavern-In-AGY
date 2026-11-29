@@ -156,26 +156,23 @@ export function assembleSessionStart(params: {
   const greetingIdx = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), rawGreetingIdx));
   const selectedGreeting = allGreetings[greetingIdx] || card.firstMessage;
 
-  // Initialize or backfill MVU stat_data from lorebook [initvar] + selected opening <initvar> / <update>
+  // Initialize MVU stat_data from lorebook [initvar] + selected opening <initvar> / <update> when empty
   let statData: Record<string, unknown> = { ...(session.statData ?? {}) };
   let initializedMvu = false;
-  const initFromBooks = extractInitVarFromLorebooks(allBooks, userName, card.name);
-  const initFromGreeting = selectedGreeting
-    ? extractInitVarFromText(selectedGreeting, userName, card.name)
-    : null;
-  const baseInit =
-    initFromBooks && initFromGreeting
-      ? mergeInitVarDefaults(initFromBooks, initFromGreeting)
-      : (initFromBooks ?? initFromGreeting);
-  if (baseInit) {
-    if (Object.keys(statData).length === 0) {
+  if (Object.keys(statData).length === 0) {
+    const initFromBooks = extractInitVarFromLorebooks(allBooks, userName, card.name);
+    const initFromGreeting = selectedGreeting
+      ? extractInitVarFromText(selectedGreeting, userName, card.name)
+      : null;
+    const baseInit =
+      initFromBooks && initFromGreeting
+        ? mergeInitVarDefaults(initFromBooks, initFromGreeting)
+        : (initFromBooks ?? initFromGreeting);
+    if (baseInit) {
       statData =
         selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)
           ? applyMvuUpdates(baseInit, selectedGreeting, { userName, charName: card.name }).statData
           : baseInit;
-      initializedMvu = true;
-    } else if (Object.keys(baseInit).some((k) => !(k in statData))) {
-      statData = mergeInitVarDefaults(baseInit, statData);
       initializedMvu = true;
     }
   }
