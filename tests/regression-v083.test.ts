@@ -222,6 +222,52 @@ describe('v0.8.3 regression · B batch (MVU double-apply + fork)', () => {
     }
   });
 
+  it('#1 fresh <update> in a switched slot/card applies via fallback instead of locking permanently', () => {
+    const oldCommitText = '旧周目。<update>_.add("好感度", 5)</update>';
+    const newSlotText = '新周目剧情。<update>_.add("好感度", 8)</update>';
+    const { tmpDir, storage, transcriptPath } = makeHookFixture(newSlotText);
+    try {
+      storage.saveConfig({ activeChatSlots: { [TEST_CARD.id]: 'slot-2' } });
+      seedSession(storage, {
+        statData: { 好感度: 10 },
+        lastCommittedMvuSignature: `${TEST_CARD.id}#default|${computeMvuBlockSignature(oldCommitText)}`,
+        sessionStartCardId: TEST_CARD.id,
+      });
+
+      handlePreInvocation(
+        { conversationId: 'default', lastUserInput: '继续', transcriptPath, invocationNum: 1 },
+        storage,
+      );
+
+      const saved = storage.getSession('default');
+      expect(saved.statData).toEqual({ 好感度: 18 });
+      expect(saved.lastCommittedMvuSignature).toBeUndefined();
+
+      // Even if a subsequent card switch had an empty-block commit signature (`OLD-CARD#default|`),
+      // fallback on the active card must still apply.
+      const thirdText = '第三轮。<update>_.add("好感度", 2)</update>';
+      fs.writeFileSync(
+        transcriptPath,
+        `${JSON.stringify({ type: 'USER_INPUT', step_index: 3, created_at: '2026-12-01T10:02:00Z', text: '再继续' })}\n${JSON.stringify({ type: 'MODEL_OUTPUT', step_index: 4, created_at: '2026-12-01T10:02:05Z', text: thirdText })}\n`,
+        'utf8',
+      );
+      seedSession(storage, {
+        statData: { 好感度: 18 },
+        lastCommittedMvuSignature: 'OLD-CARD#default|',
+        sessionStartCardId: TEST_CARD.id,
+      });
+
+      handlePreInvocation(
+        { conversationId: 'default', lastUserInput: '再继续', transcriptPath, invocationNum: 1 },
+        storage,
+      );
+
+      expect(storage.getSession('default').statData).toEqual({ 好感度: 20 });
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
   it('#1 the very first turn after a card switch is skipped via sessionStartCardId mismatch', () => {
     const aiText = '她笑了。<update>_.add("好感度", 5)</update>';
     const { tmpDir, storage, transcriptPath } = makeHookFixture(aiText);
