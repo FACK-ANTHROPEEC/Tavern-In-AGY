@@ -2,8 +2,17 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.3**（已推送 GitHub 并打 `v0.8.3` 标签），全量 12 套件 / 69 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.4-dev**（仅本地提交，未推送 GitHub），全量 14 套件 / 95 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
+  - **v0.8.4 · 9 项审计 bug 修复 + 3 道状态作用域防护**：
+    - **MVU 重复应用（P0）**：`mvu-engine.ts` 新增 `computeMvuBlockSignature()`（纯 JS FNV-1a，不引入 `node:crypto` 以保持浏览器可打包），只对 `<update>` 块签名；`mcp-server.ts` 在 `story_commit_turn` 记录 `${cardId}#${slotId}|${sig}`，`hook-pre-invocation.ts` 比对后跳过，根治每轮 `_.add` / `_.insert` 重复累加；
+    - **跨卡/跨周目隔离**：新增 `scopeSwitched`（`sessionStartCardId` 不匹配即跳过）与 `tailFromOtherScope`（最后一次提交的作用域不是当前作用域即跳过），确保 transcript 尾部属于上一张卡/上一周目时绝不写入当前 statData；签名作用域含 slot，模板化 MVU 卡的相同 payload 不会互相误吞；
+    - **世界书槽位与重复注入**：`assembleSessionStart` 新增返回 `triggeredLorebookKeys`，`hook-pre-invocation.ts` fallback 分支补传 `recentTurnTexts: scanMessages`，两个 hook 均写回 `session.injectedLorebookTurns`——关键词词条回到正确 ST 槽位，且与紧随的 PreInvocation 不再重复；
+    - **fork 误删**：两个 hook 改为 `peekPendingFork()` 校验 cardId 后再 `consume`，不匹配的 `pending-fork.json` 原样保留；
+    - **UI 假成功**：`App.tsx` 写作子智能体下拉框由不存在的 `story_app_save_config` 改为 `story_app_update_config`，并把 `.then()` 换成 `await` + 真检查返回值；
+    - **内联 widget 卡数据**：`FloorRenderer.tsx` 补齐 `charData` / `customExtensions` 透传，bootstrap 仅对 activeCard 下发 `charData`（`customExtensions` 走 `story_app_get_card_frontend`，避免 base64 立绘撑爆载荷）；
+    - **其余**：`macro-engine.ts` `{{date}}`/`{{isodate}}` 改本地日历日（原 UTC 跨日差一天）；`mvu-engine.ts` JSON Patch 数组 `add` 拒绝负索引；`text-ranges.ts` `mergeSpans` 先过滤再短路并给 `blankSpans` 加长度防御；`story-log.ts` `listSlots` 只列真实存在的存档、`mcp-server.ts` 拒绝未知 slotId 且 bootstrap 的 `activeChatSlot` 加存在性回退；
+    - 新增 `tests/regression-v083.test.ts`（16 用例，全部锁上述行为）。
   - **v0.8.3 · AGY 1.5.17+ 1x 标准费率适配（内置 `self` 子智能体默认路由 + Legacy 保留）**：
     - `types.ts` / `mcp-server.ts` 新增 `directorSubagentType?: 'self' | 'story-writer'`（默认 `'self'`），避免 AGY 1.5.17+ 对插件自定义 Agent 的 4 倍额度扣减；
     - `hook-pre-invocation.ts` 与 `plugin/skills/rp/SKILL.md` 默认派发内置 `TypeName="self"`，并按配置支持随时回切 `story-writer`；
@@ -40,7 +49,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **12 套件 / 69 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **14 套件 / 95 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：

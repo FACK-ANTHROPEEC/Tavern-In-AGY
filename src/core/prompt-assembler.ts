@@ -122,6 +122,12 @@ export interface SessionStartBundle {
     constantLorebookCount: number;
     initializedMvu: boolean;
   };
+  /**
+   * Lorebook entry keys (`${bookId}:${uid}`) that this bundle actually injected.
+   * Callers must record these into `session.injectedLorebookTurns` so the immediately following
+   * PreInvocation scan honors the cooldown instead of injecting the same entries a second time.
+   */
+  triggeredLorebookKeys: string[];
 }
 
 export function assembleSessionStart(params: {
@@ -366,6 +372,7 @@ export function assembleSessionStart(params: {
       constantLorebookCount: scan.constantBefore.length + scan.constantAfter.length,
       initializedMvu,
     },
+    triggeredLorebookKeys: scan.triggered.map((x) => x.entryKey),
   };
 }
 

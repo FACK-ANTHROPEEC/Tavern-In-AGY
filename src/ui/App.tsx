@@ -43,6 +43,15 @@ interface CardSummary {
   allGreetings?: string[];
   activeGreetingIndex?: number;
   tags: string[];
+  /** Full card fields for the ACTIVE card only, consumed by in-floor sandbox widgets. */
+  charData?: {
+    name: string;
+    description?: string;
+    personality?: string;
+    scenario?: string;
+    first_mes?: string;
+    tags?: string[];
+  };
   avatarDataUrl?: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookName?: string;
@@ -223,7 +232,7 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.7.0' }, {});
+    const app = new App({ name: 'TavernInAGY', version: '0.8.4' }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -670,10 +679,13 @@ export function AppView() {
     );
   }, [cardFrontend, activeCard]);
 
-  // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically
+  // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically.
+  // `hasFrontendHtml` is included because cards with only a status-bar regex still render inline
+  // widgets that need `customExtensions` (`getExtension()`) — not just cards with helper scripts.
   useEffect(() => {
     const hasAnyHelper =
       Boolean(activeCard?.hasHelperScripts) ||
+      Boolean(activeCard?.hasFrontendHtml) ||
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
     if (!activeCard || !hasAnyHelper) {
       setMvuSchemaCount(0);
@@ -1020,6 +1032,10 @@ export function AppView() {
                       activeGreetingIndex={gIdx}
                       worldbookNames={cardFrontend?.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
                       charWorldbookName={cardFrontend?.cardId === activeCard.id ? cardFrontend.charWorldbookName : undefined}
+                      charData={activeCard.charData}
+                      customExtensions={
+                        cardFrontend?.cardId === activeCard.id ? cardFrontend.customExtensions : undefined
+                      }
                       onSendMessage={sendTextToChat}
                       onSetInput={(txt) => {
                         composerTextRef.current = txt;
@@ -1205,6 +1221,10 @@ export function AppView() {
                         storyTurns={data.storyTurns ?? []}
                         worldbookNames={cardFrontend?.cardId === activeCard?.id ? cardFrontend.worldbookNames : undefined}
                         charWorldbookName={cardFrontend?.cardId === activeCard?.id ? cardFrontend.charWorldbookName : undefined}
+                        charData={activeCard?.charData}
+                        customExtensions={
+                          cardFrontend?.cardId === activeCard?.id ? cardFrontend.customExtensions : undefined
+                        }
                         onSendMessage={sendTextToChat}
                         onSetInput={(txt) => {
                           composerTextRef.current = txt;
@@ -2676,14 +2696,17 @@ export function AppView() {
                     className="input"
                     style={{ width: 'auto', minWidth: 180, flexShrink: 0 }}
                     value={data.config.directorSubagentType ?? 'story-writer'}
-                    onChange={(e) => {
+                    onChange={async (e) => {
                       const nextType = e.target.value === 'self' ? 'self' : 'story-writer';
-                      callTool('story_app_save_config', { directorSubagentType: nextType }).then(() =>
-                        setStatusMsg(
-                          nextType === 'self'
+                      const ok = await callTool('story_app_update_config', {
+                        directorSubagentType: nextType,
+                      });
+                      setStatusMsg(
+                        ok
+                          ? nextType === 'self'
                             ? '已切换为内置 self 子智能体'
-                            : '已切换为插件 story-writer 纯净子智能体（默认）',
-                        ),
+                            : '已切换为插件 story-writer 纯净子智能体（默认）'
+                          : '切换写作子智能体类型失败，请查看下方错误提示',
                       );
                     }}
                   >

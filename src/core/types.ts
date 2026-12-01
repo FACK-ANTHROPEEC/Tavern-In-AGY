@@ -186,6 +186,15 @@ export interface SessionRuntime {
   lastUserInputForCommit?: string;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
+  /**
+   * Stream-scoped MVU signature (`${cardId}#${slotId}|${computeMvuBlockSignature}`) of the blocks
+   * applied by the latest `story_commit_turn`. Scoping by card+slot prevents a byte-identical
+   * `<update>` payload from another card or another playthrough being mistaken for "already applied".
+   * PreInvocation uses it to avoid re-applying non-idempotent ops (`_.add` / `_.insert`) twice.
+   */
+  lastCommittedMvuSignature?: string;
+  /** Stream-scoped signature of MVU blocks the PreInvocation fallback already applied. */
+  lastFallbackMvuSignature?: string;
   /** Marks a subagent session unlocked by SessionStart as story-writer so PreInvocation never injects director prompts into it */
   isWriterSubagent?: boolean;
   /** Director Mode per-turn handshake state stored on the shared 'default' session to prevent duplicate dispatch on subagent wakeup */

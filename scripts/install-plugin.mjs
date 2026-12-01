@@ -27,11 +27,20 @@ function copyRecursive(src, dest) {
 console.log(`Installing TavernInAGY plugin to: ${pluginTarget}`);
 fs.mkdirSync(pluginTarget, { recursive: true });
 
-// Clean stale agents/skills before copying so renamed manifests never linger
+// Clean stale agents/skills before copying so renamed manifests never linger.
+// Antigravity keeps these files open while it is running, which makes the delete fail with a
+// trash/lock error. That must NOT abort the install: `copyRecursive` overwrites in place, so we
+// degrade to a warning and still refresh every manifest.
 for (const sub of ['agents', 'skills']) {
   const dir = path.join(pluginTarget, sub);
   if (fs.existsSync(dir)) {
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      fs.rmSync(dir, { recursive: true, force: true });
+    } catch (err) {
+      console.warn(
+        `[warn] Could not clean ${sub}/ (${err?.code || err?.message || err}); overwriting in place.`,
+      );
+    }
   }
 }
 

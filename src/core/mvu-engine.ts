@@ -476,6 +476,9 @@ function applyJsonPatchOp(
     const idx = Number(last);
     if (Number.isNaN(idx)) return { applied: false, rejectedPath: op.path };
     if (op.op === 'add') {
+      // RFC 6902 array "add": `-` appends, any other token must be a non-negative index.
+      // A negative index would make `splice(-1, 0, v)` insert at the wrong position silently.
+      if (idx < 0) return { applied: false, rejectedPath: op.path };
       cur.splice(idx, 0, op.value);
       return { applied: true };
     }
@@ -508,6 +511,31 @@ export interface MvuUpdateResult {
   appliedCount: number;
   rejectedPaths: string[];
   cleanedText: string;
+}
+
+/** FNV-1a (32-bit) — dependency-free so this module stays browser-bundleable (no `node:crypto`). */
+function fnv1aHex(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Stable signature of every executable `<update>` / `<UpdateVariable>` block in `text`.
+ *
+ * `story_commit_turn` and the PreInvocation fallback both call `applyMvuUpdates` on text that may
+ * describe the SAME payload. Signing only the update blocks (ignoring surrounding prose) lets both
+ * paths agree on "this payload was already applied" even when the transcript copy has extra wrapper
+ * text. Returns `''` when the text contains no closed MVU block, so callers can fail open.
+ */
+export function computeMvuBlockSignature(text: string): string {
+  if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return '';
+  const blocks = text.match(/<(?:updatevariable|update)\b[^>]*>[\s\S]*?<\/(?:updatevariable|update)>/gi);
+  if (!blocks || blocks.length === 0) return '';
+  return fnv1aHex(blocks.join('\u0000'));
 }
 
 /**

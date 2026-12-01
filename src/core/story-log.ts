@@ -74,7 +74,12 @@ export class StoryLogStore {
     const files = fs.existsSync(this.storiesDir) ? fs.readdirSync(this.storiesDir) : [];
 
     const slotIds = new Set<string>(['default']);
-    if (activeSlotId) slotIds.add(activeSlotId);
+    if (activeSlotId) {
+      // Only surface the active slot when its file actually exists. Registering it blindly would
+      // materialise a stale/typo'd id as an empty, undeletable "ghost" playthrough.
+      const activePath = this.filePath(resolveStoryKey(cardId, activeSlotId));
+      if (fs.existsSync(activePath)) slotIds.add(activeSlotId);
+    }
 
     for (const f of files) {
       if (!f.endsWith('.jsonl')) continue;

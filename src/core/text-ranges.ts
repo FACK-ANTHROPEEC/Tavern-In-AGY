@@ -27,11 +27,12 @@ const COT_BLOCK_RE =
  * ascending, disjoint spans.
  */
 export function mergeSpans(spans: TextSpan[]): TextSpan[] {
-  if (spans.length <= 1) return spans.slice();
-  const sorted = spans
-    .filter((s) => s.end > s.start)
-    .sort((a, b) => a.start - b.start || a.end - b.end);
-  if (sorted.length === 0) return [];
+  // Filter first so a single inverted/degenerate span can never reach `blankSpans`,
+  // where `' '.repeat(negative)` would throw a RangeError and kill floor rendering.
+  const valid = spans.filter((s) => s.end > s.start);
+  if (valid.length === 0) return [];
+  if (valid.length === 1) return [{ ...valid[0] }];
+  const sorted = valid.sort((a, b) => a.start - b.start || a.end - b.end);
 
   const merged: TextSpan[] = [{ ...sorted[0] }];
   for (let i = 1; i < sorted.length; i++) {
@@ -101,7 +102,8 @@ export function blankSpans(text: string, spans: TextSpan[]): string {
     if (span.start > cursor) {
       parts.push(text.slice(cursor, span.start));
     }
-    parts.push(' '.repeat(span.end - span.start));
+    const len = span.end - span.start;
+    if (len > 0) parts.push(' '.repeat(len));
     cursor = span.end;
   }
   if (cursor < text.length) {
