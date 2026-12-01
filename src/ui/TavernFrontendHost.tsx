@@ -1,6 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import type { TavernHelperScript } from '../core/types';
+import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
+import type { SandboxExportHandler } from './export-bridge';
 import {
-  buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
   parseSlashCommandToMessage,
   type SandboxCharData,
@@ -14,14 +16,11 @@ export interface FrontendHtmlTemplate {
   html: string;
 }
 
-export interface HelperScriptItem {
-  name: string;
-  content: string;
-  enabled: boolean;
-}
+export type HelperScriptItem = TavernHelperScript;
 
 export interface CardFrontendPayload {
   cardId: string;
+  presetId?: string | null;
   cardName: string;
   htmlTemplates: FrontendHtmlTemplate[];
   helperScripts: HelperScriptItem[];
@@ -36,6 +35,11 @@ interface TavernFrontendHostProps {
   frontend: CardFrontendPayload;
   statData: Record<string, unknown>;
   userName: string;
+  chatSlot?: string;
+  helperRuntimeReady?: boolean;
+  onRestartHelperRuntime?: () => void;
+  onApiProxy?: SandboxApiProxy;
+  onExportFile?: SandboxExportHandler;
   storyTurns: Array<{ index: number; userMessage?: string; narrative: string }>;
   onSendSlashOrMessage: (text: string) => void;
   onUpdateStatData: (nextStatData: Record<string, unknown>) => void;
@@ -44,16 +48,16 @@ interface TavernFrontendHostProps {
   onScriptError?: (scriptName: string, message: string) => void;
 }
 
-/**
- * Generic CSP-safe side-pane stage for Character Card card frontend beautification HTML
- * and JS-Slash-Runner (`tavern_helper`) scripts.
- * Renders inside an isolated `<iframe sandbox="allow-scripts" srcDoc>` (avoiding `unsafe-eval` / `new Function`
- * and preventing any card CSS from polluting the side-pane UI).
- */
+/** Manual template preview in Settings. Card helper scripts run in the shared runtime. */
 export function TavernFrontendHost({
   frontend,
   statData,
   userName,
+  chatSlot,
+  helperRuntimeReady = false,
+  onRestartHelperRuntime,
+  onApiProxy,
+  onExportFile,
   storyTurns,
   onSendSlashOrMessage,
   onUpdateStatData,
@@ -64,8 +68,11 @@ export function TavernFrontendHost({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const prevTurnCountRef = useRef<number>(storyTurns.length);
   const [selectedTemplateIdx, setSelectedTemplateIdx] = useState(0);
-  const [mountMode, setMountMode] = useState<'none' | 'html' | 'helper'>('none');
+  const [mountMode, setMountMode] = useState<'none' | 'html'>('none');
   const [mountRevision, setMountRevision] = useState(0);
+  const [sampleTemplate, setSampleTemplate] = useState<number | null>(null);
+  const sampleFloor = storyTurns.length === 0 && sampleTemplate === selectedTemplateIdx;
+  const previewFloor = storyTurns.at(-1)?.index ?? (sampleFloor ? 1 : 0);
   const [frameHeight, setFrameHeight] = useState<number>(320);
   const [hostLog, setHostLog] = useState<string>('');
   const widgetId = useMemo(() => `stage-${Math.random().toString(36).slice(2, 9)}`, []);
@@ -75,7 +82,16 @@ export function TavernFrontendHost({
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
-      if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
+      if (msg.type === 'tavern:apiProxy') {
+        void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
+        void onExportFile?.({
+          filename: msg.filename,
+          content: msg.content,
+          encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
+        });
+      } else if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
         setFrameHeight(Math.max(220, Math.min(900, Math.ceil(msg.height) + 16)));
       } else if (msg.type === 'tavern:slash' && typeof msg.cmd === 'string') {
         const parsed = parseSlashCommandToMessage(msg.cmd);
@@ -118,7 +134,7 @@ export function TavernFrontendHost({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onScriptError]);
+  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onScriptError, onApiProxy, onExportFile]);
 
   // Push live stat updates to mounted iframe without remounting
   useEffect(() => {
@@ -126,7 +142,7 @@ export function TavernFrontendHost({
     const turnCountChanged = storyTurns.length !== prevTurnCountRef.current;
     prevTurnCountRef.current = storyTurns.length;
     const latestTurn = storyTurns.length > 0 ? storyTurns[storyTurns.length - 1] : null;
-    const lastMessageId = latestTurn ? latestTurn.index : 0;
+    const lastMessageId = previewFloor;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:statSync', statData, turnCountChanged, lastMessageId, latestTurn },
@@ -135,7 +151,7 @@ export function TavernFrontendHost({
     } catch {
       // ignore
     }
-  }, [statData, storyTurns, mountMode]);
+  }, [statData, storyTurns, mountMode, previewFloor]);
 
   useEffect(() => {
     if (mountMode === 'none' || !frontend.worldbooks) return;
@@ -150,29 +166,16 @@ export function TavernFrontendHost({
   }, [frontend.worldbooks, mountMode]);
 
   const srcDoc = useMemo(() => {
-    if (mountMode === 'none') return '';
-    if (mountMode === 'html') {
-      const tpl = frontend.htmlTemplates[selectedTemplateIdx];
-      if (!tpl) return '';
-      return buildSandboxedSrcDoc(tpl.html, {
-        widgetId,
-        charName: frontend.cardName,
-        userName,
-        statData,
-        storyTurns,
-        customExtensions: frontend.customExtensions,
-        worldbooks: frontend.worldbooks,
-        worldbookNames: frontend.worldbookNames,
-        charWorldbookName: frontend.charWorldbookName,
-        charData: frontend.charData,
-      });
-    }
-    // Helper scripts mode: wrap all enabled helper scripts inside an isolated stage document
-    const helperHtml = buildHelperScriptsStageHtml(frontend.helperScripts);
-    return buildSandboxedSrcDoc(helperHtml, {
+    if (mountMode !== 'html') return '';
+    const tpl = frontend.htmlTemplates[selectedTemplateIdx];
+    if (!tpl) return '';
+    return buildSandboxedSrcDoc(tpl.html, {
       widgetId,
+      currentMessageId: previewFloor,
+      currentNarrative: sampleFloor ? '' : undefined,
       charName: frontend.cardName,
       userName,
+      chatSlot,
       statData,
       storyTurns,
       customExtensions: frontend.customExtensions,
@@ -184,68 +187,96 @@ export function TavernFrontendHost({
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mountMode, mountRevision, selectedTemplateIdx, frontend.cardId, frontend.cardName, widgetId, userName]);
+  }, [mountMode, mountRevision, selectedTemplateIdx, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, previewFloor, sampleFloor]);
 
   return (
     <div className="card-box">
       <div className="row">
-        <strong>角色卡前端美化 / 悬浮球舞台（隔离 iframe 沙箱）</strong>
+        <strong>角色卡调试</strong>
       </div>
 
       {frontend.htmlTemplates.length > 0 && (
-        <div className="row">
-          <select
-            className="input"
-            value={selectedTemplateIdx}
-            onChange={(e) => setSelectedTemplateIdx(Number(e.target.value))}
-          >
-            {frontend.htmlTemplates.map((t, i) => (
-              <option key={i} value={i}>
-                状态栏 HTML：{t.name}
-              </option>
-            ))}
-          </select>
-          <button
-            className="btn btn-primary"
-            onClick={() => {
-              const tpl = frontend.htmlTemplates[selectedTemplateIdx];
-              setMountMode('html');
-              setMountRevision((r) => r + 1);
-              setHostLog(`已在独立沙箱 iframe 中渲染「${tpl?.name ?? '状态栏'}」`);
-            }}
-          >
-            {mountMode === 'html' ? '重新渲染' : '渲染状态栏'}
-          </button>
-        </div>
+        <>
+          <div className="muted">状态栏随正文楼层显示。这里可以单独预览卡片模板。</div>
+          <div className="row">
+            <select
+              className="input"
+              aria-label="预览模板"
+              value={selectedTemplateIdx}
+              onChange={(e) => {
+                setSelectedTemplateIdx(Number(e.target.value));
+                setHostLog('');
+              }}
+            >
+              {frontend.htmlTemplates.map((t, i) => (
+                <option key={i} value={i}>
+                  {t.name}
+                </option>
+              ))}
+            </select>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                setSampleTemplate(null);
+                setMountMode('html');
+                setMountRevision((r) => r + 1);
+                setHostLog('');
+              }}
+            >
+              {mountMode === 'html' ? '刷新预览' : '打开预览'}
+            </button>
+            {mountMode === 'html' && (
+              <button
+                className="btn"
+                onClick={() => {
+                  setMountMode('none');
+                  setHostLog('');
+                }}
+              >
+                关闭预览
+              </button>
+            )}
+          </div>
+        </>
       )}
 
       {frontend.helperScripts.length > 0 && (
         <div className="row">
-          <span className="muted">
-            检测到 {frontend.helperScripts.length} 个卡片扩展脚本（{frontend.helperScripts.map((s) => s.name).join('、')}）
-          </span>
-          <button
-            className="btn"
-            onClick={() => {
-              setMountMode('helper');
-              setMountRevision((r) => r + 1);
-              setHostLog(`已将 ${frontend.helperScripts.length} 个卡片扩展脚本挂载至独立沙箱舞台`);
-            }}
-          >
-            {mountMode === 'helper' ? '重新挂载' : '挂载到侧边栏'}
-          </button>
+          <details className="muted">
+            <summary>{helperRuntimeReady ? '后台常驻沙箱运行中' : '后台常驻沙箱初始化中'}（{frontend.helperScripts.length} 个脚本）</summary>
+            {frontend.helperScripts.map((s) => s.name).join('、')}
+          </details>
+          {onRestartHelperRuntime && (
+            <button
+              className="btn"
+              onClick={() => {
+                onRestartHelperRuntime();
+                setHostLog('已重启后台脚本');
+              }}
+            >
+              重启后台脚本
+            </button>
+          )}
         </div>
       )}
 
       {hostLog && <div className="muted">{hostLog}</div>}
+      {mountMode === 'html' && sampleFloor && (
+        <div className="muted">此模板在开场白隐藏。这里用当前变量预览第 1 楼。</div>
+      )}
 
       {mountMode !== 'none' && srcDoc && (
         <iframe
           key={`${mountMode}-${mountRevision}-${selectedTemplateIdx}`}
           ref={iframeRef}
           title="Tavern Card Frontend Sandbox"
+          sandbox="allow-scripts allow-same-origin allow-downloads"
+          onLoad={event => {
+            if (previewFloor === 0 && event.currentTarget.contentDocument?.body?.hidden) {
+              setSampleTemplate(selectedTemplateIdx);
+            }
+          }}
           className="inline-widget-frame"
-          sandbox="allow-scripts allow-same-origin"
           srcDoc={srcDoc}
           style={{
             width: '100%',

@@ -225,6 +225,37 @@ body {
   gap: 6px;
 }
 
+.script-shortcuts {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.script-shortcuts:empty { display: none; }
+.helper-notice { max-width: min(42rem, 92vw); max-height: 80vh; overflow: auto; color: var(--ink-text); }
+.helper-notice p { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.resource-notice, .card-box.proxy-setting {
+  display: flex;
+  flex-direction: row;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.resource-notice {
+  padding: 8px 10px;
+  background: var(--ink-accent-soft);
+  border-inline-start: 2px solid var(--ink-accent);
+  overflow-wrap: anywhere;
+}
+
+.resource-notice > div { flex: 1; }
+
+.resource-domains {
+  max-height: 5em;
+  overflow: auto;
+}
+
 .composer-input {
   flex: 1;
   min-height: 44px;

@@ -228,6 +228,27 @@ describe('ST regex engine & 3-way floor splitter', () => {
     if (segs[1].kind === 'widget') expect(segs[1].html).toContain('class="hud"');
   });
 
+  it('fills a missing status anchor only for a matching display rule on an assistant floor', () => {
+    const rule = {
+      scriptName: 'Status', findRegex: '^(?!Opening)([\\s\\S]*?)<StatusPlaceHolderImpl\\s*\\/>',
+      replaceString: '$1<div>Panel</div>', disabled: false, placement: [2], maxDepth: 1,
+    };
+    const opts = { placement: 2, target: 'display', depth: 0, supplyMissingStatusPlaceholder: true } as const;
+    for (const input of ['Story', 'Story\n<StatusPlaceHolderImpl/>']) {
+      expect(applyRegexScripts(input, [rule], opts)).toBe('Story\n<div>Panel</div>');
+    }
+    expect(applyRegexScripts('Opening', [rule], opts)).toBe('Opening');
+    expect(applyRegexScripts('Story', [rule], { ...opts, target: 'prompt' })).toBe('Story');
+    expect(applyRegexScripts('Story', [rule], { ...opts, depth: 2 })).toBe('Story');
+    expect(applyRegexScripts('Story', [{ ...rule, disabled: true }], opts)).toBe('Story');
+  });
+
+  it('hides unconsumed variable patches without stripping markup inside a card widget', () => {
+    const update = '<UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>';
+    const widget = '<script>const example = "' + update + '";</script>';
+    expect(foldUnknownCustomTags('Story' + update + widget, 'fold', true)).toBe('Story' + widget);
+  });
+
   it('parses ST slash commands cleanly for preset option buttons (send & setInput) and exposes getCurrentMessageId', () => {
     expect(parseSlashCommandToMessage('/send 继续探索主殿 || /trigger')).toBe('继续探索主殿');
     expect(parseSlashCommandToMessage('/sendas name="主人" 倒杯红茶')).toBe('倒杯红茶');

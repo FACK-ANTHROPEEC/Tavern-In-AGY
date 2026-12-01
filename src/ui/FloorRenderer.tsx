@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { RegexScript } from '../core/types';
+import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
+import type { SandboxExportHandler } from './export-bridge';
 import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../core/regex-engine';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine';
 import {
@@ -8,10 +10,15 @@ import {
   parseSlashCommandAction,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
+  type SandboxShimOptions,
 } from './sandbox-shim';
 
 interface FloorRendererProps {
+  cardContext?: Pick<SandboxShimOptions, 'chatSlot' | 'charData' | 'customExtensions'>;
+  onApiProxy?: SandboxApiProxy;
+  onExportFile?: SandboxExportHandler;
   narrative: string;
+  displayNarrative?: string;
   messageId: number;
   depth: number;
   regexScripts: RegexScript[];
@@ -19,6 +26,8 @@ interface FloorRendererProps {
   proseBeautifierScripts?: Array<{ name: string; content: string }>;
   /** Limits active sandbox iframes to recent floors (default true) so expanding 50+ floors stays lightweight */
   allowSandboxIframe?: boolean;
+  onActivateWidgets?: () => void;
+  widgetsReady?: boolean;
   unknownTagMode?: 'fold' | 'keep' | 'hide';
   memorySummary?: string;
   memorySummaryDisplayMode?: 'fold' | 'hide';
@@ -73,6 +82,9 @@ function renderProseText(text: string, keyPrefix: string) {
  * and syncs `replaceVariables` / `insertOrAssignVariables` back to MVU state.
  */
 function InlineRegexWidget({
+  cardContext,
+  onApiProxy,
+  onExportFile,
   html,
   title,
   messageId,
@@ -93,6 +105,9 @@ function InlineRegexWidget({
   onReplaceWorldbook,
   onSelectGreeting,
 }: {
+  cardContext?: FloorRendererProps['cardContext'];
+  onApiProxy?: SandboxApiProxy;
+  onExportFile?: SandboxExportHandler;
   html: string;
   title?: string;
   messageId: number;
@@ -122,7 +137,16 @@ function InlineRegexWidget({
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
-      if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
+      if (msg.type === 'tavern:apiProxy') {
+        void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
+        void onExportFile?.({
+          filename: msg.filename,
+          content: msg.content,
+          encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
+        });
+      } else if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
         setHeight(Math.max(40, Math.min(1600, Math.ceil(msg.height) + 8)));
       } else if (msg.type === 'tavern:selectGreeting' && typeof msg.index === 'number') {
         onSelectGreeting?.(msg.index);
@@ -167,7 +191,7 @@ function InlineRegexWidget({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting]);
+  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onApiProxy, onExportFile]);
 
   // Push live stat updates into the mounted iframe without rebuilding srcDoc
   useEffect(() => {
@@ -196,6 +220,7 @@ function InlineRegexWidget({
   const srcDoc = useMemo(
     () =>
       buildSandboxedSrcDoc(html, {
+        ...cardContext,
         widgetId,
         charName,
         userName,
@@ -211,7 +236,7 @@ function InlineRegexWidget({
       }),
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex],
+    [html, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext],
   );
 
   return (
@@ -221,7 +246,7 @@ function InlineRegexWidget({
         ref={iframeRef}
         title={title || 'Preset / Card Widget'}
         className="inline-widget-frame"
-        sandbox="allow-scripts allow-same-origin"
+        sandbox="allow-scripts allow-same-origin allow-downloads"
         srcDoc={srcDoc}
         style={{ height }}
       />
@@ -235,6 +260,8 @@ function InlineRegexWidget({
  * and cleanly fall back to the local `#chat > .mes > .mes_block > .mes_text` stage.
  */
 function SandboxedProseBlock({
+  onApiProxy,
+  onExportFile,
   proseText,
   scripts,
   messageId,
@@ -250,6 +277,8 @@ function SandboxedProseBlock({
   onUpdateStatData,
   onSelectGreeting,
 }: {
+  onApiProxy?: SandboxApiProxy;
+  onExportFile?: SandboxExportHandler;
   proseText: string;
   scripts: Array<{ name: string; content: string }>;
   messageId: number;
@@ -274,7 +303,16 @@ function SandboxedProseBlock({
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
-      if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
+      if (msg.type === 'tavern:apiProxy') {
+        void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
+        void onExportFile?.({
+          filename: msg.filename,
+          content: msg.content,
+          encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
+        });
+      } else if (msg.type === 'tavern:resize' && typeof msg.height === 'number') {
         setHeight(Math.max(60, Math.min(12000, Math.ceil(msg.height) + 12)));
       } else if (msg.type === 'tavern:selectGreeting' && typeof msg.index === 'number') {
         onSelectGreeting?.(msg.index);
@@ -293,7 +331,7 @@ function SandboxedProseBlock({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting]);
+  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onExportFile]);
 
   useEffect(() => {
     try {
@@ -331,7 +369,7 @@ function SandboxedProseBlock({
         ref={iframeRef}
         title="Prose Beautifier"
         className="inline-widget-frame"
-        sandbox="allow-scripts"
+        sandbox="allow-scripts allow-downloads"
         srcDoc={srcDoc}
         style={{ height }}
       />
@@ -340,13 +378,19 @@ function SandboxedProseBlock({
 }
 
 export function FloorRenderer({
+  cardContext,
+  onApiProxy,
+  onExportFile,
   narrative,
+  displayNarrative,
   messageId,
   depth,
   regexScripts,
   enableRegex,
   proseBeautifierScripts,
   allowSandboxIframe = true,
+  onActivateWidgets,
+  widgetsReady = true,
   unknownTagMode = 'fold',
   memorySummary,
   memorySummaryDisplayMode = 'fold',
@@ -368,17 +412,18 @@ export function FloorRenderer({
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
     const extracted = extractMemorySummary(narrative);
-    const cleaned = stripMemorySummaryTags(narrative);
+    const cleaned = stripMemorySummaryTags((enableRegex && displayNarrative !== undefined) ? displayNarrative : narrative);
     return {
       cleanNarrative: cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',
     };
-  }, [narrative, memorySummary]);
+  }, [narrative, displayNarrative, enableRegex, memorySummary]);
 
-  const segments = useMemo(() => {
+  const { segments, readsVariables } = useMemo(() => {
     if (!enableRegex) {
-      return [{ kind: 'text' as const, content: cleanNarrative }];
+      return { segments: [{ kind: 'text' as const, content: cleanNarrative }], readsVariables: false };
     }
+    let readsVariables = false;
 
     // 1. Run preset & card display regex scripts FIRST (strict SillyTavern order)
     //    so every preset's own option cards, CoT panels, and card status bars render faithfully.
@@ -388,11 +433,15 @@ export function FloorRenderer({
             placement: 2,
             target: 'display',
             depth,
+            supplyMissingStatusPlaceholder: messageId > 0,
             macroCtx: {
               char: charName,
               user: userName,
               vars: {},
-              statData,
+              get statData() {
+                readsVariables = true;
+                return statData;
+              },
             },
           })
         : cleanNarrative;
@@ -400,19 +449,28 @@ export function FloorRenderer({
     // 2. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
     //    unseen custom XML tag not matched by preset/card regexes according to unknownTagMode.
-    const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode);
+    const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode, displayNarrative !== undefined);
 
     // 3. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
-    return splitFloorSegments(afterGenericFallback);
-  }, [cleanNarrative, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+    return { segments: splitFloorSegments(afterGenericFallback), readsVariables };
+  }, [cleanNarrative, displayNarrative, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+
+  useEffect(() => {
+    if (allowSandboxIframe && !widgetsReady && (readsVariables || segments.some(seg =>
+      seg.kind === 'widget' || (seg.kind === 'text' && enableRegex && proseBeautifierScripts?.length)))) {
+      onActivateWidgets?.();
+    }
+  }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, proseBeautifierScripts, onActivateWidgets]);
 
   return (
     <div className="floor-segments">
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') {
-          if (allowSandboxIframe && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
+          if (allowSandboxIframe && widgetsReady && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
             return (
               <SandboxedProseBlock
+                onApiProxy={onApiProxy}
+                onExportFile={onExportFile}
                 key={`prose-${idx}`}
                 proseText={seg.content}
                 scripts={proseBeautifierScripts}
@@ -443,14 +501,16 @@ export function FloorRenderer({
           );
         }
         if (!allowSandboxIframe) {
-          return (
-            <div key={`wid-skip-${idx}`} className="muted" style={{ fontSize: 12, padding: '4px 0' }}>
-              [{seg.title || '历史楼层交互组件'} · 仅最新 10 楼挂载沙箱以节省内存]
-            </div>
+          return onActivateWidgets && (
+            <button key={`wid-skip-${idx}`} className="btn btn-xs" onClick={onActivateWidgets}>展开本楼组件</button>
           );
         }
+        if (!widgetsReady) return null;
         return (
           <InlineRegexWidget
+            cardContext={cardContext}
+            onApiProxy={onApiProxy}
+            onExportFile={onExportFile}
             key={`wid-${idx}`}
             html={seg.html}
             title={seg.title}
@@ -474,6 +534,9 @@ export function FloorRenderer({
           />
         );
       })}
+      {!allowSandboxIframe && !widgetsReady && readsVariables && !segments.some(seg => seg.kind === 'widget') && (
+        <button className="btn btn-xs" onClick={onActivateWidgets}>读取本楼变量</button>
+      )}
       {resolvedSummary && memorySummaryDisplayMode !== 'hide' && (
         <details className="memory-summary-fold">
           <summary>记忆摘要 · {resolvedSummary.length} 字</summary>

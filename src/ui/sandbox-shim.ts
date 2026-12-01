@@ -1,3 +1,10 @@
+import { stripLiteral } from 'strip-literal';
+import { withHelperScriptIds } from '../core/helper-scripts';
+import type { TavernHelperScript } from '../core/types';
+import { ST_EVENT_TYPES } from './st-context';
+import { createChatApiFetch } from './sandbox-api-proxy';
+import { buildSandboxExportBridgeScript } from './export-bridge';
+
 export interface SandboxWorldbookEntry {
   uid: string | number;
   name?: string;
@@ -36,6 +43,7 @@ export interface SandboxWorldbookSnapshot {
 
 export interface SandboxCharData {
   name: string;
+  avatar?: string;
   description?: string;
   personality?: string;
   scenario?: string;
@@ -47,6 +55,7 @@ export interface SandboxShimOptions {
   widgetId: string;
   charName: string;
   userName: string;
+  chatSlot?: string;
   statData: Record<string, unknown>;
   /** Current floor message_id (e.g. 0 for opening, 1..N for turns) */
   currentMessageId?: number;
@@ -68,6 +77,7 @@ export interface SandboxShimOptions {
   charData?: SandboxCharData;
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
+  helperRuntime?: boolean;
 }
 
 export interface ParsedSlashAction {
@@ -198,21 +208,13 @@ function proseTextToStMesHtml(text: string): string {
  */
 export function buildProseBeautifierSrcDoc(
   proseText: string,
-  scripts: Array<{ name: string; content: string }>,
+  scripts: InlineHelperScript[],
   opts: SandboxShimOptions,
 ): string {
   const mesId = opts.currentMessageId ?? 0;
   const safeChar = escapeHtmlBasic(opts.charName || 'Character');
   const mesHtml = proseTextToStMesHtml(proseText);
-  const scriptTags = scripts
-    .map((sc) => {
-      const sanitized = sc.content
-        .replace(/^\s*import\s+(?:[^'"]+\s+from\s+)?['"]https?:\/\/[^'"]+['"]\s*;?\s*$/gm, '// [local Mvu/Zod runtime active]')
-        .replace(/<\/script>/gi, '<\\/script>');
-      const safeName = sc.name.replace(/-->/g, '').replace(/\r?\n/g, ' ');
-      return `<script>\n// ${safeName}\n(function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(safeName)};\ntry {\n${sanitized}\n} catch (e) { console.error('[ProseBeautifier:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
-    })
-    .join('\n');
+  const scriptTags = buildInlineHelperTags(scripts);
 
   const bodyHtml = `<style>
 #chat { width: 100%; }
@@ -242,24 +244,102 @@ window.addEventListener('DOMContentLoaded', function(){
   return buildSandboxedSrcDoc(bodyHtml, { ...opts, liteProseMode: true });
 }
 
-/**
- * Wraps card/preset helper scripts into safe async IIFEs for an isolated iframe stage,
- * stripping external CDN static `import 'https://...'` lines (since the local sandbox shim
- * already provides `window.z` (Zod v4), `window.Mvu`, `window.registerMvuSchema`, and `window._`).
- */
-export function buildHelperScriptsStageHtml(
-  scripts: Array<{ name: string; content: string }>,
-): string {
-  const scriptTags = scripts
-    .map((sc) => {
-      const sanitized = sc.content
-        .replace(/^\s*import\s+(?:[^'"]+\s+from\s+)?['"]https?:\/\/[^'"]+['"]\s*;?\s*$/gm, '// [local Mvu/Zod runtime active]')
-        .replace(/<\/script>/gi, '<\\/script>');
-      const safeName = sc.name.replace(/-->/g, '').replace(/\r?\n/g, ' ');
-      return `<script>\n// ${safeName}\n(async function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(safeName)};\ntry {\n${sanitized}\n} catch (e) { console.error('[HelperScript:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
-    })
-    .join('\n');
-  return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${scriptTags}`;
+type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
+
+/** Only rewrite module declarations. Cards often embed example scripts in template strings. */
+export function sanitizeHelperScriptForInlineStage(content: string): string {
+  let result = '';
+  let cursor = 0;
+  if (/^[\t ]*(?:import|export)\b/m.test(content)) {
+    const code = stripLiteral(content, { fillChar: '_' });
+    const tokens = /^[\t ]*(?:import|export)\b|[()[\]{}]/gm;
+    const staticImport = /import\s*(?:(?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?\s*from\s*)?(['"])[^'"\r\n]*\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
+    const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
+    const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
+    let depth = 0;
+    for (const match of code.matchAll(tokens)) {
+      if (match.index < cursor) continue;
+      const token = match[0].trimStart();
+      if (token.length === 1) {
+        depth += '([{'.includes(token) ? 1 : -1;
+        continue;
+      }
+      if (depth !== 0) continue;
+      const index = match.index + match[0].length - token.length;
+      const isImport = code.startsWith('import', index);
+      const pattern = isImport ? staticImport : exportPrefix;
+      pattern.lastIndex = index;
+      const statement = pattern.exec(code);
+      if (!statement) continue;
+      const end = pattern.lastIndex;
+      let replacement = '';
+      if (isImport) {
+        const specifier = index + statement[0].indexOf(statement[1]) + 1;
+        if (!/^https?:\/\//i.test(content.slice(specifier, specifier + 8))) continue;
+      } else if (statement[1]) {
+        replacement = '// [stripped export]\n';
+      } else if (statement[2] && !namedDeclaration.test(code.slice(end))) {
+        let binding = '__tavernDefaultExport';
+        while (code.includes(binding)) binding += '_';
+        replacement = 'const ' + binding + ' = ';
+      }
+      result += content.slice(cursor, index) + replacement;
+      cursor = end;
+    }
+  }
+  return (result + content.slice(cursor)).replace(/<\/script(?=[\s/>])/gi, tag => '<\\/' + tag.slice(2));
+}
+
+function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
+  const resolved = withHelperScriptIds(scripts);
+  // In Tavern Helper each installer receives its own window. Preserve its private teardown slot
+  // if two installers use the same literal in our shared stage; parent-window singletons stay shared.
+  const registrations = resolved.map(({ content }) => {
+    const declaration = /^[\t ]*const slot\s*=\s*(['"])(__[\w$]+__)\1;/m.exec(content);
+    return declaration && /\bW\[slot\]\?\.(?:destroy|dispose)\(/.test(content) &&
+      /\bW\[slot\]\s*=/.test(content) && /\b\w+\(window,/.test(content) ? declaration : null;
+  });
+  const slotCounts = new Map<string, number>();
+  for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
+  const metadata = resolved.map(({ id, name, button }) => [id, { id, name, inferButtons: !button, buttons: button?.buttons ?? [] }]);
+  const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
+  for (const [index, script] of resolved.entries()) {
+    const match = registrations[index];
+    let content = script.content;
+    if (match && (slotCounts.get(match[2]) ?? 0) > 1) {
+      content = content.slice(0, match.index) + 'const slot = ' + JSON.stringify(match[2] + ':' + script.id) + ';' +
+        content.slice(match.index + match[0].length);
+    }
+    const id = safeJsonForInlineScript(script.id);
+    const name = safeJsonForInlineScript(script.name);
+    tags.push(
+      `<script>window.__TAVERN_CURRENT_SCRIPT__ = ${name}; window.__TAVERN_CURRENT_SCRIPT_ID__ = ${id};</script>`,
+      `<script>
+(async function(){
+  const getScriptId = () => ${id};
+  const getScriptName = () => ${name};
+  const getButtonEvent = (name) => window.__tavernGetButtonEvent(${id}, name);
+  const getScriptButtons = () => window.__tavernGetScriptButtons(${id});
+  const replaceScriptButtons = (buttons) => window.__tavernReplaceScriptButtons(${id}, buttons);
+  const appendInexistentScriptButtons = (buttons) => window.__tavernAppendInexistentScriptButtons(${id}, buttons);
+  const { eventOn, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
+  const TavernHelper = Object.assign(Object.create(window.TavernHelper), {
+    getScriptId, getScriptName, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
+    eventOn, eventOnce, eventMakeFirst, eventMakeLast,
+  });
+  try {
+${sanitizeHelperScriptForInlineStage(content)}
+  } catch (e) { window.__tavernReportScriptError(${name}, e); }
+})();
+</script>`,
+      "<script>window.__TAVERN_CURRENT_SCRIPT__ = ''; window.__TAVERN_CURRENT_SCRIPT_ID__ = '';</script>",
+    );
+  }
+  return tags.join('\n');
+}
+
+export function buildHelperScriptsStageHtml(scripts: InlineHelperScript[]): string {
+  return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${buildInlineHelperTags(scripts)}`;
 }
 
 /**
@@ -276,7 +356,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         name: opts.charName,
         role: 'assistant',
         is_user: false,
+        is_system: false,
         is_hidden: false,
+        mes: t.narrative,
         message: t.narrative,
         data: { stat_data: opts.statData },
       }));
@@ -308,7 +390,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       name: opts.charName,
       role: 'assistant',
       is_user: false,
+      is_system: false,
       is_hidden: false,
+      mes: allGreetings[activeGreetingIdx] ?? allGreetings[0] ?? '',
       message: allGreetings[activeGreetingIdx] ?? allGreetings[0] ?? '',
       swipe_id: activeGreetingIdx,
       swipes: allGreetings,
@@ -329,7 +413,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       name: opts.charName,
       role: 'assistant',
       is_user: false,
+      is_system: false,
       is_hidden: false,
+      mes: opts.currentNarrative,
       message: opts.currentNarrative,
       data: { stat_data: opts.statData },
     };
@@ -347,6 +433,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
   const CHAR = ${safeJsonForInlineScript(opts.charName || 'Character')};
   const USER = ${safeJsonForInlineScript(opts.userName || 'User')};
+  let chatId = ${safeJsonForInlineScript(opts.chatSlot || 'default')};
   const CHAT = ${safeJsonForInlineScript(chatMessages)};
   const CURRENT_ID = ${safeJsonForInlineScript(currentId)};
   let LAST_MESSAGE_ID = CHAT.length > 0 ? CHAT[CHAT.length - 1].message_id : CURRENT_ID;
@@ -375,6 +462,31 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   const LISTENERS = new Map();
+  const apiRequests = new Map();
+  if (typeof window.fetch === 'function') {
+    const requestPrefix = Math.random().toString(36).slice(2);
+    let sequence = 0;
+    window.fetch = (${createChatApiFetch.toString()})(window.fetch.bind(window), function(mode, payload, signal){
+      return new Promise(function(resolve, reject){
+        const requestId = requestPrefix + '-' + (++sequence);
+        function finish(){
+          clearTimeout(timer);
+          apiRequests.delete(requestId);
+          if (signal) signal.removeEventListener('abort', abort);
+        }
+        function abort(){ finish(); reject(signal.reason); }
+        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : 40000);
+        apiRequests.set(requestId, function(result){ finish(); resolve(result); });
+        if (signal && signal.aborted) return abort();
+        if (signal) signal.addEventListener('abort', abort, { once: true });
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:apiProxy', requestId, mode, payload }, '*');
+      });
+    }, document.baseURI);
+  }
+  ${buildSandboxExportBridgeScript()}
+  if (${opts.helperRuntime ? 'true' : 'false'}) {
+    window.alert = text => window.parent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
+  }
 
   function reportScriptError(scriptName, err){
     try {
@@ -488,44 +600,141 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     window.toastr = { info: showToast, success: showToast, warning: showToast, error: showToast };
   }
 
-  function eventEmit(evt){
-    const args = Array.prototype.slice.call(arguments, 1);
-    const list = (LISTENERS.get(evt) || []).slice();
-    for (let i = 0; i < list.length; i++){
-      try { list[i].apply(null, args); } catch(e){ reportScriptError('event:' + String(evt), e); }
+  function ownedCallback(fn, ownerScript = String(window.__TAVERN_CURRENT_SCRIPT__ || ''), ownerId = String(window.__TAVERN_CURRENT_SCRIPT_ID__ || '')){
+    return function(...args){
+      const prevName = window.__TAVERN_CURRENT_SCRIPT__;
+      const prevId = window.__TAVERN_CURRENT_SCRIPT_ID__;
+      window.__TAVERN_CURRENT_SCRIPT__ = ownerScript;
+      window.__TAVERN_CURRENT_SCRIPT_ID__ = ownerId;
+      try {
+        const result = fn.apply(this, args);
+        if (result && typeof result.then === 'function') return Promise.resolve(result).catch(e => reportScriptError(ownerScript || 'async', e));
+        return result;
+      } catch (e) { reportScriptError(ownerScript || 'runtime', e); }
+      finally {
+        window.__TAVERN_CURRENT_SCRIPT__ = prevName;
+        window.__TAVERN_CURRENT_SCRIPT_ID__ = prevId;
+      }
+    };
+  }
+  function dispatchListeners(evt, args, seen){
+    for (const entry of (LISTENERS.get(evt) || []).slice()) {
+      if (entry.once) eventRemoveListener(evt, entry.fn);
+      if (seen && seen.has(entry.fn)) continue;
+      if (seen) seen.add(entry.fn);
+      entry.invoke(...args);
     }
   }
-  function eventOn(evt, fn){
-    if (typeof fn !== 'function') return { stop: function(){} };
+  async function dispatchListenersAsync(evt, args, seen){
+    for (const entry of (LISTENERS.get(evt) || []).slice()) {
+      if (entry.once) eventRemoveListener(evt, entry.fn);
+      if (seen && seen.has(entry.fn)) continue;
+      if (seen) seen.add(entry.fn);
+      try {
+        await entry.invoke(...args);
+      } catch (e) {
+        reportScriptError(window.__TAVERN_CURRENT_SCRIPT__ || 'runtime', e);
+      }
+    }
+  }
+  function eventEmit(evt, ...args){
+    const aliases = MVU_ALIASES.get(evt);
+    const seen = aliases ? new Set() : null;
+    dispatchListeners(evt, args, seen);
+    for (const alias of aliases || []) {
+      if (LISTENERS.get(alias)?.length) dispatchListeners(alias, args, seen);
+    }
+  }
+  async function eventEmitAndWait(evt, ...args){
+    const aliases = MVU_ALIASES.get(evt);
+    const seen = new Set();
+    await dispatchListenersAsync(evt, args, seen);
+    for (const alias of aliases || []) {
+      if (LISTENERS.get(alias)?.length) await dispatchListenersAsync(alias, args, seen);
+    }
+  }
+  async function emitPairAndWait(primary, secondary, ...args){
+    const seen = new Set();
+    await dispatchListenersAsync(primary, args, seen);
+    if (secondary && secondary !== primary) {
+      await dispatchListenersAsync(secondary, args, seen);
+    }
+    const hostEvents = parentContext()?.eventSource;
+    if (hostEvents && hostEvents !== eventSource && hostEvents.emit) await hostEvents.emit(secondary || primary, ...args);
+  }
+  const INJECTED_PROMPTS = new Map();
+  let injectedPromptSeq = 0;
+  function injectPrompts(prompts){
+    if (!Array.isArray(prompts)) return;
+    for (let i = 0; i < prompts.length; i++){
+      const item = prompts[i];
+      if (!item || typeof item !== 'object') continue;
+      const id = (typeof item.id === 'string' && item.id.trim()) ? item.id : ('injected-' + (++injectedPromptSeq));
+      INJECTED_PROMPTS.set(id, {
+        id,
+        content: typeof item.content === 'string' ? item.content : String(item.content ?? ''),
+        position: typeof item.position === 'string' ? item.position : 'in_chat',
+        depth: typeof item.depth === 'number' && Number.isFinite(item.depth) ? item.depth : 0,
+        role: (item.role === 'user' || item.role === 'assistant' || item.role === 'system') ? item.role : 'system',
+        should_scan: Boolean(item.should_scan),
+        filter: typeof item.filter === 'function' ? item.filter : null,
+      });
+    }
+  }
+  function uninjectPrompts(ids){
+    if (!Array.isArray(ids)) return;
+    for (let i = 0; i < ids.length; i++){
+      INJECTED_PROMPTS.delete(String(ids[i]));
+    }
+  }
+  async function resolveActiveInjectedPrompts(){
+    const out = [];
+    for (const entry of INJECTED_PROMPTS.values()){
+      if (!entry || entry.position === 'none') continue;
+      if (typeof entry.filter === 'function'){
+        let keep = true;
+        try { keep = Boolean(await entry.filter()); } catch (e) { reportScriptError('injectPrompts.filter', e); keep = false; }
+        if (!keep) continue;
+      }
+      const content = typeof entry.content === 'string' ? entry.content.trim() : '';
+      if (!content) continue;
+      out.push({
+        id: entry.id,
+        content,
+        position: entry.position,
+        depth: entry.depth,
+        role: entry.role,
+        should_scan: entry.should_scan,
+      });
+    }
+    return out;
+  }
+  function registerListener(evt, fn, mode, owner, id){
+    const stop = () => eventRemoveListener(evt, fn);
+    if (typeof fn !== 'function') return { stop };
+    if (mode === 'first' || mode === 'last') stop();
     const list = LISTENERS.get(evt) || [];
-    list.push(fn);
-    LISTENERS.set(evt, list);
-    return { stop: function(){ eventRemoveListener(evt, fn); } };
+    const entry = { fn, invoke: ownedCallback(fn, owner, id), once: mode === 'once' };
+    if (!list.some(item => item.fn === fn)) {
+      if (mode === 'first') list.unshift(entry); else list.push(entry);
+      LISTENERS.set(evt, list);
+      const scriptId = id || getScriptId();
+      const registry = window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId);
+      const prefix = 'script_button::' + scriptId + '::';
+      if (registry?.inferButtons && typeof evt === 'string' && evt.startsWith(prefix)) {
+        const name = evt.slice(prefix.length);
+        if (name && !registry.buttons.some(button => button.name === name)) setButtons(scriptId, [{ name, visible: true }], true);
+      }
+    }
+    return { stop };
   }
-  function eventMakeLast(evt, fn){
-    if (typeof fn !== 'function') return { stop: function(){} };
-    eventRemoveListener(evt, fn);
-    return eventOn(evt, fn);
-  }
-  function eventMakeFirst(evt, fn){
-    if (typeof fn !== 'function') return { stop: function(){} };
-    eventRemoveListener(evt, fn);
-    const list = LISTENERS.get(evt) || [];
-    list.unshift(fn);
-    LISTENERS.set(evt, list);
-    return { stop: function(){ eventRemoveListener(evt, fn); } };
-  }
-  function eventOnce(evt, fn){
-    if (typeof fn !== 'function') return { stop: function(){} };
-    const wrapper = function(){
-      eventRemoveListener(evt, wrapper);
-      return fn.apply(null, arguments);
-    };
-    return eventOn(evt, wrapper);
-  }
+  function eventOn(evt, fn){ return registerListener(evt, fn, 'on'); }
+  function eventMakeLast(evt, fn){ return registerListener(evt, fn, 'last'); }
+  function eventMakeFirst(evt, fn){ return registerListener(evt, fn, 'first'); }
+  function eventOnce(evt, fn){ return registerListener(evt, fn, 'once'); }
   function eventRemoveListener(evt, fn){
     const list = LISTENERS.get(evt) || [];
-    LISTENERS.set(evt, list.filter(function(x){ return x !== fn; }));
+    LISTENERS.set(evt, list.filter(entry => entry.fn !== fn));
   }
   function eventClearEvent(evt){
     LISTENERS.delete(evt);
@@ -564,7 +773,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (!norm) return cloneDeep(STAT);
     return getByPath(STAT, norm, def);
   }
-  function pushStatUpdate(nextStat){
+  function pushStatUpdate(nextStat, prevSnap = makeMvuSnapshot(STAT)){
     const cleaned = cloneDeep(nextStat || {});
     if (cleaned && typeof cleaned === 'object' && Object.prototype.hasOwnProperty.call(cleaned, 'stat_data')) {
       delete cleaned.stat_data;
@@ -575,7 +784,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
-    eventEmit('mvu_variable_update_ended', STAT);
+    emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
   }
   function replaceVariables(next){
     const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
@@ -638,36 +847,63 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return CURRENT_ID;
   }
   function getLastMessageId(){
-    return LAST_MESSAGE_ID;
+    const chat = helperHostChat();
+    return chat ? chat.length - 1 : LAST_MESSAGE_ID;
   }
-  function getChatMessages(range){
+  function parentContext(){
+    try { return window.parent !== window ? window.parent.SillyTavern?.getContext?.() : null; } catch { return null; }
+  }
+  // The host chat includes the greeting and both sides of each story turn.
+  // Range reads and message event IDs must use the same sequence.
+  function helperHostChat(){
+    const hostMessages = ${opts.helperRuntime ? 'true' : 'false'} ? parentContext()?.chat : null;
+    return Array.isArray(hostMessages) ? hostMessages : null;
+  }
+  function getChatMessages(range, options){
+    const hostMessages = helperHostChat();
+    const messages = hostMessages ? hostMessages.map((row, i) => ({
+      ...row, message_id: i, role: row.is_user ? 'user' : row.is_system ? 'system' : 'assistant', message: row.mes,
+    })) : CHAT;
+    let selected = selectChatRange(messages, range);
+    if (options?.role && options.role !== 'all') selected = selected.filter(row => row.role === options.role);
+    if (!options?.include_swipes) return selected;
+    const latest = [...messages].reverse().find(row => !row.is_user && !row.is_system);
+    return selected.map(row => {
+      const swipe = row.swipe_id ?? 0;
+      const data = row === latest ? { stat_data: cloneDeep(STAT) } : row.data;
+      const swipesData = (row.swipes_data || []).slice();
+      if (data) swipesData[swipe] = data;
+      return { ...row, swipe_id: swipe, swipes: row.swipes ?? [row.message], swipes_data: swipesData };
+    });
+  }
+  function selectChatRange(messages, range){
     if (range === undefined || range === null || range === '') {
-      return CHAT;
+      return messages;
     }
     const raw = String(range).trim();
     if (raw === '-1' || raw === '{{lastMessageId}}') {
-      return CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : [];
+      return messages.length > 0 ? [messages[messages.length - 1]] : [];
     }
     if (raw === '{{currentMessageId}}') {
-      const cur = CHAT.find(function(m){ return m.message_id === CURRENT_ID; });
-      return cur ? [cur] : (CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : []);
+      const cur = messages.find(function(m){ return m.message_id === CURRENT_ID; });
+      return cur ? [cur] : (messages.length > 0 ? [messages[messages.length - 1]] : []);
     }
     const rangeMatch = raw.match(/^(-?\\d+)\\s*-\\s*(-?\\d+)$/);
     if (rangeMatch) {
       const start = Number(rangeMatch[1]);
       const end = Number(rangeMatch[2]);
-      return CHAT.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
+      return messages.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
     }
     const num = Number(raw);
     if (!Number.isNaN(num)) {
       if (num < 0) {
-        const idx = CHAT.length + num;
-        return idx >= 0 && idx < CHAT.length ? [CHAT[idx]] : [];
+        const idx = messages.length + num;
+        return idx >= 0 && idx < messages.length ? [messages[idx]] : [];
       }
-      const found = CHAT.find(function(m){ return m.message_id === num; });
+      const found = messages.find(function(m){ return m.message_id === num; });
       return found ? [found] : [];
     }
-    return CHAT;
+    return messages;
   }
 
   function setChatMessages(messages){
@@ -913,13 +1149,40 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return { worldbook: saved, deleted_entries: cloneDeep(deleted) };
   }
 
-  function getScriptId(){ return WID; }
+  window.__TAVERN_SCRIPT_REGISTRY__ = new Map();
+  function getScriptId(){ return String(window.__TAVERN_CURRENT_SCRIPT_ID__ || WID); }
+  function buttonEvent(id, name){ return 'script_button::' + id + '::' + String(name || ''); }
+  function scriptButtons(id){ return cloneDeep(window.__TAVERN_SCRIPT_REGISTRY__.get(id)?.buttons || []); }
+  function setButtons(id, buttons, append){
+    if (!Array.isArray(buttons)) return;
+    const registry = window.__TAVERN_SCRIPT_REGISTRY__;
+    const script = registry.get(id) || { id, name: getScriptName(), buttons: [] };
+    const next = append ? script.buttons.slice() : [];
+    for (const button of buttons) {
+      if (button && typeof button.name === 'string' && button.name && (!append || !next.some(b => b.name === button.name))) {
+        next.push({ name: button.name, visible: button.visible !== false });
+      }
+    }
+    if (JSON.stringify(script.buttons) === JSON.stringify(next)) return;
+    script.buttons = next;
+    registry.set(id, script);
+    window.parent.postMessage({ widgetId: WID, type: 'tavern:scriptButtonsSync', scriptId: id, buttons: next }, '*');
+  }
+  window.__tavernGetButtonEvent = buttonEvent;
+  window.__tavernGetScriptButtons = scriptButtons;
+  window.__tavernReplaceScriptButtons = (id, buttons) => setButtons(id, buttons, false);
+  window.__tavernAppendInexistentScriptButtons = (id, buttons) => setButtons(id, buttons, true);
+  const getButtonEvent = name => buttonEvent(getScriptId(), name);
+  const getScriptButtons = () => scriptButtons(getScriptId());
+  const replaceScriptButtons = buttons => setButtons(getScriptId(), buttons, false);
+  const appendInexistentScriptButtons = buttons => setButtons(getScriptId(), buttons, true);
   function getScriptName(){ return String(window.__TAVERN_CURRENT_SCRIPT__ || 'tavern-helper'); }
   function getIframeName(){ return WID; }
   function getCurrentCharacterName(){ return CHAR; }
   function getCharData(){
     return {
       name: CHAR,
+      avatar: CHAR_DATA.avatar || CHAR + '.png',
       description: CHAR_DATA.description || '',
       personality: CHAR_DATA.personality || '',
       scenario: CHAR_DATA.scenario || '',
@@ -932,7 +1195,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         scenario: CHAR_DATA.scenario || '',
         first_mes: CHAR_DATA.first_mes || '',
         tags: Array.isArray(CHAR_DATA.tags) ? CHAR_DATA.tags.slice() : [],
-        extensions: cloneDeep(EXT),
+        extensions: { ...cloneDeep(EXT), world: EXT.world || CHAR_WORLDBOOK_NAME || '' },
       },
     };
   }
@@ -950,17 +1213,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     setChatMessages,
     getCurrentMessageId,
     getLastMessageId,
+    initializeGlobal,
+    waitGlobalInitialized,
     triggerSlash,
     substitudeMacros,
     substituteMacros,
     eventOn,
     eventOnce,
     eventEmit,
+    eventEmitAndWait,
     eventMakeLast,
     eventMakeFirst,
     eventRemoveListener,
     eventClearEvent,
     eventClearAll,
+    injectPrompts,
+    uninjectPrompts,
     formatAsTavernRegexedString,
     getWorldbookNames,
     getCharWorldbookNames,
@@ -975,32 +1243,43 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     deleteLorebookEntries: deleteWorldbookEntries,
     getScriptId,
     getScriptName,
+    getButtonEvent,
+    getScriptButtons,
+    replaceScriptButtons,
+    appendInexistentScriptButtons,
     getIframeName,
     getCurrentCharacterName,
     getCharData,
   };
+  const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
+  const eventSource = { on: eventOn, once: eventOnce, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
+  const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const SillyTavern = {
     name1: USER,
     name2: CHAR,
     characterId: 0,
     groupId: null,
-    chatId: 'default',
+    get chatId(){ return chatId; },
     onlineStatus: 'connected',
     isSendPress: false,
-    getCurrentChatId: function(){ return 'default'; },
+    getCurrentChatId: () => chatId,
     get characters(){ return [getCharData()]; },
     get chat(){ return CHAT; },
     get chatMetadata(){ return { variables: getVariables() }; },
     getContext: function(){
+      const host = parentContext();
       return {
+        ...(host && { loadWorldInfo: host.loadWorldInfo, saveWorldInfo: host.saveWorldInfo, reloadWorldInfoEditor: host.reloadWorldInfoEditor,
+          chatCompletionSettings: host.chatCompletionSettings, getTokenCountAsync: host.getTokenCountAsync }),
         name1: USER,
         name2: CHAR,
         characterId: 0,
         groupId: null,
-        chatId: 'default',
+        chatId,
         onlineStatus: 'connected',
         isSendPress: false,
-        getCurrentChatId: function(){ return 'default'; },
+        getCurrentChatId: () => chatId,
+        eventSource, eventTypes, getRequestHeaders,
         characters: [getCharData()],
         chat: CHAT,
         chatMetadata: { variables: getVariables() },
@@ -1038,15 +1317,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   const MVU_EVENTS = {
-    BEFORE_MESSAGE_UPDATE: 'mvu_before_message_update',
-    COMMAND_PARSED: 'mvu_command_parsed',
-    VARIABLE_INITIALIZED: 'mvu_variable_initialized',
-    VARIABLE_UPDATE_STARTED: 'mvu_variable_update_started',
-    SINGLE_VARIABLE_UPDATED: 'mvu_single_variable_updated',
-    VARIABLE_UPDATE_ENDED: 'mvu_variable_update_ended',
+    BEFORE_MESSAGE_UPDATE: 'mag_before_message_update',
+    COMMAND_PARSED: 'mag_command_parsed',
+    VARIABLE_INITIALIZED: 'mag_variable_initialized',
+    VARIABLE_UPDATE_STARTED: 'mag_variable_update_started',
+    SINGLE_VARIABLE_UPDATED: 'mag_variable_updated',
+    VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
     MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
     MESSAGE_SENT: 'MESSAGE_SENT',
   };
+
+  const MVU_ALIASES = new Map([
+    [MVU_EVENTS.BEFORE_MESSAGE_UPDATE, ['mvu_before_message_update']],
+    [MVU_EVENTS.COMMAND_PARSED, ['mvu_command_parsed']],
+    [MVU_EVENTS.VARIABLE_INITIALIZED, ['mag_variable_initiailized', 'mvu_variable_initialized']],
+    [MVU_EVENTS.VARIABLE_UPDATE_STARTED, ['mvu_variable_update_started']],
+    [MVU_EVENTS.SINGLE_VARIABLE_UPDATED, ['mvu_single_variable_updated']],
+    [MVU_EVENTS.VARIABLE_UPDATE_ENDED, ['mvu_variable_update_ended']],
+  ]);
 
   function makeMvuSnapshot(statObj){
     const s = cloneDeep(statObj || {});
@@ -1099,14 +1387,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
       const derived = runRegisteredSchemas(unwrapped || {}, false);
-      pushStatUpdate(derived);
-      const nextSnap = makeMvuSnapshot(STAT);
-      emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, nextSnap, prevSnap);
-      return nextSnap;
+      pushStatUpdate(derived, prevSnap);
+      return makeMvuSnapshot(STAT);
     },
     setMvuVariable: function(mvuData, path, value){
       const target = (mvuData && typeof mvuData === 'object' && mvuData.stat_data) ? mvuData.stat_data : mvuData;
-      if (target && typeof target === 'object') setByPath(target, path, value);
+      if (target && typeof target === 'object') {
+        const previous = getByPath(target, path);
+        setByPath(target, path, value);
+        if (previous !== value) emitMvuEvent(MVU_EVENTS.SINGLE_VARIABLE_UPDATED, target, path, previous, value);
+      }
       return mvuData;
     },
     getRecordFromMvuData: function(mvuData, path){
@@ -1115,10 +1405,64 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     },
   };
 
-  function waitGlobalInitialized(name){
-    if (name && window[name] !== undefined) return Promise.resolve(window[name]);
-    return Promise.resolve(true);
+  function getSharedGlobalHost(){
+    try {
+      if (window.parent && window.parent !== window && window.parent.document) return window.parent;
+    } catch {}
+    return window;
   }
+  const sharedGlobalHost = getSharedGlobalHost();
+  const sharedGlobals = sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map());
+  const sharedPendingGlobals = sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map());
+  const ownPublishedGlobals = new Set();
+
+  function waitGlobalInitialized(name){
+    if (name in window) return Promise.resolve(window[name]);
+    if (sharedGlobals.has(name)) {
+      const val = sharedGlobals.get(name);
+      try { window[name] = val; } catch {}
+      return Promise.resolve(val);
+    }
+    if (sharedGlobalHost !== window && name in sharedGlobalHost) {
+      const val = sharedGlobalHost[name];
+      try { window[name] = val; } catch {}
+      return Promise.resolve(val);
+    }
+    if (!sharedPendingGlobals.has(name)) {
+      let resolve;
+      const promise = new Promise(function(done){ resolve = done; });
+      sharedPendingGlobals.set(name, { promise, resolve });
+    }
+    return sharedPendingGlobals.get(name).promise.then(function(val){
+      try { window[name] = val; } catch {}
+      return val;
+    });
+  }
+
+  function initializeGlobal(name, value){
+    window[name] = value;
+    sharedGlobals.set(name, value);
+    if (sharedGlobalHost !== window) {
+      try {
+        sharedGlobalHost[name] = value;
+        ownPublishedGlobals.add(name);
+      } catch {}
+    }
+    const waiting = sharedPendingGlobals.get(name);
+    if (waiting) {
+      sharedPendingGlobals.delete(name);
+      waiting.resolve(value);
+    }
+  }
+  window.addEventListener('pagehide', function(){
+    for (const name of ownPublishedGlobals) {
+      try {
+        if (sharedGlobals.get(name) === window[name]) sharedGlobals.delete(name);
+        if (sharedGlobalHost[name] === window[name]) delete sharedGlobalHost[name];
+      } catch {}
+    }
+    ownPublishedGlobals.clear();
+  }, { once: true });
 
   function errorCatched(fn){
     if (typeof fn !== 'function') return fn;
@@ -1135,17 +1479,31 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     };
   }
 
-  // Lightweight jQuery-compatible shim for SillyTavern status bars & cards
+  // Lightweight jQuery-compatible shim for SillyTavern status bars & cards (cross-iframe safe)
   function createJQueryShim(){
+    function isDomNode(v){
+      return Boolean(v && typeof v === 'object' && (v.nodeType === 1 || v.nodeType === 9 || v.nodeType === 11));
+    }
+    function isWindowLike(v){
+      return Boolean(v && typeof v === 'object' && v.window === v);
+    }
+    function ownerDocOf(node){
+      if (!node) return document;
+      if (node.nodeType === 9) return node;
+      if (node.ownerDocument) return node.ownerDocument;
+      if (node.document && node.document.nodeType === 9) return node.document;
+      return document;
+    }
     function toEls(sel, root){
       if (!sel) return [];
       if (sel._isJq) return sel._els.slice();
-      if (sel instanceof Element || sel === window || sel === document) return [sel];
-      if (Array.isArray(sel) || sel instanceof NodeList || sel instanceof HTMLCollection) return Array.from(sel);
+      if (isDomNode(sel) || isWindowLike(sel)) return [sel];
+      if (Array.isArray(sel) || (typeof sel === 'object' && typeof sel.length === 'number' && typeof sel !== 'function')) return Array.from(sel);
       if (typeof sel === 'string') {
         const s = sel.trim();
         if (s.startsWith('<')) {
-          const tpl = document.createElement('template');
+          const targetDoc = ownerDocOf(root);
+          const tpl = targetDoc.createElement('template');
           tpl.innerHTML = s;
           return Array.from(tpl.content.children);
         }
@@ -1263,7 +1621,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             for (const [k, v] of Object.entries(prop)) obj.css(k, v);
             return obj;
           }
-          if (val === undefined) return arr[0] ? window.getComputedStyle(arr[0]).getPropertyValue(camelToKebab(prop)) : '';
+          if (val === undefined) {
+            if (!arr[0]) return '';
+            const view = (arr[0].ownerDocument && arr[0].ownerDocument.defaultView) || window;
+            return view.getComputedStyle(arr[0]).getPropertyValue(camelToKebab(prop));
+          }
           for (const el of arr) { if (el.style) el.style[prop] = String(val); }
           return obj;
         },
@@ -1359,8 +1721,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         toggle: function(force){
           for (const el of arr) {
             if (!el.style) continue;
-            const hidden = force !== undefined ? !force : window.getComputedStyle(el).display === 'none';
+            const view = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+            const hidden = force !== undefined ? !force : view.getComputedStyle(el).display === 'none';
             el.style.display = hidden ? '' : 'none';
+          }
+          return obj;
+        },
+        ready: function(fn){
+          if (typeof fn !== 'function') return obj;
+          const targetDoc = ownerDocOf(arr[0]);
+          const callback = ownedCallback(fn);
+          if (targetDoc && targetDoc.readyState === 'loading') {
+            targetDoc.addEventListener('DOMContentLoaded', () => callback(jQ), { once: true });
+          } else {
+            callback(jQ);
           }
           return obj;
         },
@@ -1371,10 +1745,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     function jQ(sel, ctx){
       if (typeof sel === 'function') {
+        const callback = ownedCallback(sel);
         if (document.readyState === 'loading') {
-          document.addEventListener('DOMContentLoaded', function(){ sel(jQ); }, { once: true });
+          document.addEventListener('DOMContentLoaded', () => callback(jQ), { once: true });
         } else {
-          sel(jQ);
+          callback(jQ);
         }
         return wrap([document]);
       }
@@ -1386,6 +1761,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   const jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  window.__tavernScriptCallbacks = function(owner, id){
+    // Lexical entry points also retain the registering script after a top-level await.
+    const scopedJQ = new Proxy(jQueryShim, {
+      apply(target, receiver, args){
+        if (typeof args[0] === 'function') args[0] = ownedCallback(args[0], owner, id);
+        return Reflect.apply(target, receiver, args);
+      },
+    });
+    return {
+      $: scopedJQ, jQuery: scopedJQ,
+      eventOn: (evt, fn) => registerListener(evt, fn, 'on', owner, id),
+      eventOnce: (evt, fn) => registerListener(evt, fn, 'once', owner, id),
+      eventMakeFirst: (evt, fn) => registerListener(evt, fn, 'first', owner, id),
+      eventMakeLast: (evt, fn) => registerListener(evt, fn, 'last', owner, id),
+    };
+  };
 
   // Safe in-memory localStorage fallback inside opaque-origin sandbox="allow-scripts" iframes
   try {
@@ -1413,13 +1804,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
     CHAT_CHANGED: 'CHAT_CHANGED',
     GENERATION_STARTED: 'GENERATION_STARTED',
+    GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
+    CHAT_COMPLETION_PROMPT_READY: eventTypes.CHAT_COMPLETION_PROMPT_READY,
+    CHAT_COMPLETION_SETTINGS_READY: eventTypes.CHAT_COMPLETION_SETTINGS_READY,
     GENERATION_ENDED: 'GENERATION_ENDED',
     GENERATION_STOPPED: 'GENERATION_STOPPED',
   };
   const iframe_events = {
     MESSAGE_IFRAME_RENDER_STARTED: 'MESSAGE_IFRAME_RENDER_STARTED',
     MESSAGE_IFRAME_RENDER_ENDED: 'MESSAGE_IFRAME_RENDER_ENDED',
-    GENERATION_STARTED: 'GENERATION_STARTED',
+    GENERATION_STARTED: 'js_generation_started',
     GENERATION_ENDED: 'GENERATION_ENDED',
     STREAM_TOKEN_RECEIVED_FULLY: 'STREAM_TOKEN_RECEIVED_FULLY',
     STREAM_TOKEN_RECEIVED_INCREMENTALLY: 'STREAM_TOKEN_RECEIVED_INCREMENTALLY',
@@ -1445,11 +1839,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.eventOn = eventOn;
   window.eventOnce = eventOnce;
   window.eventEmit = eventEmit;
+  window.eventEmitAndWait = eventEmitAndWait;
   window.eventMakeLast = eventMakeLast;
   window.eventMakeFirst = eventMakeFirst;
   window.eventRemoveListener = eventRemoveListener;
   window.eventClearEvent = eventClearEvent;
   window.eventClearAll = eventClearAll;
+  window.injectPrompts = injectPrompts;
+  window.uninjectPrompts = uninjectPrompts;
   window.getWorldbookNames = getWorldbookNames;
   window.getCharWorldbookNames = getCharWorldbookNames;
   window.getWorldbook = getWorldbook;
@@ -1463,6 +1860,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.deleteLorebookEntries = deleteWorldbookEntries;
   window.getScriptId = getScriptId;
   window.getScriptName = getScriptName;
+  Object.assign(window, { getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, getRequestHeaders });
   window.getIframeName = getIframeName;
   window.getCurrentCharacterName = getCurrentCharacterName;
   window.getCharData = getCharData;
@@ -1470,6 +1868,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.SillyTavern = SillyTavern;
   window.Mvu = Mvu;
   window.registerMvuSchema = registerMvuSchema;
+  window.initializeGlobal = initializeGlobal;
   window.waitGlobalInitialized = waitGlobalInitialized;
   window.errorCatched = errorCatched;
   window.tavern_events = tavern_events;
@@ -1477,9 +1876,105 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.jQuery = jQueryShim;
   window.$ = jQueryShim;
 
+  try {
+    const parentEvents = window.parent.SillyTavern?.getContext().eventSource;
+    if (parentEvents && window.parent !== window) {
+      const updated = (name, entries) => {
+        WORLDBOOK_CACHE.set(name, cloneDeep(entries));
+        eventEmit(eventTypes.WORLDINFO_UPDATED, name, entries);
+      };
+      parentEvents.on(eventTypes.WORLDINFO_UPDATED, updated);
+      window.addEventListener('pagehide', () => parentEvents.removeListener(eventTypes.WORLDINFO_UPDATED, updated), { once: true });
+    }
+  } catch { /* Opaque floor frames use their own worldbook bridge. */ }
+
+  let activeGenAbort = null;
   window.addEventListener('message', function(evt){
     const msg = evt && evt.data;
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {
+      if (evt.source !== window.parent && evt.source !== window) return;
+      if (msg.type === 'tavern:apiProxyResponse') {
+        if (msg.widgetId === WID) apiRequests.get(msg.requestId)?.(msg);
+      } else if (msg.type === 'tavern:scriptButtonClick') {
+        if (typeof msg.scriptId === 'string' && typeof msg.buttonName === 'string') {
+          eventEmit(buttonEvent(msg.scriptId, msg.buttonName));
+        }
+      } else if (typeof msg.requestId === 'string') {
+        const reqId = msg.requestId;
+        const userText = typeof msg.userText === 'string' ? msg.userText : '';
+        const genType = typeof msg.generationType === 'string' && msg.generationType ? msg.generationType : 'normal';
+        if (activeGenAbort) {
+          try { activeGenAbort.abort(); } catch {}
+        }
+        const controller = typeof AbortController === 'function' ? new AbortController() : null;
+        activeGenAbort = controller;
+        (async function(){
+          try {
+            // Strip any stale pending user placeholder from an earlier cancelled send
+            for (let i = CHAT.length - 1; i >= 0; i--){
+              if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
+            }
+            const nextId = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) + 1 : 0;
+            CHAT.push({
+              message_id: nextId,
+              name: USER,
+              role: 'user',
+              is_user: true,
+              is_system: false,
+              is_hidden: false,
+              mes: userText,
+              message: userText,
+              __pendingUser: true,
+            });
+            LAST_MESSAGE_ID = nextId;
+            const userChatIndex = getLastMessageId();
+            const options = {
+              automatic_trigger: false,
+              quiet_prompt: false,
+              quietToLoud: false,
+              signal: controller ? controller.signal : undefined,
+            };
+            await emitPairAndWait(tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
+            await emitPairAndWait(tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
+            await emitPairAndWait(tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
+            await emitPairAndWait(tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
+            const prompts = await resolveActiveInjectedPrompts();
+            if (parentContext()?.eventSource || LISTENERS.has(tavern_events.CHAT_COMPLETION_PROMPT_READY) || LISTENERS.has(tavern_events.CHAT_COMPLETION_SETTINGS_READY)) {
+              const source = parentContext()?.chat ?? CHAT;
+              const chat = source.map(m => ({ role: m.is_user ? 'user' : m.is_system ? 'system' : 'assistant', content: m.mes ?? m.message ?? '' }));
+              if (!chat.length || chat.at(-1).role !== 'user' || chat.at(-1).content !== userText) chat.push({ role: 'user', content: userText });
+              const originals = new Map(chat.map(message => [message, { ...message }]));
+              const priorMessages = Array.from(originals.values());
+              const payload = { chat, dryRun: false };
+              await emitPairAndWait(tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
+              const request = { type: genType, messages: payload.chat };
+              await emitPairAndWait(tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
+              if (!controller?.signal.aborted) {
+                for (const [index, message] of request.messages.entries()) {
+                  const text = typeof message.content === 'string' ? message.content : (Array.isArray(message.content)
+                    ? message.content.filter(part => part.type === 'text').map(part => part.text).join('\\n') : '');
+                  // Another listener may insert a message ahead of this one, or copy the request.
+                  const original = originals.get(message) ?? priorMessages.filter(row => row.role === message.role && row.content && text.startsWith(row.content))
+                    .sort((a, b) => b.content.length - a.content.length)[0];
+                  const addition = !original ? text : text.startsWith(original.content) ? text.slice(original.content.length) : '';
+                  if (addition.trim()) {
+                    prompts.push({ id: 'request-' + index, content: addition.trim(), role: message.role, position: 'in_chat', depth: 0 });
+                  }
+                }
+              }
+            }
+            window.parent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts }, '*');
+          } catch (e) {
+            reportScriptError('prepareGeneration', e);
+            window.parent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationResult', requestId: reqId, prompts: [] }, '*');
+          } finally {
+            if (activeGenAbort === controller) activeGenAbort = null;
+          }
+        })();
+      }
+      return;
+    }
     if (msg.type === 'tavern:worldbookResponse' && typeof msg.requestId === 'string') {
       const pending = PENDING_WB_REQS.get(msg.requestId);
       if (pending) {
@@ -1504,12 +1999,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:chatChanged') {
-      eventEmit(tavern_events.CHAT_CHANGED, msg.chatId || 'default');
+      chatId = msg.chatId || 'default';
+      eventEmit(tavern_events.CHAT_CHANGED, chatId);
+      eventEmit(eventTypes.CHAT_CHANGED, chatId);
       return;
     }
     if (msg.type === 'tavern:statSync' && msg.statData && typeof msg.statData === 'object') {
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
+      const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
+      if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) {
+        for (let i = CHAT.length - 1; i >= 0; i--){
+          if (CHAT[i] && CHAT[i].__pendingUser) CHAT.splice(i, 1);
+        }
+        LAST_MESSAGE_ID = CHAT.length > 0 ? (Number(CHAT[CHAT.length - 1].message_id) || 0) : 0;
+      }
       const prevLastId = LAST_MESSAGE_ID;
+      let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {
         const lt = msg.latestTurn;
         const turnObj = {
@@ -1517,7 +2022,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           name: CHAR,
           role: 'assistant',
           is_user: false,
+          is_system: false,
           is_hidden: false,
+          mes: typeof lt.narrative === 'string' ? lt.narrative : '',
           message: typeof lt.narrative === 'string' ? lt.narrative : '',
           data: { stat_data: cloneDeep(msg.statData) },
         };
@@ -1528,8 +2035,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           CHAT.sort(function(a, b){ return a.message_id - b.message_id; });
         }
         if (lt.index > LAST_MESSAGE_ID) LAST_MESSAGE_ID = lt.index;
-      } else if (typeof msg.lastMessageId === 'number' && msg.lastMessageId > LAST_MESSAGE_ID) {
-        LAST_MESSAGE_ID = msg.lastMessageId;
+        else if (lt.index < LAST_MESSAGE_ID) {
+          for (let i = CHAT.length - 1; i >= 0; i--){
+            if (CHAT[i].message_id > lt.index) CHAT.splice(i, 1);
+          }
+          LAST_MESSAGE_ID = lt.index;
+          rolledBack = true;
+        }
+      } else if (typeof msg.lastMessageId === 'number') {
+        if (msg.lastMessageId > LAST_MESSAGE_ID) {
+          LAST_MESSAGE_ID = msg.lastMessageId;
+        } else if (msg.lastMessageId < LAST_MESSAGE_ID) {
+          for (let i = CHAT.length - 1; i >= 0; i--){
+            if (CHAT[i].message_id > msg.lastMessageId) CHAT.splice(i, 1);
+          }
+          LAST_MESSAGE_ID = msg.lastMessageId;
+          rolledBack = true;
+        }
+      }
+      const publicLastId = getLastMessageId();
+      if (rolledBack) {
+        eventEmit(tavern_events.MESSAGE_DELETED, publicLastId);
+        eventEmit(eventTypes.MESSAGE_DELETED, publicLastId);
       }
 
       const incomingLastId = typeof msg.lastMessageId === 'number' ? msg.lastMessageId : LAST_MESSAGE_ID;
@@ -1542,28 +2069,35 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (isLocalEcho) LAST_PUSHED_STAT_JSON = '';
       const statChanged = incomingStatJson !== curStatJson && !isLocalEcho;
 
-      if (statChanged) {
+      // The server parsed these commands before it stripped the update block from the narrative.
+      const commands = isNewTurn ? msg.latestTurn?.mvuCommands : undefined;
+      if (statChanged || commands?.length) {
         const prevSnap = makeMvuSnapshot(STAT);
         STAT = cloneDeep(msg.statData);
         const incomingSnap = makeMvuSnapshot(STAT);
-        if (!mvuInitEmitted && Object.keys(STAT).length > 0) {
+        const initializing = !mvuInitEmitted && Object.keys(STAT).length > 0;
+        if (initializing) {
           mvuInitEmitted = true;
           runRegisteredSchemas(STAT, true);
           emitMvuEvent(MVU_EVENTS.VARIABLE_INITIALIZED, makeMvuSnapshot(STAT), CURRENT_ID);
-        } else {
+        }
+        if (!initializing || isNewTurn) {
           emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_STARTED, prevSnap, incomingSnap);
-          emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, { variables: incomingSnap, message_id: incomingLastId });
-          runRegisteredSchemas(STAT, true);
+          if (commands?.length) emitMvuEvent(MVU_EVENTS.COMMAND_PARSED, prevSnap, commands, msg.latestTurn.narrative);
+          emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, { variables: incomingSnap, message_id: publicLastId, message_content: msg.latestTurn?.narrative || '' });
+          if (!initializing) runRegisteredSchemas(STAT, true);
           const finalSnap = makeMvuSnapshot(STAT);
           emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, finalSnap, prevSnap);
         }
-        eventEmit('VARIABLES_UPDATED', STAT);
+        if (statChanged) eventEmit('VARIABLES_UPDATED', STAT);
       }
 
       if (isNewTurn) {
-        eventEmit(tavern_events.MESSAGE_RECEIVED, incomingLastId);
-        eventEmit(tavern_events.GENERATION_ENDED, incomingLastId);
-        eventEmit(tavern_events.CHARACTER_MESSAGE_RENDERED, incomingLastId);
+        eventEmit(tavern_events.MESSAGE_RECEIVED, publicLastId);
+        eventEmit(eventTypes.MESSAGE_RECEIVED, publicLastId);
+        eventEmit(tavern_events.GENERATION_ENDED, publicLastId);
+        eventEmit(eventTypes.GENERATION_ENDED, publicLastId);
+        eventEmit(tavern_events.CHARACTER_MESSAGE_RENDERED, publicLastId);
       }
       if (statChanged || isNewTurn) postH();
     }
@@ -1607,34 +2141,53 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     } catch(e){}
   }
+  let measurementPending = false;
   function schedulePostH(){
-    postH();
-    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(postH);
-    setTimeout(postH, 80);
-    setTimeout(postH, 240);
-    setTimeout(postH, 450);
+    if (measurementPending) return;
+    measurementPending = true;
+    const measure = () => { measurementPending = false; postH(); };
+    if (typeof requestAnimationFrame === 'function') requestAnimationFrame(measure);
+    else setTimeout(measure, 0);
   }
   window.addEventListener('load', schedulePostH);
+  window.addEventListener('resize', schedulePostH);
+  document.addEventListener('load', schedulePostH, true);
   document.addEventListener('click', schedulePostH, true);
-  document.addEventListener('transitionend', postH, true);
+  document.addEventListener('transitionend', schedulePostH, true);
+  document.addEventListener('animationend', schedulePostH, true);
   window.addEventListener('DOMContentLoaded', function(){
     if (document.body) {
-      if (typeof ResizeObserver !== 'undefined') {
-        const ro = new ResizeObserver(postH);
+      const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedulePostH) : null;
+      let observing = false;
+      function updateSizeObserver(){
+        if (!ro) return;
+        // Nested card frames can set their own height inside a ResizeObserver. Observing
+        // their ancestors in the same delivery makes Chromium defer those notifications.
+        // Their height/style mutations already reach our outer MutationObserver.
+        const enabled = !document.body.querySelector('iframe');
+        if (enabled === observing) return;
+        observing = enabled;
+        if (!enabled) { ro.disconnect(); return; }
         ro.observe(document.body);
         for (let i = 0; i < document.body.children.length; i++){
           const el = document.body.children[i];
           if (el.tagName !== 'SCRIPT' && el.tagName !== 'STYLE') ro.observe(el);
         }
       }
+      updateSizeObserver();
       if (typeof MutationObserver !== 'undefined') {
-        new MutationObserver(schedulePostH).observe(document.body, {
+        new MutationObserver(records => {
+          if (records.some(record => record.type === 'childList')) updateSizeObserver();
+          schedulePostH();
+        }).observe(document.body, {
           childList: true,
           subtree: true,
+          characterData: true,
           attributes: true,
-          attributeFilter: ['class', 'style', 'open', 'hidden', 'aria-expanded'],
+          attributeFilter: ['class', 'style', 'height', 'width', 'open', 'hidden', 'aria-expanded'],
         });
       }
+      document.fonts?.addEventListener('loadingdone', schedulePostH);
     }
     schedulePostH();
   });
@@ -1646,11 +2199,17 @@ html,body{margin:0;padding:4px;height:auto!important;min-height:0!important;back
 *,*::before,*::after{box-sizing:inherit;}
 </style>`;
 
-  if (/<head\b[^>]*>/i.test(rawHtml)) {
-    return rawHtml.replace(/<head\b[^>]*>/i, (m) => `${m}${baseStyle}${bridgeScript}`);
+  // Only inspect the document prolog. Card scripts and templates can contain literal HTML tags.
+  const prolog = /\s+|<!--[\s\S]*?-->|<!doctype\b[^>]*>|<(html|head)(?=[\s>])(?:[^>"']|"[^"]*"|'[^']*')*>/iy;
+  let htmlEnd = 0;
+  for (let token = prolog.exec(rawHtml); token; token = prolog.exec(rawHtml)) {
+    const tag = token[1]?.toLowerCase();
+    if (tag === 'head') {
+      return rawHtml.slice(0, prolog.lastIndex) + baseStyle + bridgeScript + rawHtml.slice(prolog.lastIndex);
+    }
+    if (tag === 'html') htmlEnd = prolog.lastIndex;
   }
-  if (/<html\b[^>]*>/i.test(rawHtml)) {
-    return rawHtml.replace(/<html\b[^>]*>/i, (m) => `${m}<head><meta charset="utf-8" />${baseStyle}${bridgeScript}</head>`);
-  }
-  return `<!doctype html><html><head><meta charset="utf-8" />${baseStyle}${bridgeScript}</head><body>${rawHtml}</body></html>`;
+  const head = `<head><meta charset="utf-8" />${baseStyle}${bridgeScript}</head>`;
+  if (htmlEnd) return rawHtml.slice(0, htmlEnd) + head + rawHtml.slice(htmlEnd);
+  return `<!doctype html><html>${head}<body>${rawHtml}</body></html>`;
 }

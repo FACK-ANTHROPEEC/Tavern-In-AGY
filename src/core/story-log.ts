@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
 import { applyRegexScripts } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
+import { splitMvuNarrative } from './mvu-engine.js';
 import {
   buildFallbackSummary,
   extractMemorySummary,
@@ -13,6 +14,17 @@ import {
 
 function safeKey(key: string): string {
   return key.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+}
+
+export function storyTurnText(cleanedText: string, displayText?: string) {
+  const memory = extractMemorySummary(cleanedText);
+  return {
+    narrative: memory.strippedText,
+    displayNarrative: displayText === undefined || memory.matchedTag !== 'memory_summary'
+      ? displayText
+      : stripMemorySummaryTags(displayText),
+    memorySummary: memory.summary || undefined,
+  };
 }
 
 export function resolveStoryKey(cardId: string, slotId?: string): string {
@@ -182,12 +194,11 @@ export class StoryLogStore {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);
     if (target) {
-      const extracted = extractMemorySummary(narrative);
-      // Only strip our own <memory_summary> tag so editing prose never overwrites a manually edited summary later
-      target.narrative = extracted.matchedTag === 'memory_summary' ? extracted.strippedText : narrative;
-      if (extracted.summary) {
-        target.memorySummary = extracted.summary;
-      }
+      const { cleanedText, displayText } = splitMvuNarrative(narrative);
+      const text = storyTurnText(displayText === undefined ? narrative : cleanedText, displayText);
+      target.narrative = text.narrative;
+      target.displayNarrative = text.displayNarrative;
+      if (text.memorySummary) target.memorySummary = text.memorySummary;
       this.rewrite(storyKey, turns);
     }
     return turns;

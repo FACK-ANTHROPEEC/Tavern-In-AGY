@@ -61,9 +61,16 @@ export function handlePreInvocation(
       storage.saveSession(session);
       // Clear any orphaned side-pane staged input left behind from an unbound window
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
-      if (sharedOnBind.stagedSidePaneInput || sharedOnBind.stagedSidePaneInputAt) {
+      if (
+        sharedOnBind.stagedSidePaneInput ||
+        sharedOnBind.stagedSidePaneInputAt ||
+        sharedOnBind.stagedScriptPrompts ||
+        sharedOnBind.stagedScriptPromptsAt
+      ) {
         sharedOnBind.stagedSidePaneInput = undefined;
         sharedOnBind.stagedSidePaneInputAt = undefined;
+        sharedOnBind.stagedScriptPrompts = undefined;
+        sharedOnBind.stagedScriptPromptsAt = undefined;
         storage.saveSession(sharedOnBind);
       }
       if (!config.enabled) {
@@ -111,9 +118,14 @@ export function handlePreInvocation(
   }
   if (!session.rpModeActive && (config.directorMode || !config.statelessPerTurn)) {
     // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn
-    if (isSidePanePlaceholder(lastUserInput) && (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt)) {
+    if (
+      isSidePanePlaceholder(lastUserInput) &&
+      (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt)
+    ) {
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
+      shared.stagedScriptPrompts = undefined;
+      shared.stagedScriptPromptsAt = undefined;
       storage.saveSession(shared);
     }
     return {};
@@ -221,18 +233,26 @@ export function handlePreInvocation(
       shared.pendingDirectorInput = staged;
       shared.pendingDirectorInputAt = shared.stagedSidePaneInputAt ?? Date.now();
       shared.lastUserInputForCommit = staged;
+      const hasFreshScriptPrompts =
+        Array.isArray(shared.stagedScriptPrompts) &&
+        shared.stagedScriptPrompts.length > 0 &&
+        Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
+      shared.pendingDirectorScriptPrompts = hasFreshScriptPrompts ? shared.stagedScriptPrompts : undefined;
     } else if (isFromSidePanePlaceholder) {
       // P0-3 guard: an orphaned/expired side-pane placeholder must NEVER be treated as literal story input
       return {};
     } else {
       // User typed a real message directly in the main chatbox: never let stale stagedSidePaneInput hijack it
-      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt) {
+      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
+        shared.stagedScriptPrompts = undefined;
+        shared.stagedScriptPromptsAt = undefined;
       }
       shared.pendingDirectorInput = lastUserInput;
       shared.pendingDirectorInputAt = Date.now();
       shared.lastUserInputForCommit = lastUserInput;
+      shared.pendingDirectorScriptPrompts = undefined;
     }
 
     shared.directorTurnState = 'dispatched';
@@ -349,6 +369,12 @@ export function handlePreInvocation(
     sessionStartPrefix = startBundle.systemMessage;
   }
 
+  const hasFreshNonDirectorScriptPrompts =
+    Array.isArray(shared.stagedScriptPrompts) &&
+    shared.stagedScriptPrompts.length > 0 &&
+    Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
+  const scriptInjectedPrompts = hasFreshNonDirectorScriptPrompts ? shared.stagedScriptPrompts : undefined;
+
   const bundle = assemblePreInvocation({
     config,
     card,
@@ -356,6 +382,7 @@ export function handlePreInvocation(
     lorebooks,
     session,
     recentMessages: scanMessages,
+    scriptInjectedPrompts,
   });
 
   session.turnCount += 1;
@@ -376,6 +403,10 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   sharedForCommit.lastUserInputForCommit = lastUserInput;
+  if (sharedForCommit.stagedScriptPrompts || sharedForCommit.stagedScriptPromptsAt) {
+    sharedForCommit.stagedScriptPrompts = undefined;
+    sharedForCommit.stagedScriptPromptsAt = undefined;
+  }
   storage.saveSession(sharedForCommit);
 
   const combinedMessage = [sessionStartPrefix, bundle.systemMessage]

@@ -1,22 +1,28 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
+import { proxyChatApi } from './external-api-proxy.js';
 import { TavernStorage } from '../core/storage.js';
-import { parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
+import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
+import { withHelperScriptIds } from '../core/helper-scripts.js';
+import { nativeWorldInfo, applyNativeWorldInfo, worldInfoRevision } from '../core/world-info.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   applyMvuUpdates,
   extractInitVarFromLorebooks,
   extractInitVarFromText,
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
-import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
-import { createDefaultState, type CharacterCard, type Lorebook, type TavernConfig } from '../core/types.js';
+import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { createDefaultState, type CharacterCard, type Lorebook, type MvuCommand, type TavernConfig, type TavernHelperScript } from '../core/types.js';
+
+export { validateExternalProxyTargetUrl } from './external-api-proxy.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -43,7 +49,7 @@ function loadAppHtml(): string {
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
 }
 
-function collectDynamicResourceDomains(): string[] {
+export function collectDynamicResourceDomains(store: Pick<TavernStorage, 'listCards' | 'listPresets'> = storage): string[] {
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
     // Global image hosts
@@ -93,6 +99,11 @@ function collectDynamicResourceDomains(): string[] {
     'https://wx3.sinaimg.cn',
     'https://wx4.sinaimg.cn',
     // Git & public frontend / font CDNs
+    'https://*.github.io',
+    'https://*.gitlab.io',
+    'https://*.pages.dev',
+    'https://*.vercel.app',
+    'https://*.netlify.app',
     'https://raw.githubusercontent.com',
     'https://avatars.githubusercontent.com',
     'https://user-images.githubusercontent.com',
@@ -114,8 +125,17 @@ function collectDynamicResourceDomains(): string[] {
     'https://fonts.loli.net',
     'https://gstatic.loli.net',
   ]);
-  for (const card of storage.listCards()) {
-    for (const o of card.resourceOrigins ?? []) {
+  const cards = store.listCards();
+  const presets = store.listPresets();
+  // Older assets were saved before lorebooks, extension strings and presets were indexed.
+  for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+  for (const preset of presets) {
+    if (preset.resourceOrigins) continue;
+    for (const regex of preset.regexScripts ?? []) extractOriginsFromText(regex.replaceString, origins);
+    for (const helper of preset.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
+  }
+  for (const asset of [...cards, ...presets]) {
+    for (const o of asset.resourceOrigins ?? []) {
       if (!o || o.includes('..')) continue;
       try {
         const u = new URL(o);
@@ -128,6 +148,22 @@ function collectDynamicResourceDomains(): string[] {
     }
   }
   return Array.from(origins);
+}
+
+export function isOriginCoveredByResourceDomains(origin: string, domains: Iterable<string>): boolean {
+  let target: URL;
+  try { target = new URL(origin); } catch { return false; }
+  if (!['http:', 'https:'].includes(target.protocol)) return false;
+  for (const domain of domains) {
+    if (target.origin === domain) return true;
+    try {
+      const allowed = new URL(domain);
+      if (target.origin === allowed.origin) return true;
+      if (allowed.hostname.startsWith('*.') && target.protocol === allowed.protocol &&
+          target.port === allowed.port && target.hostname.endsWith(allowed.hostname.slice(1))) return true;
+    } catch { /* Ignore malformed CSP entries. */ }
+  }
+  return false;
 }
 
 function isHtmlBeautifyRegex(replaceString: string): boolean {
@@ -222,6 +258,13 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
   storage.saveSession(session);
 }
 
+function summarizeHelperScript(script: TavernHelperScript, index: number) {
+  return {
+    index, id: script.id, name: script.name, enabled: script.enabled,
+    button: script.button, charLength: script.content.length,
+  };
+}
+
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   const config = storage.getConfig();
   const cards = storage.listCards();
@@ -237,6 +280,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
+  const presetHelpers = activePresetObj?.tavernHelperScripts ?? [];
+  const activeHelpers = withHelperScriptIds([...presetHelpers, ...(activeCardObj?.tavernHelperScripts ?? [])]);
   const activeDisplayRegexScripts = opts?.omitAvatars
     ? undefined
     : [
@@ -271,9 +316,11 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         allGreetings,
         activeGreetingIndex,
         tags: c.tags,
+        avatar: c.avatar,
         avatarDataUrl,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
+        charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
         embeddedLorebookEntries: isActiveCard
           ? (c.embeddedLorebook?.entries ?? []).map((e) => ({
@@ -302,12 +349,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
             }))
           : undefined,
         helperScripts: isActiveCard
-          ? (c.tavernHelperScripts ?? []).map((s, idx) => ({
-              index: idx,
-              name: s.name,
-              enabled: s.enabled,
-              charLength: s.content.length,
-            }))
+          ? activeHelpers.slice(presetHelpers.length).map(summarizeHelperScript)
           : undefined,
         importedAt: c.importedAt,
       };
@@ -343,12 +385,9 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         minDepth: r.minDepth ?? null,
         maxDepth: r.maxDepth ?? null,
       })),
-      helperScripts: (p.tavernHelperScripts ?? []).map((s, idx) => ({
-        index: idx,
-        name: s.name,
-        enabled: s.enabled,
-        charLength: s.content.length,
-      })),
+      helperScripts: (p.id === config.activePresetId
+        ? activeHelpers.slice(0, presetHelpers.length)
+        : withHelperScriptIds(p.tavernHelperScripts ?? [])).map(summarizeHelperScript),
       importedAt: p.importedAt,
     })),
     activeDisplayRegexScripts,
@@ -365,52 +404,55 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     sessionState: session.state,
     statData: session.statData ?? {},
     latestOptions: session.latestOptions,
-    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
+    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, ...slimTurn }) =>
+      mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
     chatSlots,
     activeChatSlot,
     dataDir: storage.rootDir,
   };
 }
 
-const server = new McpServer({
+export const server = new McpServer({
   name: 'tavern-in-agy',
   version: '0.8.3',
 });
 
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
-server.resource(
-  'tavern-app',
-  APP_URI,
-  {
+function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
+  return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',
     _meta: {
       ui: {
         prefersBorder: false,
-        csp: {
-          resourceDomains: collectDynamicResourceDomains(),
-        },
+        csp: { resourceDomains },
       },
     },
-  } as Record<string, unknown>,
-  async () => ({
-    contents: [
-      {
-        uri: APP_URI,
-        mimeType: 'text/html;profile=mcp-app',
-        text: loadAppHtml(),
-        _meta: {
-          ui: {
-            prefersBorder: false,
-            csp: {
-              resourceDomains: collectDynamicResourceDomains(),
-            },
-          },
-        },
-      },
-    ],
-  }),
+  };
+}
+
+let lastServedResourceDomains = collectDynamicResourceDomains();
+const tavernAppResource = server.resource(
+  'tavern-app', APP_URI, buildAppResourceMetadata(lastServedResourceDomains),
+  async () => {
+    const metadata = buildAppResourceMetadata();
+    const text = loadAppHtml();
+    lastServedResourceDomains = metadata._meta.ui.csp.resourceDomains;
+    return { contents: [{ uri: APP_URI, mimeType: metadata.mimeType, text, _meta: metadata._meta }] };
+  },
 );
+
+function syncAppResourceMetadata() {
+  tavernAppResource.update({ metadata: buildAppResourceMetadata() });
+}
+
+function importBootstrapPayload(asset: { resourceOrigins?: string[] }) {
+  syncAppResourceMetadata();
+  const addedResourceOrigins = (asset.resourceOrigins ?? []).filter(
+    (origin) => !isOriginCoveredByResourceDomains(origin, lastServedResourceDomains),
+  );
+  return { ...buildBootstrapPayload(), addedResourceOrigins };
+}
 
 // Side-pane & Global Entrypoint Tool
 server.registerTool(
@@ -521,9 +563,11 @@ server.registerTool(
 
     // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
     const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+    const mvuCommands: MvuCommand[] = [];
     const mvuRes = applyMvuUpdates(session.statData ?? {}, args.narrative, {
       userName: config.userName || 'User',
       charName: activeCardForMvu?.name,
+      onCommand: command => mvuCommands.push(command),
     });
     session.statData = mvuRes.statData;
 
@@ -555,19 +599,13 @@ server.registerTool(
     }
 
     const storyKey = getActiveStoryKey(config);
-    const cleanedNarrative = mvuRes.cleanedText || args.narrative;
-    const extractedMem = extractMemorySummary(cleanedNarrative);
-    const persistedNarrative =
-      extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;
-    const resolvedMemorySummary =
-      extractedMem.summary ||
-      (args.summary && args.summary.trim()) ||
-      undefined;
+    const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
     const turn = storyLog.appendTurn(storyKey, {
       userMessage: resolvedUserMessage,
-      narrative: persistedNarrative,
+      ...text,
+      ...(mvuCommands.length ? { mvuCommands } : {}),
       thought: args.thought ?? undefined,
-      memorySummary: resolvedMemorySummary,
+      memorySummary: text.memorySummary || args.summary?.trim() || undefined,
       statsSnapshot: {
         location: st.location,
         timeOfDay: st.timeOfDay,
@@ -758,6 +796,18 @@ server.registerTool(
 
 const APP_ONLY_META = { ui: { visibility: ['app'] as const } };
 
+server.registerTool('story_app_proxy_chat_api', {
+  title: 'Card External Model API',
+  description: 'Forward an opted-in card request to its configured OpenAI-compatible endpoint.',
+  inputSchema: {
+    mode: z.enum(['status', 'generate', 'models_get']),
+    payload: z.record(z.unknown()).optional(),
+    url: z.string().optional(),
+    apiKey: z.string().optional(),
+  },
+  _meta: APP_ONLY_META,
+}, (args, { signal }) => proxyChatApi(args, storage.getConfig().allowExternalApiProxy === true, signal));
+
 server.registerTool(
   'story_app_bootstrap',
   {
@@ -774,7 +824,7 @@ server.registerTool(
 
 function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
   return {
-    uid: e.uid,
+    uid: /^(0|[1-9]\d*)$/.test(e.uid) && Number.isSafeInteger(Number(e.uid)) ? Number(e.uid) : e.uid,
     name: e.comment,
     comment: e.comment,
     enabled: e.enabled,
@@ -925,6 +975,71 @@ function normalizeSandboxEntryToLorebookEntry(
   };
 }
 
+export function sanitizeExportFilename(raw: string): string {
+  const base = path.basename(String(raw || '').replace(/\\/g, '/')).trim();
+  const cleaned = base
+    .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+    .replace(/\.+$/g, '')
+    .trim();
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return `tavern-export-${Date.now()}.json`;
+  }
+  return cleaned.slice(0, 120);
+}
+
+export function resolveExportDir(storageRoot = storage.rootDir): string {
+  if (process.env.TAVERN_EXPORT_DIR?.trim()) {
+    return path.resolve(process.env.TAVERN_EXPORT_DIR.trim());
+  }
+  const downloads = path.join(os.homedir(), 'Downloads');
+  if (fs.existsSync(downloads)) {
+    return downloads;
+  }
+  return path.join(storageRoot, 'exports');
+}
+
+const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
+
+server.registerTool(
+  'story_app_save_export',
+  {
+    title: 'Save Exported Card/Diagnostic File Locally',
+    description:
+      'Saves a user-triggered export file (e.g. character profile JSON, battle diagnostic JSON, backup JSON) into the local Downloads or exports directory when the host webview omits allow-downloads.',
+    inputSchema: {
+      filename: z.string(),
+      content: z.string(),
+      encoding: z.enum(['utf8', 'base64']).optional(),
+      mimeType: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ filename, content, encoding }) => {
+    const safeName = sanitizeExportFilename(filename);
+    const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
+    if (buf.byteLength > MAX_EXPORT_BYTES) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `导出文件超过 20MB 上限 (${buf.byteLength} bytes)` }],
+      };
+    }
+    const dir = resolveExportDir();
+    fs.mkdirSync(dir, { recursive: true });
+    const parsed = path.parse(safeName);
+    let candidate = safeName;
+    let targetPath = path.join(dir, candidate);
+    for (let i = 1; i < 1000 && fs.existsSync(targetPath); i++) {
+      candidate = `${parsed.name} (${i})${parsed.ext}`;
+      targetPath = path.join(dir, candidate);
+    }
+    fs.writeFileSync(targetPath, buf);
+    return {
+      content: [{ type: 'text', text: `已保存导出文件: ${targetPath}` }],
+      structuredContent: { ok: true, savedPath: targetPath, filename: candidate, bytes: buf.byteLength },
+    };
+  },
+);
+
 server.registerTool(
   'story_app_get_card_frontend',
   {
@@ -939,7 +1054,8 @@ server.registerTool(
     const config = storage.getConfig();
     const id = cardId ?? config.activeCardId;
     const card = id ? storage.getCard(id) : null;
-    if (!card) {
+    const activePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+    if (!card && (id || !activePreset)) {
       return {
         content: [{ type: 'text', text: 'no active card' }],
         structuredContent: {
@@ -951,26 +1067,27 @@ server.registerTool(
         },
       };
     }
-    const htmlTemplates = (card.regexScripts ?? [])
+    const htmlTemplates = (card?.regexScripts ?? [])
       .filter((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString))
       .map((r) => ({
         name: r.scriptName,
         findRegex: r.findRegex,
         html: r.replaceString
+          // A standalone preview has no regex match to supply the retained prose ($1).
+          .replace(/^\s*(?:\$(?:\d+|&)\s*)+(?=```|<!doctype\b|<html\b)/i, '')
           .replace(/^\s*```(?:html)?\s*/i, '')
           .replace(/\s*```\s*$/i, ''),
       }));
 
-    const activePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
-    const helperScripts = [
-      ...(activePreset?.tavernHelperScripts ?? []).filter((s) => s.enabled),
-      ...(card.tavernHelperScripts ?? []).filter((s) => s.enabled),
-    ];
+    const helperScripts = withHelperScriptIds([
+      ...(activePreset?.tavernHelperScripts ?? []),
+      ...(card?.tavernHelperScripts ?? []),
+    ]).filter((script) => script.enabled);
 
     // Send only lightweight worldbook names at bootstrap; full entries are fetched on-demand via
     // `story_app_get_worldbook` so huge worldbooks are never truncated or bloat startup payloads.
     const worldbookNames: string[] = [];
-    if (card.embeddedLorebook?.name) {
+    if (card?.embeddedLorebook?.name) {
       worldbookNames.push(card.embeddedLorebook.name);
     }
     for (const lbId of config.activeLorebookIds) {
@@ -983,75 +1100,84 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: {
-        cardId: card.id,
-        cardName: card.name,
+        cardId: card?.id ?? '',
+        cardName: card?.name ?? 'Character',
+        presetId: activePreset?.id ?? null,
         htmlTemplates,
         helperScripts,
-        customExtensions: card.customExtensions ?? {},
+        customExtensions: card?.customExtensions ?? {},
         worldbookNames,
-        charWorldbookName: card.embeddedLorebook?.name ?? null,
-        charData: {
+        charWorldbookName: card?.embeddedLorebook?.name ?? null,
+        charData: card ? {
           name: card.name,
+          avatar: card.avatar,
           description: card.description,
           personality: card.personality,
           scenario: card.scenario,
           first_mes: card.firstMessage,
           tags: card.tags,
-        },
+        } : undefined,
       },
     };
   },
 );
 
+function findBoundWorldbook(name: string, expectedCardId?: string) {
+  const cardId = storage.getConfig().activeCardId;
+  if (expectedCardId !== undefined && (cardId ?? '') !== expectedCardId) throw new Error('角色已切换，请重新读取世界书');
+  const card = cardId ? storage.getCard(cardId) : null;
+  const embedded = card?.embeddedLorebook;
+  if (card && embedded && [embedded.name, embedded.id, card.customExtensions?.world].includes(name)) {
+    return { book: embedded, save(book: Lorebook) { card.embeddedLorebook = book; storage.saveCard(card); } };
+  }
+  const book = storage.listLorebooks().find(item => item.name === name || item.id === name);
+  return book ? { book, save(next: Lorebook) { storage.saveLorebook(next); } } : null;
+}
+
 server.registerTool(
   'story_app_get_worldbook',
   {
-    title: 'Get Single Worldbook Entries On Demand',
-    description: 'Fetch full untruncated entries for a single worldbook (embedded or external) when requested by sandbox getWorldbook().',
+    title: 'Read Worldbook',
+    description: 'Read helper entries or a native World Info document. Paged reads stay within the side-pane transport limit.',
     inputSchema: {
-      bookName: z.string(),
+      bookName: z.string(), format: z.enum(['helper', 'native']).optional(),
+      offset: z.number().int().nonnegative().optional(), revision: z.string().optional(), cardId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName }) => {
-    const config = storage.getConfig();
-    const target = bookName.trim();
-    const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    if (
-      target &&
-      card?.embeddedLorebook &&
-      (card.embeddedLorebook.name === target || card.embeddedLorebook.id === target)
-    ) {
-      return {
-        content: [{ type: 'text', text: 'ok' }],
-        structuredContent: {
-          found: true,
-          bookName: card.embeddedLorebook.name,
-          entries: card.embeddedLorebook.entries.map(serializeWorldbookEntryForSandbox),
-        },
-      };
+  async ({ bookName, format, offset, revision, cardId }) => {
+    const target = findBoundWorldbook(bookName.trim(), cardId);
+    const book = target?.book;
+    const content = [{ type: 'text' as const, text: book ? 'ok' : 'not found' }];
+    if (!book) return { content, structuredContent: { found: false, bookName, entries: [] } };
+    const value = format === 'native' ? nativeWorldInfo(book) : book.entries.map(serializeWorldbookEntryForSandbox);
+    if (offset === undefined) {
+      return { content, structuredContent: { found: true, bookName: book.name, entries: value } };
     }
-    const matched = storage
-      .listLorebooks()
-      .find((b) => b.name === target || b.id === target);
-    if (matched) {
-      return {
-        content: [{ type: 'text', text: 'ok' }],
-        structuredContent: {
-          found: true,
-          bookName: matched.name,
-          entries: matched.entries.map(serializeWorldbookEntryForSandbox),
-        },
-      };
-    }
-    return {
-      content: [{ type: 'text', text: 'not found' }],
-      structuredContent: {
-        found: false,
-        bookName: target,
-        entries: [],
-      },
-    };
+    const json = JSON.stringify(value);
+    const actualRevision = worldInfoRevision(json);
+    if (revision && revision !== actualRevision) throw new Error('读取期间世界书已变更，请重新读取');
+    const next = Math.min(offset + 96 * 1024, json.length);
+    return { content, structuredContent: { found: true, revision: actualRevision, chunk: json.slice(offset, next), next: next < json.length ? next : null } };
+  },
+);
+
+server.registerTool(
+  'story_app_save_worldinfo',
+  {
+    title: 'Save World Info',
+    description: 'Save the native worldbook document after checking its revision and the active card.',
+    inputSchema: { bookName: z.string(), cardId: z.string(), revision: z.string(), jsonText: z.string().optional(), uploadId: z.string().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ bookName, cardId, revision, jsonText, uploadId }) => {
+    const target = findBoundWorldbook(bookName, cardId);
+    if (!target) throw new Error('找不到要保存的世界书');
+    if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
+    const document = JSON.parse(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '');
+    const next = applyNativeWorldInfo(target.book, document);
+    target.save(next);
+    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))) } };
   },
 );
 
@@ -1069,7 +1195,13 @@ server.registerTool(
   },
   async ({ bookName, entries, allowEmpty }) => {
     const config = storage.getConfig();
-    const normalizedEntries = entries.map((e, idx) => normalizeSandboxEntryToLorebookEntry(e, idx));
+    const previous = findBoundWorldbook(bookName)?.book.entries ?? [];
+    const byUid = new Map(previous.map(e => [e.uid, e]));
+    const normalizedEntries = entries.map((e, idx) => {
+      const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
+      const prior = byUid.get(normalized.uid);
+      return { ...prior, ...normalized };
+    });
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     if (
       bookName &&
@@ -1107,7 +1239,7 @@ server.registerTool(
     }
     return {
       content: [{ type: 'text', text: `worldbook not found: ${bookName}` }],
-      structuredContent: buildBootstrapPayload(),
+      isError: true,
     };
   },
 );
@@ -1208,7 +1340,7 @@ server.registerTool(
     }
     return {
       content: [{ type: 'text', text: `Imported card ${card.name}` }],
-      structuredContent: buildBootstrapPayload(),
+      structuredContent: importBootstrapPayload(card),
     };
   },
 );
@@ -1238,7 +1370,7 @@ server.registerTool(
     }
     return {
       content: [{ type: 'text', text: `Imported preset ${preset.name}` }],
-      structuredContent: buildBootstrapPayload(),
+      structuredContent: importBootstrapPayload(preset),
     };
   },
 );
@@ -1471,6 +1603,7 @@ server.registerTool(
     description: 'Update active card, preset, lorebooks, user persona, or injection settings.',
     inputSchema: {
       enabled: z.boolean().optional(),
+      allowExternalApiProxy: z.boolean().optional(),
       userName: z.string().optional(),
       userPersona: z.string().optional(),
       activeCardId: z.string().nullable().optional(),
@@ -1732,6 +1865,28 @@ server.registerTool(
 );
 
 server.registerTool(
+  'story_app_get_turn_stat_data',
+  {
+    title: 'Read Floor MVU Snapshot',
+    description: 'Read the MVU snapshot saved with one floor in the active card and chat slot.',
+    inputSchema: { cardId: z.string(), chatSlot: z.string(), turnId: z.string() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, chatSlot, turnId }) => {
+    const config = storage.getConfig();
+    const activeId = config.activeCardId || 'default';
+    const slot = config.activeChatSlots?.[activeId] || 'default';
+    const statData = cardId === activeId && chatSlot === slot
+      ? storyLog.readTurns(getActiveStoryKey(config)).find(turn => turn.turnId === turnId)?.statData
+      : undefined;
+    return {
+      content: [],
+      structuredContent: statData === undefined ? { found: false } : { found: true, statData },
+    };
+  },
+);
+
+server.registerTool(
   'story_app_edit_turn',
   {
     title: 'Edit Story Turn Narrative',
@@ -1792,6 +1947,16 @@ server.registerTool(
 
     // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
     syncSessionToStoryKey(config, storyKey);
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    shared.directorTurnState = 'idle';
+    shared.stagedSidePaneInput = undefined;
+    shared.stagedSidePaneInputAt = undefined;
+    shared.pendingDirectorInput = undefined;
+    shared.pendingDirectorInputAt = undefined;
+    shared.stagedScriptPrompts = undefined;
+    shared.stagedScriptPromptsAt = undefined;
+    shared.pendingDirectorScriptPrompts = undefined;
+    storage.saveSession(shared);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],
@@ -1863,24 +2028,38 @@ server.registerTool(
   {
     title: 'Stage Real User Input for Director Mode',
     description:
-      'Stages the real user turn text locally so the side-pane reader can send only a minimal floor-trigger signal to the main director chat.',
+      'Stages the real user turn text and any pre-generation helper-script prompt injections locally so the side-pane reader can send only a minimal floor-trigger signal to the main director chat.',
     inputSchema: {
-      text: z.string(),
+      text: z.string().optional(),
+      promptsOnly: z.boolean().optional(),
+      injectedPrompts: z.array(z.object({
+        id: z.string(),
+        content: z.string(),
+        position: z.string().optional(),
+        depth: z.number().optional(),
+        role: z.enum(['system', 'user', 'assistant']).optional(),
+        should_scan: z.boolean().optional(),
+      })).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text }) => {
-    const trimmed = text.trim();
+  async ({ text, promptsOnly, injectedPrompts }) => {
+    const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
     // Stage ONLY into stagedSidePaneInput (never pendingDirectorInput directly) so unbound / failed sends
     // can never hijack unrelated sessions or subagents; PreInvocation promotes it only after verifying rpModeActive.
-    session.stagedSidePaneInput = trimmed || undefined;
-    session.stagedSidePaneInputAt = trimmed ? now : undefined;
+    if (!promptsOnly) {
+      session.stagedSidePaneInput = trimmed || undefined;
+      session.stagedSidePaneInputAt = trimmed ? now : undefined;
+    }
+    const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
+    session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
+    session.stagedScriptPromptsAt = cleanedPrompts.length > 0 ? now : undefined;
     storage.saveSession(session);
     return {
       content: [{ type: 'text', text: 'staged' }],
-      structuredContent: { ok: true },
+      structuredContent: { ok: true, promptCount: cleanedPrompts.length },
     };
   },
 );
@@ -1910,6 +2089,7 @@ server.registerTool(
     }
     if (kind === 'preset') storage.deletePreset(id);
     if (kind === 'lorebook') storage.deleteLorebook(id);
+    syncAppResourceMetadata();
     return {
       content: [{ type: 'text', text: 'deleted' }],
       structuredContent: buildBootstrapPayload(),
@@ -1922,7 +2102,9 @@ async function main() {
   await server.connect(transport);
 }
 
-main().catch((err) => {
-  console.error('TavernInAGY MCP server error:', err);
-  process.exit(1);
-});
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  main().catch((err) => {
+    console.error('TavernInAGY MCP server error:', err);
+    process.exit(1);
+  });
+}

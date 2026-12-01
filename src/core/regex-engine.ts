@@ -9,6 +9,8 @@ export interface RegexRunOptions {
   /** 0 = latest message, 1 = previous message, etc. */
   depth: number;
   macroCtx?: MacroContext;
+  /** Supply the conventional status anchor on a committed assistant floor when its renderer consumes it. */
+  supplyMissingStatusPlaceholder?: boolean;
 }
 
 export type FloorSegment =
@@ -90,6 +92,9 @@ export function applyRegexScripts(
   if (!input || !scripts || scripts.length === 0) return input;
 
   let text = input;
+  const statusAnchor = '<StatusPlaceHolderImpl/>';
+  let needsAnchor = opts.supplyMissingStatusPlaceholder && opts.target === 'display' &&
+    opts.placement === 2 && !/<StatusPlaceHolderImpl\b/i.test(input);
 
   for (const script of scripts) {
     if (!shouldRunScript(script, opts)) continue;
@@ -111,6 +116,23 @@ export function applyRegexScripts(
 
     const rawReplace = script.replaceString ?? '';
     const trimStrings = script.trimStrings;
+
+    if (needsAnchor && /StatusPlaceHolderImpl/i.test(patternStr) &&
+        /<(?:!doctype|html|div|details|section|script|style|iframe)\b/i.test(rawReplace)) {
+      // Some saved turns lack the anchor. Let the card's own pattern decide whether
+      // it can consume it here, after the preceding display rules have run.
+      const candidate = text + '\n' + statusAnchor;
+      const existing = regex.test(text);
+      regex.lastIndex = 0;
+      if (!existing) {
+        const match = regex.exec(candidate);
+        if (match?.[0].endsWith(statusAnchor)) {
+          text = candidate;
+          needsAnchor = false;
+        }
+        regex.lastIndex = 0;
+      }
+    }
 
     try {
       text = text.replace(regex, (...args: unknown[]) => {
@@ -232,6 +254,7 @@ function pickTagIcon(tagLower: string): string {
 export function foldUnknownCustomTags(
   input: string,
   mode: 'fold' | 'keep' | 'hide' = 'fold',
+  hideUnmatchedUpdates = false,
 ): string {
   if (!input) return input;
 
@@ -247,6 +270,9 @@ export function foldUnknownCustomTags(
     /```[\s\S]*?```|<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>|<style\b[\s\S]*?<\/style>|<script\b[\s\S]*?<\/script>/gi,
     stash,
   );
+  if (hideUnmatchedUpdates) {
+    out = out.replace(/<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi, '');
+  }
 
   // 2. Strip leftover self-closing non-HTML placeholder tags (e.g. <StatusPlaceHolderImpl/>)
   out = out.replace(/<([a-zA-Z][\w:-]*)(?:\s[^>]*)?\s*\/>/g, (full, rawTag: string) => {

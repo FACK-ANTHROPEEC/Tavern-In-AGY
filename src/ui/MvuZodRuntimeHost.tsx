@@ -1,4 +1,8 @@
-import React, { useEffect, useMemo, useRef } from 'react';
+import React, { useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import { normalizeScriptButtons } from '../core/helper-scripts';
+import type { ScriptInjectedPrompt, TavernHelperScriptButton } from '../core/types';
+import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
+import type { SandboxExportHandler } from './export-bridge';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
@@ -6,7 +10,18 @@ import {
 } from './sandbox-shim';
 import type { CardFrontendPayload } from './TavernFrontendHost';
 
+export interface MvuZodRuntimeHandle {
+  clickButton: (scriptId: string, buttonName: string) => void;
+  prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
+}
+
 interface MvuZodRuntimeHostProps {
+  ref?: React.Ref<MvuZodRuntimeHandle>;
+  runtimeRevision?: number;
+  onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[]) => void;
+  onApiProxy?: SandboxApiProxy;
+  onExportFile?: SandboxExportHandler;
+  onReadyChange?: (ready: boolean) => void;
   frontend: CardFrontendPayload | null;
   statData: Record<string, unknown>;
   userName: string;
@@ -17,6 +32,7 @@ interface MvuZodRuntimeHostProps {
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string) => void;
+  onNotice?: (text: string) => void;
 }
 
 /**
@@ -25,6 +41,12 @@ interface MvuZodRuntimeHostProps {
  * stay active automatically across turns without requiring manual stage mounting.
  */
 export function MvuZodRuntimeHost({
+  ref,
+  runtimeRevision = 0,
+  onScriptButtonsSync,
+  onApiProxy,
+  onExportFile,
+  onReadyChange,
   frontend,
   statData,
   userName,
@@ -35,13 +57,41 @@ export function MvuZodRuntimeHost({
   onReplaceWorldbook,
   onSchemaCountChange,
   onScriptError,
+  onNotice,
 }: MvuZodRuntimeHostProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeLoadedRef = useRef<boolean>(false);
+  const pendingPreparesRef = useRef(new Map<string, { resolve: (prompts: ScriptInjectedPrompt[]) => void; timer: number }>());
+  const prepareSeqRef = useRef(0);
+  useImperativeHandle(ref, () => ({
+    clickButton(scriptId, buttonName) {
+      iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:scriptButtonClick', scriptId, buttonName }, '*');
+    },
+    prepareGeneration(userText, generationType = 'normal') {
+      const target = iframeRef.current?.contentWindow;
+      if (!target || !iframeLoadedRef.current) return Promise.resolve([]);
+      const requestId = `prep-${++prepareSeqRef.current}-${Date.now()}`;
+      return new Promise<ScriptInjectedPrompt[]>((resolve) => {
+        const timer = window.setTimeout(() => {
+          pendingPreparesRef.current.delete(requestId);
+          resolve([]);
+        }, 195_000);
+        pendingPreparesRef.current.set(requestId, { resolve, timer });
+        try {
+          target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType }, '*');
+        } catch {
+          window.clearTimeout(timer);
+          pendingPreparesRef.current.delete(requestId);
+          resolve([]);
+        }
+      });
+    },
+  }), []);
   const lastPushedJsonRef = useRef<string>('');
   const bakedStatJsonRef = useRef<string>('');
   const latestStatDataRef = useRef<Record<string, unknown>>(statData ?? {});
-  const prevTurnCountRef = useRef<number>(storyTurns.length);
+  const lastTurnIndex = storyTurns.at(-1)?.index ?? 0;
+  const prevTurnIndexRef = useRef(lastTurnIndex);
   const prevChatSlotRef = useRef<string | undefined>(chatSlot);
   const widgetId = useMemo(() => `mvuzod-${Math.random().toString(36).slice(2, 9)}`, []);
 
@@ -51,25 +101,52 @@ export function MvuZodRuntimeHost({
   const scriptsSignature = useMemo(
     () =>
       frontend
-        ? `${frontend.cardId}:${enabledScripts.map((s) => `${s.name}:${s.content.length}`).join('|')}`
+        ? JSON.stringify([frontend.cardId, frontend.presetId, runtimeRevision, enabledScripts.map(s => [s.id, s.name, s.content.length, s.button])])
         : '',
-    [frontend, enabledScripts],
+    [frontend, enabledScripts, runtimeRevision],
   );
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    for (const pending of pendingPreparesRef.current.values()) {
+      window.clearTimeout(pending.timer);
+      pending.resolve([]);
+    }
+    pendingPreparesRef.current.clear();
+    onReadyChange?.(false);
     onSchemaCountChange?.(0);
     iframeLoadedRef.current = false;
     lastPushedJsonRef.current = '';
-    prevTurnCountRef.current = storyTurns.length;
+    prevTurnIndexRef.current = lastTurnIndex;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [scriptsSignature, onSchemaCountChange]);
+  }, [scriptsSignature, userName, onSchemaCountChange, onReadyChange]);
 
   useEffect(() => {
     const onMessage = (evt: MessageEvent) => {
       if (evt.source !== iframeRef.current?.contentWindow) return;
       const msg = evt.data;
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
-      if (msg.type === 'tavern:schemaRegistered' && typeof msg.count === 'number') {
+      if (msg.type === 'tavern:alert' && typeof msg.text === 'string') {
+        onNotice?.(msg.text);
+      } else if (msg.type === 'tavern:apiProxy') {
+        void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
+        void onExportFile?.({
+          filename: msg.filename,
+          content: msg.content,
+          encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
+          mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
+        });
+      } else if (msg.type === 'tavern:prepareGenerationResult' && typeof msg.requestId === 'string') {
+        const pending = pendingPreparesRef.current.get(msg.requestId);
+        if (pending) {
+          window.clearTimeout(pending.timer);
+          pendingPreparesRef.current.delete(msg.requestId);
+          const prompts = Array.isArray(msg.prompts) ? (msg.prompts as ScriptInjectedPrompt[]) : [];
+          pending.resolve(prompts);
+        }
+      } else if (msg.type === 'tavern:scriptButtonsSync' && typeof msg.scriptId === 'string' && Array.isArray(msg.buttons)) {
+        onScriptButtonsSync?.(msg.scriptId, normalizeScriptButtons(msg.buttons));
+      } else if (msg.type === 'tavern:schemaRegistered' && typeof msg.count === 'number') {
         onSchemaCountChange?.(msg.count);
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         const nextJson = JSON.stringify(msg.statData);
@@ -108,14 +185,21 @@ export function MvuZodRuntimeHost({
       }
     };
     window.addEventListener('message', onMessage);
-    return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSchemaCountChange, onScriptError]);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      for (const pending of pendingPreparesRef.current.values()) {
+        window.clearTimeout(pending.timer);
+        pending.resolve([]);
+      }
+      pendingPreparesRef.current.clear();
+    };
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice]);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current) return;
     const curJson = JSON.stringify(statData ?? {});
-    const turnCountChanged = storyTurns.length !== prevTurnCountRef.current;
-    prevTurnCountRef.current = storyTurns.length;
+    const turnCountChanged = lastTurnIndex !== prevTurnIndexRef.current;
+    prevTurnIndexRef.current = lastTurnIndex;
     if (curJson === lastPushedJsonRef.current && !turnCountChanged) return;
     lastPushedJsonRef.current = curJson;
     const latestTurn = storyTurns.length > 0 ? storyTurns[storyTurns.length - 1] : null;
@@ -128,7 +212,7 @@ export function MvuZodRuntimeHost({
     } catch {
       // ignore if iframe not yet ready
     }
-  }, [statData, storyTurns, scriptsSignature]);
+  }, [statData, storyTurns, lastTurnIndex, scriptsSignature]);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current || !frontend?.worldbooks) return;
@@ -161,9 +245,11 @@ export function MvuZodRuntimeHost({
     bakedStatJsonRef.current = JSON.stringify(statData ?? {});
     const html = buildHelperScriptsStageHtml(enabledScripts);
     return buildSandboxedSrcDoc(html, {
+      helperRuntime: true,
       widgetId,
       charName: frontend.cardName,
       userName,
+      chatSlot,
       statData,
       storyTurns,
       customExtensions: frontend.customExtensions,
@@ -182,20 +268,22 @@ export function MvuZodRuntimeHost({
       key={scriptsSignature}
       ref={iframeRef}
       title="MVU Zod Background Sandbox"
-      sandbox="allow-scripts allow-same-origin"
+      sandbox="allow-scripts allow-same-origin allow-downloads"
       srcDoc={srcDoc}
       onLoad={() => {
         iframeLoadedRef.current = true;
-        prevTurnCountRef.current = storyTurns.length;
+        onReadyChange?.(true);
+        const turnCountChanged = lastTurnIndex !== prevTurnIndexRef.current;
+        prevTurnIndexRef.current = lastTurnIndex;
         const latest = latestStatDataRef.current;
         const curJson = JSON.stringify(latest ?? {});
         // Only push statSync if state changed since srcDoc was baked; otherwise record baked baseline
         // so stale onLoad snapshots never rebound over newer state.
-        if (curJson !== bakedStatJsonRef.current && curJson !== lastPushedJsonRef.current) {
+        if (turnCountChanged || (curJson !== bakedStatJsonRef.current && curJson !== lastPushedJsonRef.current)) {
           lastPushedJsonRef.current = curJson;
           try {
             iframeRef.current?.contentWindow?.postMessage(
-              { type: 'tavern:statSync', statData: latest },
+              { type: 'tavern:statSync', statData: latest, turnCountChanged, lastMessageId: lastTurnIndex, latestTurn: storyTurns.at(-1) },
               '*',
             );
           } catch {

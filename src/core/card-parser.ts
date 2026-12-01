@@ -1,8 +1,9 @@
 import crypto from 'node:crypto';
 import type { CharacterCard, Lorebook, RegexScript, TavernHelperScript } from './types.js';
 import { parseLorebookJson } from './lorebook-engine.js';
+import { normalizeScriptButtons } from './helper-scripts.js';
 
-function extractOriginsFromText(text: string, out: Set<string>): void {
+export function extractOriginsFromText(text: string, out: Set<string>): void {
   const matches = text.match(/https?:\/\/[a-zA-Z0-9.-]+(?::\d+)?/g);
   if (!matches) return;
   for (const m of matches) {
@@ -20,6 +21,26 @@ function extractOriginsFromText(text: string, out: Set<string>): void {
       // ignore invalid URL
     }
   }
+}
+
+function extractExtensionOrigins(extensions: Record<string, unknown>, origins: Set<string>): void {
+  const pending: unknown[] = [extensions];
+  const seen = new WeakSet<object>();
+  while (pending.length) {
+    const value = pending.pop();
+    if (typeof value === 'string') extractOriginsFromText(value, origins);
+    else if (value && typeof value === 'object' && !seen.has(value)) {
+      seen.add(value);
+      for (const child of Object.values(value)) pending.push(child);
+    }
+  }
+}
+
+export function addCardMediaOrigins(
+  lorebook: Lorebook | undefined, extensions: Record<string, unknown> | undefined, origins: Set<string>,
+): void {
+  for (const entry of lorebook?.entries ?? []) extractOriginsFromText(entry.content, origins);
+  if (extensions) extractExtensionOrigins(extensions, origins);
 }
 
 export function extractTavernHelperScripts(
@@ -43,7 +64,7 @@ export function extractTavernHelperScripts(
   }
 
   const out: TavernHelperScript[] = [];
-  for (const item of rawList) {
+  for (const [idx, item] of rawList.entries()) {
     if (!item || typeof item !== 'object') continue;
     const rec = item as Record<string, unknown>;
     const payload =
@@ -51,10 +72,16 @@ export function extractTavernHelperScripts(
     const content = String(payload.content ?? '');
     if (!content && !payload.name) continue;
     if (origins) extractOriginsFromText(content, origins);
+    const id = [payload.id, rec.id].find((id): id is string => typeof id === 'string' && !!id.trim());
+    const rawButton = payload.button as Record<string, unknown> | undefined;
     out.push({
+      id: id ?? `script-${idx}`,
       name: String(payload.name ?? 'Unnamed Script'),
       content,
       enabled: payload.enabled !== false,
+      ...(rawButton && typeof rawButton === 'object' ? {
+        button: { enabled: Boolean(rawButton.enabled), buttons: normalizeScriptButtons(rawButton.buttons) },
+      } : {}),
     });
   }
   return out;
@@ -135,6 +162,7 @@ export function parseCharacterCardJson(
   const data = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as Record<string, unknown>;
 
   const name = String(data.name ?? obj.name ?? opts?.fallbackName ?? 'Unnamed Character').trim();
+  const avatar = data.avatar ?? obj.avatar;
 
   let embeddedLorebook: Lorebook | undefined;
   if (data.character_book && typeof data.character_book === 'object') {
@@ -178,11 +206,9 @@ export function parseCharacterCardJson(
   );
 
   // Preserve arbitrary non-standard extension payloads (e.g. dch_portraits, dch_maps) generically
-  const customExtensions: Record<string, unknown> = {};
-  for (const [k, v] of Object.entries(ext)) {
-    if (k === 'regex_scripts' || k === 'tavern_helper') continue;
-    customExtensions[k] = v;
-  }
+  const customExtensions = Object.fromEntries(
+    Object.entries(ext).filter(([key]) => key !== 'regex_scripts' && key !== 'tavern_helper'),
+  );
 
   const firstMessage = String(data.first_mes ?? data.firstMessage ?? '');
   const rawAlts = data.alternate_greetings ?? data.alternateGreetings;
@@ -191,6 +217,7 @@ export function parseCharacterCardJson(
     : [];
 
   extractOriginsFromText(firstMessage, origins);
+  addCardMediaOrigins(embeddedLorebook, customExtensions, origins);
   for (const g of alternateGreetings) {
     extractOriginsFromText(g, origins);
   }
@@ -208,6 +235,7 @@ export function parseCharacterCardJson(
     postHistoryInstructions: String(data.post_history_instructions ?? data.postHistoryInstructions ?? ''),
     creatorNotes: String(data.creator_notes ?? data.creatorNotes ?? ''),
     tags,
+    avatar: typeof avatar === 'string' ? avatar : undefined,
     avatarDataUrl: opts?.avatarDataUrl,
     embeddedLorebook,
     regexScripts: regexScripts.length > 0 ? regexScripts : undefined,

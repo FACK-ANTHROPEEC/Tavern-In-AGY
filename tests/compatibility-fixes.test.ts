@@ -1,0 +1,800 @@
+import vm from 'node:vm';
+import fs from 'node:fs';
+import path from 'node:path';
+import http from 'node:http';
+import { channel } from 'node:diagnostics_channel';
+import { fileURLToPath } from 'node:url';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { parseCharacterCardJson } from '../src/core/card-parser.js';
+import { parsePresetJson } from '../src/core/preset-parser.js';
+import { withHelperScriptIds } from '../src/core/helper-scripts.js';
+import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
+import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
+import { createContextEventSource, ST_EVENT_TYPES } from '../src/ui/st-context';
+import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-proxy.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
+import { handleSessionStart } from '../src/agy/hook-session-start.js';
+
+const buttons = [{ name: 'Menu', visible: true }, { name: 'Debug', visible: false }];
+const menu = { enabled: true, buttons };
+
+/** Execute each classic script separately, dispatching the browser error event on parse failure. */
+function runStage(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [], readyState = 'loading') {
+  const posted: Array<Record<string, any>> = [];
+  const windowEvents = new EventTarget();
+  const documentEvents = new EventTarget();
+  const eventSource = createContextEventSource();
+  const parent = {
+    postMessage: (msg: Record<string, unknown>) => posted.push(structuredClone(msg)),
+    SillyTavern: { getContext: () => ({ eventSource }) },
+  };
+  const document = Object.assign(documentEvents, { readyState, baseURI: 'https://pane.example/', body: null });
+  const nativeFetch = vi.fn(async () => new Response('native'));
+  const frame = vm.createContext({
+    parent, document, fetch: nativeFetch, Headers, Response, Request, URL, console,
+    setTimeout, clearTimeout, addEventListener: windowEvents.addEventListener.bind(windowEvents),
+  });
+  frame.window = frame;
+  const html = buildSandboxedSrcDoc(buildHelperScriptsStageHtml(scripts), {
+    widgetId: 'stage', helperRuntime: true, charName: 'Alice', userName: 'User', statData: { hp: 5 }, chatSlot: 'slot2',
+    charWorldbookName: 'AliceBook', storyTurns: [{ index: 1, narrative: 'Opening' }],
+  });
+  for (const [, js] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+    try { new vm.Script(js).runInContext(frame); }
+    catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+      windowEvents.dispatchEvent(Object.assign(new Event('error'), { error, message: error.message }));
+    }
+  }
+  return {
+    frame, parent, posted, nativeFetch, eventSource,
+    ready: () => documentEvents.dispatchEvent(new Event('DOMContentLoaded')),
+    message: (data: unknown, source: unknown = parent) =>
+      windowEvents.dispatchEvent(Object.assign(new Event('message'), { data, source })),
+    errors: () => posted.filter(msg => msg.type === 'tavern:scriptError').map(msg => [msg.scriptName, msg.message]),
+  };
+}
+
+describe('classic helper script stages', () => {
+  it('executes static module declarations while preserving ordinary JavaScript text', async () => {
+    const content = [
+      "import 'https://imports.example/side.js';",
+      'import fallback, {',
+      '  alpha, beta as renamed',
+      "} from 'https://imports.example/named.js';",
+      'import * as lib from "https://imports.example/lib.js";',
+      'export const Schema = { text: "export const kept = 3;" };',
+      'export let count = 0;',
+      'export var total = 1;',
+      'export function fn() { return ++count; }',
+      'export async function read() { return fn() + total; }',
+      'export class Test {}',
+      'export default async function named() { return read(); }',
+      'export { Schema,',
+      '  count as counter };',
+      'const template = `unchanged',
+      "import 'https://template.example/no.js';",
+      'export const example = 3;',
+      'export { example };',
+      '`;',
+      "return [await named(), Schema.text, template, '</ScRiPt>'];",
+    ].join('\n');
+    const sanitized = sanitizeHelperScriptForInlineStage(content);
+    expect(sanitized).not.toMatch(/<\/script>/i);
+    expect(sanitized).toContain('// [stripped export]');
+    const result = await new vm.Script(`(async () => {\n${sanitized}\n})()`).runInNewContext();
+    expect(result).toEqual([2, 'export const kept = 3;', "unchanged\nimport 'https://template.example/no.js';\nexport const example = 3;\nexport { example };\n", '</ScRiPt>']);
+    expect(sanitizeHelperScriptForInlineStage("import('./local.js');\nimport local from './local.js'")).toContain("import local from './local.js'");
+  });
+
+  it.each([
+    ['{\\n value: 1\\n}', 'object'], ['function () {}', 'function'], ['async function () {}', 'function'],
+    ['class {}', 'function'], ['1 + 1', 'number'],
+  ])('compiles anonymous default exports (%s)', (expression, type) => {
+    const code = sanitizeHelperScriptForInlineStage('export default ' + expression.replaceAll('\\n', '\n') + ';');
+    expect(new vm.Script(`(() => { ${code}\n return typeof __tavernDefaultExport; })()`).runInNewContext()).toBe(type);
+  });
+
+  it('handles named default declarations, unicode imports and a pre-existing default binding', () => {
+    for (const declaration of ['function named() {}', 'async function named() {}', 'class named {}']) {
+      const source = "import 默认值 from 'https://imports.example/module';\nexport default " + declaration;
+      const code = sanitizeHelperScriptForInlineStage(source);
+      expect(new vm.Script(`(() => { ${code}\n return typeof named; })()`).runInNewContext()).toBe('function');
+    }
+    const code = sanitizeHelperScriptForInlineStage('const __tavernDefaultExport = 3;\nexport default { value: 4 };');
+    expect(new vm.Script(`(() => { ${code}\n return __tavernDefaultExport; })()`).runInNewContext()).toBe(3);
+  });
+
+  it('attributes a parse error before the body runs and clears both owner fields afterwards', () => {
+    const stage = runStage([
+      { id: 'a', name: 'NPC成长结算', content: 'window.ok = true;' },
+      { id: 'b', name: '变量结构', content: 'const invalid = ;' },
+      { id: 'c', name: '本地资料包', content: 'window.later = true;' },
+    ]);
+    expect(stage.errors()).toEqual([['变量结构', expect.any(String)]]);
+    expect(stage.frame.ok && stage.frame.later).toBe(true);
+    expect(stage.frame.__TAVERN_CURRENT_SCRIPT__).toBe('');
+    expect(stage.frame.__TAVERN_CURRENT_SCRIPT_ID__).toBe('');
+  });
+
+  it('retains the registering owner in DOM-ready callbacks and rejected async listeners', async () => {
+    const stage = runStage([
+      { id: 'first', name: '战力速算', content: `
+        $(() => { throw new Error('ready'); });
+        await Promise.resolve();
+        for (const register of [eventOn, eventOnce, eventMakeFirst, eventMakeLast]) {
+          register('go', async () => {
+            if (window.getScriptId() !== 'first') throw Error('incorrect owner');
+            await Promise.resolve(); throw Error('deferred');
+          });
+        }` },
+      { id: 'last', name: '本地资料包', content: 'window.last = getScriptName();' },
+    ]);
+    await Promise.resolve();
+    stage.ready();
+    stage.frame.eventEmit('go');
+    await new Promise(resolve => setImmediate(resolve));
+    expect(stage.errors()).toEqual([['战力速算', 'ready'], ...Array(4).fill(['战力速算', 'deferred'])]);
+    expect(stage.frame.__TAVERN_CURRENT_SCRIPT_ID__).toBe('');
+    expect(stage.frame.last).toBe('本地资料包');
+  });
+
+  it('registers metadata first, scopes same-name buttons, and syncs dynamic visibility once', async () => {
+    const content = `
+      await Promise.resolve();
+      eventOn(getButtonEvent('Menu'), async () => {
+        window.invocations.push([getScriptId(), TavernHelper.getScriptName(), window.getScriptId()]);
+        await Promise.resolve();
+        replaceScriptButtons([{ name: 'Menu', visible: false }]);
+        appendInexistentScriptButtons([{ name: 'Menu', visible: true }, { name: 'Other', visible: true }]);
+      });`;
+    const stage = runStage([
+      { id: 'a', name: 'A', button: menu, content: 'window.invocations = []; window.registered = window.__TAVERN_SCRIPT_REGISTRY__.size;' + content },
+      { id: 'b', name: 'B', button: menu, content },
+    ]);
+    await new Promise(resolve => setImmediate(resolve));
+    const msg = { type: 'tavern:scriptButtonClick', scriptId: 'b', buttonName: 'Menu' };
+    stage.message(msg, {});
+    stage.message(msg);
+    await new Promise(resolve => setImmediate(resolve));
+    expect(stage.frame.registered).toBe(2);
+    expect(stage.frame.invocations).toEqual([['b', 'B', 'b']]);
+    expect(stage.frame.__tavernGetScriptButtons('a')).toEqual(buttons);
+    expect(stage.frame.__tavernGetScriptButtons('b')).toEqual([{ name: 'Menu', visible: false }, { name: 'Other', visible: true }]);
+    const sync = stage.posted.filter(msg => msg.type === 'tavern:scriptButtonsSync');
+    expect(sync.map(msg => msg.scriptId)).toEqual(['b', 'b']);
+    expect(stage.frame.TavernHelper.getButtonEvent('Menu')).toBe('script_button::stage::Menu');
+    expect(stage.errors()).toEqual([]);
+  });
+
+  it('retains both legacy updaters when their private installer names and buttons coincide', () => {
+    const content = `
+      function install(W, name) {
+        const slot = '__WORLDBOOK_UPDATER__';
+        W[slot]?.destroy();
+        const sub = eventOn(getButtonEvent('Preview'), () => W.alert(name));
+        W[slot] = { destroy: () => sub.stop() };
+      }
+      install(window, getScriptName());`;
+    const stage = runStage([{ id: 'a', name: 'First', content }, { id: 'b', name: 'Second', content }]);
+    for (const scriptId of ['a', 'b']) {
+      expect(stage.frame.__tavernGetScriptButtons(scriptId)).toEqual([{ name: 'Preview', visible: true }]);
+      stage.message({ type: 'tavern:scriptButtonClick', scriptId, buttonName: 'Preview' });
+    }
+    expect(stage.posted.filter(msg => msg.type === 'tavern:alert').map(msg => msg.text)).toEqual(['First', 'Second']);
+    expect(stage.errors()).toEqual([]);
+  });
+
+  it('uses host chat indices for helper range reads and both sides of a turn', async () => {
+    const stage = runStage();
+    const row = (mes: string, is_user = false) => ({ mes, is_user, is_system: false });
+    const chat = [row('Greeting'), row('First input', true), row('First reply'), row('Second input', true)];
+    vi.spyOn(stage.parent.SillyTavern, 'getContext').mockImplementation(() => ({ eventSource: stage.eventSource, chat }));
+    const readEvent = vi.fn((id: number) => {
+      const last = stage.frame.getLastMessageId();
+      return [id, last, stage.frame.getChatMessages('0-' + last).at(-1).message];
+    });
+    stage.frame.eventOn(stage.frame.tavern_events.MESSAGE_SENT, readEvent);
+    stage.frame.eventOn(stage.frame.tavern_events.MESSAGE_RECEIVED, readEvent);
+    stage.message({ type: 'tavern:prepareGeneration', requestId: 'second', userText: 'Second input' });
+    await vi.waitFor(() => expect(stage.posted.some(msg => msg.type === 'tavern:prepareGenerationResult')).toBe(true));
+    expect(readEvent).toHaveLastReturnedWith([3, 3, 'Second input']);
+
+    chat.push(row('Second reply'));
+    stage.message({ type: 'tavern:statSync', turnCountChanged: true, lastMessageId: 2, statData: { hp: 5 },
+      latestTurn: { index: 2, narrative: 'Second reply' } });
+    expect(readEvent).toHaveLastReturnedWith([4, 4, 'Second reply']);
+  });
+
+  it('dispatches official MVU events and legacy aliases without duplicating listeners or local echoes', () => {
+    const { frame, message } = runStage();
+    const { Mvu, eventOn } = frame;
+    const official = vi.fn(), symbolic = vi.fn(), legacy = vi.fn(), parsed = vi.fn(), typo = vi.fn();
+    expect(Mvu.events.VARIABLE_UPDATE_ENDED).toBe('mag_variable_update_ended');
+    eventOn('mag_variable_update_ended', official);
+    eventOn(Mvu.events.VARIABLE_UPDATE_ENDED, symbolic);
+    eventOn('mvu_variable_update_ended', official);
+    eventOn('mvu_variable_update_ended', legacy);
+    eventOn('mag_variable_initiailized', typo);
+    eventOn('mag_command_parsed', parsed);
+    Mvu.replaceMvuData({ stat_data: { hp: 7 } });
+    message({ type: 'tavern:statSync', statData: { hp: 7 } });
+    for (const handler of [official, symbolic, legacy]) {
+      expect(handler).toHaveBeenCalledTimes(1);
+      expect(handler).toHaveBeenCalledWith(expect.objectContaining({ stat_data: { hp: 7 } }), expect.objectContaining({ stat_data: { hp: 5 } }));
+    }
+    const mvuCommands = [{ type: 'set', full_match: "_.set('hp', 9)", args: ['hp', '9'], reason: '' }];
+    const turn = { type: 'tavern:statSync', turnCountChanged: true, lastMessageId: 2, statData: { hp: 9 },
+      latestTurn: { index: 2, narrative: 'Updated', mvuCommands } };
+    message(turn);
+    message(turn);
+    expect(parsed).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ stat_data: { hp: 7 } }), mvuCommands, 'Updated');
+    expect(typo).toHaveBeenCalledTimes(1);
+    for (const handler of [official, symbolic, legacy]) expect(handler).toHaveBeenCalledTimes(2);
+  });
+
+  it('exposes character identity, request headers and removable worldbook listeners', async () => {
+    const { frame, eventSource } = runStage();
+    const ctx = frame.SillyTavern.getContext();
+    expect(ctx.characters[ctx.characterId]).toMatchObject({ avatar: 'Alice.png', data: { extensions: { world: 'AliceBook' } } });
+    expect(ctx.chatId).toBe('slot2');
+    expect(ctx.getRequestHeaders()).toEqual({ 'Content-Type': 'application/json' });
+    expect(frame.getRequestHeaders).toBe(ctx.getRequestHeaders);
+    expect(ctx.eventTypes.WORLDINFO_UPDATED).toBe('worldinfo_updated');
+    const listener = vi.fn(), once = vi.fn();
+    ctx.eventSource.on('worldinfo_updated', listener);
+    ctx.eventSource.once('worldinfo_updated', once);
+    await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, 'AliceBook', []);
+    ctx.eventSource.removeListener('worldinfo_updated', listener);
+    await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, 'AliceBook', []);
+    for (const handler of [listener, once]) expect(handler).toHaveBeenCalledExactlyOnceWith('AliceBook', []);
+  });
+});
+
+describe('card and preset compatibility metadata', () => {
+  it('preserves payload/record/fallback IDs and hidden buttons in both formats', () => {
+    const scripts = [
+      { id: 'outer', value: { id: 'inner', name: 'A', content: 'a', button: menu } },
+      { id: 'outer', value: { id: ' ', name: 'B', button: { enabled: false, buttons: [null, { name: '' }, { name: 'B' }] } } },
+      { name: 'C', content: '// https://scripts.example/c.js' },
+    ];
+    const card = parseCharacterCardJson({ extensions: { tavern_helper: [['scripts', scripts]] } });
+    const preset = parsePresetJson({ extensions: { TavernHelper: { scripts }, regex_scripts: [{ replaceString: '<img src="https://regex.example/p">' }] } });
+    expect(preset.tavernHelperScripts).toEqual(card.tavernHelperScripts);
+    expect(card.tavernHelperScripts).toMatchObject([
+      { id: 'inner', button: menu }, { id: 'outer', button: { enabled: false, buttons: [{ name: 'B', visible: true }] } }, { id: 'script-2' },
+    ]);
+    expect(preset.resourceOrigins?.sort()).toEqual(['https://regex.example', 'https://scripts.example']);
+    const resolved = withHelperScriptIds([{ id: 'script-1' }, {}, { id: 'script-1#2' }, { id: 'script-1' }]);
+    expect(new Set(resolved.map(s => s.id)).size).toBe(4);
+    expect(resolved[2].id).toBe('script-1#2');
+  });
+
+  it('collects nested media and lorebook origins, including deep and circular objects', () => {
+    const maps: Record<string, unknown> = { icon: 'https://maps.example/map.png' };
+    maps.self = maps;
+    let deep: unknown = [maps];
+    for (let i = 0; i < 12_000; i++) deep = { child: deep };
+    const card = parseCharacterCardJson({ data: {
+      extensions: { maps: [deep, maps] }, character_book: { entries: [{ content: 'https://lore.example/a.webm' }] },
+    } });
+    expect(card.resourceOrigins?.sort()).toEqual(['https://lore.example', 'https://maps.example']);
+  });
+});
+
+describe('external model fetch compatibility', () => {
+  it.each(['https://api.openai.com/v1', 'http://127.0.0.1:8045/v1', 'http://localhost/v1', 'http://[::1]/v1'])('accepts %s', url => {
+    expect(validateExternalProxyTargetUrl(url).ok).toBe(true);
+  });
+  it.each(['http://169.254.169.254/latest/meta-data', 'file:///etc/passwd', 'http://0.0.0.0:8000', 'http://[::]', 'http://[fe80::1]', 'http://metadata.google.internal.', 'https://metadata.goog'])('rejects %s', url => {
+    expect(validateExternalProxyTargetUrl(url).ok).toBe(false);
+  });
+
+  it('checks the final socket address before sending proxy credentials', async () => {
+    const socket = { remoteAddress: '0.0.0.0', destroy: vi.fn() };
+    const writing = channel('undici:client:sendHeaders');
+    vi.stubGlobal('fetch', async () => {
+      const request = {};
+      channel('undici:request:create').publish({ request });
+      writing.publish({ request, socket });
+      if (socket.destroy.mock.calls.length) throw new Error('closed');
+      return Response.json({ data: [] });
+    });
+    try {
+      writing.publish({ request: {}, socket });
+      expect(socket.destroy).not.toHaveBeenCalled();
+      const result = await proxyChatApi({ mode: 'status', url: 'http://127.0.0.1' }, true, new AbortController().signal);
+      expect(result.structuredContent.status).toBe(502);
+      expect(socket.destroy).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('passes unrelated fetch calls through and correlates a generated SSE response with the correct frame request', async () => {
+    const stage = runStage();
+    const route = '/api/backends/chat-completions/generate';
+    const external = new Request('https://media.example' + route, { method: 'POST', body: '{}' });
+    await stage.frame.fetch(external);
+    await stage.frame.fetch(route);
+    expect(stage.nativeFetch.mock.calls).toEqual([[external, undefined], [route, undefined]]);
+    const result = stage.frame.fetch(new Request('https://pane.example' + route, { method: 'POST', body: '{"stream":true}' }));
+    await new Promise(resolve => setImmediate(resolve));
+    const req = stage.posted.find(msg => msg.type === 'tavern:apiProxy')!;
+    expect(req).toMatchObject({ widgetId: 'stage', mode: 'generate', payload: { stream: true } });
+    stage.message({ ...req, type: 'tavern:apiProxyResponse', status: 403, body: {} }, {});
+    const proxy = vi.fn(async () => ({ status: 200, body: { model: 'test', choices: [{ message: { content: 'hello', tool_calls: [{ id: 'call' }] } }] } }));
+    await replyToApiProxy({ postMessage: (msg: unknown) => stage.message(msg) } as Window,
+      req as Parameters<typeof replyToApiProxy>[1], proxy);
+    const res: Response = await result;
+    expect(proxy).toHaveBeenCalledExactlyOnceWith('generate', { stream: true });
+    expect(res.headers.get('Content-Type')).toBe('text/event-stream');
+    const sse = await res.text();
+    expect(sse).toMatch(/data: \[DONE\]\n\n$/);
+    expect(JSON.parse(sse.split('\n')[0].slice(6)).choices[0].delta).toEqual({ content: 'hello', tool_calls: [{ index: 0, id: 'call' }] });
+  });
+
+  it('preserves JSON status errors and Retry-After even when streaming was requested', async () => {
+    const body = { error: { message: 'rate limited' } };
+    const proxy = vi.fn(async () => ({ status: 429, body, headers: { 'Retry-After': '12' } }));
+    const fetch = createChatApiFetch(vi.fn(), proxy, 'about:srcdoc');
+    const res = await fetch('/api/backends/chat-completions/generate', { method: 'POST', body: '{"stream":true}' });
+    expect(res.status).toBe(429);
+    expect(res.headers.get('Retry-After')).toBe('12');
+    expect(await res.json()).toEqual(body);
+  });
+
+  it('rejects malformed local request bodies and empty streaming completions with a JSON response', async () => {
+    const proxy = vi.fn(async () => ({ status: 200, body: { choices: [{ message: { content: '' } }] } }));
+    const fetch = createChatApiFetch(vi.fn(), proxy, 'https://pane.example/');
+    const route = '/api/backends/chat-completions/generate';
+    for (const body of ['malformed', 'null', '[]']) {
+      expect((await fetch(route, { method: 'POST', body })).status).toBe(400);
+    }
+    expect(proxy).not.toHaveBeenCalled();
+    const empty = await fetch(route, { method: 'POST', body: '{"stream":true}' });
+    expect(empty.status).toBe(422);
+    expect(await empty.json()).toMatchObject({ error: { message: expect.any(String) } });
+  });
+});
+
+describe('MCP App compatibility through the registered tools and resource', () => {
+  const client = new Client({ name: 'compatibility-tests', version: '1' });
+  const uri = 'ui://story-studio/app.html';
+  let serverModule: typeof import('../src/agy/mcp-server.js');
+  let dataDir: string;
+
+  beforeAll(async () => {
+    dataDir = fs.mkdtempSync(fileURLToPath(new URL('./.compat-data-', import.meta.url)));
+    vi.stubEnv('TAVERN_DATA_DIR', dataDir);
+    vi.stubEnv('TAVERN_APP_HTML', fileURLToPath(new URL('../src/ui/index.html', import.meta.url)));
+    serverModule = await import('../src/agy/mcp-server.js');
+    const [host, app] = InMemoryTransport.createLinkedPair();
+    await serverModule.server.connect(host);
+    await client.connect(app);
+  });
+  afterAll(async () => {
+    await client.close();
+    await serverModule?.server.close();
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  async function call(name: string, args: Record<string, unknown> = {}) {
+    const result = await client.callTool({ name, arguments: args });
+    expect(result.isError).not.toBe(true);
+    return result.structuredContent as Record<string, any>;
+  }
+
+  it('pages native World Info, persists edits without dropping fields, and rejects stale writes', async () => {
+    const imported = await call('story_app_import_card', { filename: 'worldinfo.json', setActive: true, jsonText: JSON.stringify({
+      name: 'World Info fixture', first_mes: 'opening', character_book: { name: 'Chapters', customMeta: { edition: 4 },
+        entries: [{ id: 13, comment: 'Chapter', content: '章'.repeat(105000), enabled: false, extensions: { position: 4, customFlag: 9 } }] },
+    }) });
+    const args = { cardId: imported.config.activeCardId, bookName: 'Chapters', format: 'native' };
+    const first = await call('story_app_get_worldbook', { ...args, offset: 0 });
+    expect(first.next).toBeGreaterThan(0);
+    const last = await call('story_app_get_worldbook', { ...args, offset: first.next, revision: first.revision });
+    const book = JSON.parse(first.chunk + last.chunk);
+    expect(book.entries['13']).toMatchObject({ uid: 13, disable: true, extensions: { customFlag: 9 } });
+    book.entries['13'].content = 'edited';
+    const save = { bookName: args.bookName, cardId: args.cardId, revision: first.revision, jsonText: JSON.stringify(book) };
+    await call('story_app_save_worldinfo', save);
+    const readback = await call('story_app_get_worldbook', { ...args, offset: 0 });
+    expect(JSON.parse(readback.chunk)).toEqual(book);
+    const stale = await client.callTool({ name: 'story_app_save_worldinfo', arguments: save });
+    expect(stale.isError).toBe(true);
+  });
+
+  it('awaits both chat-completion events and stages an appended chapter only once even when a preceding message is inserted', async () => {
+    const stage = runStage([{ id: 'chapters', name: 'Chapters', enabled: true, content: `
+      eventOn(tavern_events.CHAT_COMPLETION_PROMPT_READY, async payload => {
+        await Promise.resolve();
+        payload.chat.unshift({ role: 'system', content: 'Scene note' });
+        payload.chat.at(-1).content += '\\nChapter one';
+      });
+      eventOn(tavern_events.CHAT_COMPLETION_SETTINGS_READY, async request => {
+        await Promise.resolve();
+        request.messages = request.messages.map(message => ({ ...message }));
+        request.messages.at(-1).content += ' confirmed';
+      });
+    ` }]);
+    stage.ready();
+    stage.message({ type: 'tavern:prepareGeneration', requestId: 'chapter-1', userText: 'Player input' });
+    await vi.waitFor(() => expect(stage.posted.some(msg => msg.requestId === 'chapter-1')).toBe(true));
+    const result = stage.posted.find(msg => msg.requestId === 'chapter-1');
+    expect(result?.prompts.map((p: { content: string }) => p.content)).toEqual(['Scene note', 'Chapter one confirmed']);
+  });
+  async function listedDomains() {
+    const { resources } = await client.listResources();
+    const meta = resources.find(resource => resource.uri === uri)?._meta as { ui: { csp: { resourceDomains: string[] } } };
+    return meta.ui.csp.resourceDomains;
+  }
+
+  it('matches CSP wildcards by scheme, hostname boundary and port, and reads pre-indexed and legacy assets', () => {
+    const { collectDynamicResourceDomains, isOriginCoveredByResourceDomains: covered } = serverModule;
+    const card = parseCharacterCardJson({ extensions: { background: 'https://legacy.example/bg' } });
+    const preset = parsePresetJson({ extensions: { regex_scripts: [{ replaceString: 'https://preset.example/bg' }] } });
+    const domains = collectDynamicResourceDomains({
+      listCards: () => [{ ...card, resourceOrigins: ['https://exact.example'] }],
+      listPresets: () => [{ ...preset, resourceOrigins: undefined }],
+    });
+    expect(domains).toEqual(expect.arrayContaining(['https://legacy.example', 'https://preset.example', 'https://exact.example',
+      ...['github.io', 'gitlab.io', 'pages.dev', 'vercel.app', 'netlify.app'].map(host => 'https://*.' + host)]));
+    expect(covered('https://eriribot.github.io', domains)).toBe(true);
+    expect(covered('https://exact.example', domains)).toBe(true);
+    for (const origin of ['https://evilgithub.io', 'https://github.io', 'http://eriribot.github.io', 'https://eriribot.github.io:4040']) {
+      expect(covered(origin, domains)).toBe(false);
+    }
+  });
+
+  it('updates resources/list on both imports and deletion, and advances reopen detection only on resources/read', async () => {
+    await client.readResource({ uri });
+    const card = await call('story_app_import_card', {
+      filename: 'a.json', jsonText: JSON.stringify({ name: 'Alice', avatar: 'alice.webp', extensions: {
+        map: 'https://new.example/map', logo: 'https://eriribot.github.io/logo',
+        tavern_helper: { scripts: [{ id: 'file-a', name: 'Card helper', content: '// hello', button: menu }] },
+      } }),
+    });
+    expect(card.addedResourceOrigins).toEqual(['https://new.example']);
+    expect(card.cards[0].helperScripts[0]).toMatchObject({ id: 'file-a', button: menu });
+    expect(await listedDomains()).toContain('https://new.example');
+
+    const presetArgs = { filename: 'p.json', jsonText: JSON.stringify({ extensions: {
+      regex_scripts: [{ replaceString: 'https://new.example/map' }],
+      tavern_helper: { scripts: [{ id: 'file-b', name: 'Preset helper', content: '// https://preset-only.example/code', button: menu }] },
+    } }) };
+    const preset = await call('story_app_import_preset', presetArgs);
+    expect(preset.addedResourceOrigins.sort()).toEqual(['https://new.example', 'https://preset-only.example']);
+    expect(preset.presets[0].helperScripts[0]).toMatchObject({ id: 'file-b', button: menu });
+    const assets = await call('story_app_get_card_frontend');
+    expect(assets.helperScripts).toMatchObject([{ id: 'file-b', button: menu }, { id: 'file-a', button: menu }]);
+    expect(assets.charData.avatar).toBe('alice.webp');
+    const served = await client.readResource({ uri });
+    expect(served.contents[0]._meta).toMatchObject({ ui: { csp: { resourceDomains: await listedDomains() } } });
+    await call('story_app_delete_asset', { kind: 'preset', id: preset.config.activePresetId });
+    expect(await listedDomains()).not.toContain('https://preset-only.example');
+    expect((await call('story_app_import_preset', presetArgs)).addedResourceOrigins).toEqual([]);
+    await call('story_app_delete_asset', { kind: 'card', id: card.config.activeCardId });
+    expect((await call('story_app_get_card_frontend')).helperScripts).toMatchObject([{ id: 'file-b', button: menu }]);
+  });
+
+  it('delivers parsed commands with a new turn through both commit and side-pane polling', async () => {
+    const commit = await call('story_commit_turn', { narrative: "Turn <UpdateVariable>_.set('hp', 9);</UpdateVariable>" });
+    const commands = [{ type: 'set', args: ['hp', '9'], full_match: "_.set('hp', 9)", reason: '' }];
+    expect(commit.committedTurn.mvuCommands).toEqual(commands);
+    expect(commit.committedTurn.narrative).toBe('Turn');
+    expect((await call('story_app_bootstrap')).storyTurns.at(-1).mvuCommands).toEqual(commands);
+  });
+
+  it('keeps forwarding opt-in, probes model routes and sends one non-streaming completion to a local relay', async () => {
+    const requests: Array<{ path: string; method: string; headers: http.IncomingHttpHeaders; body?: Record<string, unknown> }> = [];
+    const relay = http.createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk);
+      requests.push({ path: req.url!, method: req.method!, headers: req.headers, body: chunks.length ? JSON.parse(Buffer.concat(chunks).toString()) : undefined });
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/v1/models') return res.end('[{"id":"local-test"}]');
+      if (req.url === '/v1/chat/completions') return res.end('{"choices":[{"message":{"content":"hello"}}]}');
+      if (req.url === '/auth/models') { res.writeHead(401, { 'Retry-After': '10' }); return res.end('{"error":{"message":"unauthorized"}}'); }
+      if (req.url === '/redirect/models') { res.writeHead(307, { Location: '/elsewhere' }); return res.end(); }
+      res.writeHead(404);
+      res.end('{}');
+    });
+    await new Promise<void>(resolve => relay.listen(0, '127.0.0.1', resolve));
+    const address = relay.address();
+    if (!address || typeof address === 'string') throw Error('Missing loopback listener');
+    const url = 'http://127.0.0.1:' + address.port;
+    const tool = 'story_app_proxy_chat_api';
+    try {
+      expect((await client.listTools()).tools.find(t => t.name === tool)?._meta?.ui).toEqual({ visibility: ['app'] });
+      const blocked = await call(tool, { mode: 'status', url });
+      expect(blocked.status).toBe(403);
+      expect(blocked.body.error.message).toContain('状态与设置');
+      expect(requests).toHaveLength(0);
+      await call('story_app_update_config', { allowExternalApiProxy: true });
+      expect((await call(tool, { mode: 'models_get', url: 'file:///invalid' })).status).toBe(400);
+      const status = await call(tool, { mode: 'status', payload: { reverse_proxy: url, proxy_password: 'test-only' } });
+      expect(status.body).toEqual({ data: [{ id: 'local-test' }] });
+      expect(requests.map(r => r.path)).toEqual(['/models', '/v1/models']);
+      expect(requests[0].headers.authorization).toBe('Bearer test-only');
+      const auth = await call(tool, { mode: 'models_get', url: url + '/auth/models' });
+      expect(auth).toMatchObject({ status: 401, headers: { 'Retry-After': '10' } });
+      expect(requests).toHaveLength(3);
+      const response = await call(tool, { mode: 'generate', payload: {
+        custom_url: url, model: 'local-test', messages: [], top_p: 0.8, proxy_password: 'test-only', stream: true, internal: 'omit',
+        custom_include_headers: '{"X-Card":"example"}', custom_include_body: { temperature: 0.4, stream: true },
+      } });
+      expect(response.status).toBe(200);
+      expect(requests.at(-1)).toMatchObject({ path: '/v1/chat/completions', method: 'POST', headers: { 'x-card': 'example' } });
+      expect(requests.at(-1)?.body).toEqual({ model: 'local-test', messages: [], top_p: 0.8, temperature: 0.4, stream: false });
+      expect((await call(tool, { mode: 'models_get', url: url + '/redirect/models' })).status).toBe(502);
+      expect(requests.at(-1)?.path).toBe('/redirect/models');
+      expect(fs.readFileSync(path.join(dataDir, 'config.json'), 'utf8')).not.toContain('test-only');
+      await call('story_app_update_config', { allowExternalApiProxy: false });
+      expect((await call(tool, { mode: 'generate', url })).status).toBe(403);
+      expect(requests).toHaveLength(5);
+    } finally {
+      await new Promise<void>((resolve, reject) => relay.close(err => err ? reject(err) : resolve()));
+    }
+  });
+
+  it('awaits pre-generation secondary model exactly once, injects its marker into the same AGY turn, and cleans up on rollback', async () => {
+    const mockSubModelCalls: Array<{ mode: string; payload: Record<string, unknown> }> = [];
+    const marker = 'SUBMODEL_MARKER_BATTLE_4291';
+    const stage = runStage([
+      {
+        id: 'battle-323',
+        name: '战力速算',
+        content: `
+          let started = null;
+          let draftRef = '';
+          function isMainGen(type, options, dryRun) {
+            return dryRun === false
+              && [undefined, '', 'normal', 'continue', 'regenerate', 'swipe'].includes(type)
+              && options && Object.hasOwn(options, 'automatic_trigger') && Object.hasOwn(options, 'quiet_prompt')
+              && !options.quiet_prompt && !options.quietToLoud && !options.signal?.aborted;
+          }
+          function needInject() {
+            const last = getLastMessageId();
+            const rows = getChatMessages(Math.max(0, last - 3) + '-' + last) || [];
+            const user = [...rows].reverse().find(m => m.role === 'user' || m.is_user === true);
+            return Boolean(user && String(user.message || user.mes || '').trim());
+          }
+          eventOn(tavern_events.MESSAGE_SENT, () => {
+            // Dry preview must never hit the secondary model
+            window.__previewSawUser = needInject();
+          });
+          eventOn(tavern_events.GENERATION_STARTED, (type, options, dryRun) => {
+            if (!isMainGen(type, options, dryRun)) return;
+            started = { type, signal: options.signal };
+          });
+          eventOn(tavern_events.GENERATION_AFTER_COMMANDS, async (type, options, dryRun) => {
+            if (!isMainGen(type, options, dryRun) || !started || started.type !== type || started.signal !== options.signal) return;
+            started = null;
+            if (!needInject()) return;
+            const res = await fetch('/api/backends/chat-completions/generate', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ custom_url: 'http://127.0.0.1:9999', model: 'mock-sub', messages: [{ role: 'user', content: 'calc' }] }),
+            });
+            const data = await res.json();
+            const tag = data.choices[0].message.content;
+            injectPrompts([{ id: 'dsh-battle', position: 'in_chat', depth: 0, role: 'system', content: '[战前解析] ' + tag, should_scan: false, filter: needInject }]);
+          });
+        `,
+      },
+    ]);
+
+    // Respond to sandbox tavern:apiProxy messages with a mock secondary model returning our marker
+    const origPost = stage.parent.postMessage;
+    stage.parent.postMessage = (msg: Record<string, unknown>) => {
+      origPost(msg);
+      if (msg.type === 'tavern:apiProxy') {
+        mockSubModelCalls.push({ mode: String(msg.mode), payload: (msg.payload ?? {}) as Record<string, unknown> });
+        stage.message({
+          type: 'tavern:apiProxyResponse',
+          widgetId: msg.widgetId,
+          requestId: msg.requestId,
+          status: 200,
+          body: { choices: [{ message: { content: marker } }] },
+        });
+      }
+    };
+
+    stage.message({ type: 'tavern:prepareGeneration', requestId: 'prep-1', userText: '我拔剑迎战秦珏！', generationType: 'normal' });
+    await new Promise(resolve => setTimeout(resolve, 40));
+
+    expect(stage.frame.__previewSawUser).toBe(true);
+    expect(mockSubModelCalls).toHaveLength(1);
+    const prepResult = stage.posted.find(m => m.type === 'tavern:prepareGenerationResult' && m.requestId === 'prep-1');
+    expect(prepResult).toBeDefined();
+    expect(prepResult?.prompts).toEqual([
+      expect.objectContaining({ id: 'dsh-battle', content: '[战前解析] ' + marker, position: 'in_chat', depth: 0, role: 'system' }),
+    ]);
+
+    // Feed staged user input + injectedPrompts into real MCP staging -> Director PreInvocation -> Writer SessionStart
+    const cardImport = await call('story_app_import_card', {
+      filename: 'battle.json',
+      jsonText: JSON.stringify({ name: 'BattleCard', first_mes: 'Opening scene.' }),
+      setActive: true,
+    });
+    expect(cardImport.config.activeCardId).toBeTruthy();
+
+    await call('story_app_stage_director_input', {
+      text: '我拔剑迎战秦珏！',
+      injectedPrompts: prepResult?.prompts,
+    });
+
+    const store = new TavernStorage(dataDir);
+    // Bind RP mode in main conversation and run Director PreInvocation
+    handlePreInvocation({ conversationId: 'conv-main', lastUserInput: '/rp' }, store);
+    // Re-stage after /rp bind (since /rp clears orphaned pre-bind staged inputs)
+    await call('story_app_stage_director_input', {
+      text: '我拔剑迎战秦珏！',
+      injectedPrompts: prepResult?.prompts,
+    });
+    const directorOut = handlePreInvocation({ conversationId: 'conv-main', lastUserInput: '第 #1 楼 · 开始演绎' }, store);
+    expect(directorOut.injectSteps?.[0]?.systemMessage.systemMessage).toContain('Story Director');
+
+    // Spawned writer subagent SessionStart MUST receive the exact marker BEFORE writing prose
+    const writerOut = handleSessionStart({ conversationId: 'conv-writer-1' }, store);
+    const writerPrompt = (writerOut.injectSteps ?? []).map(s => s.systemMessage.systemMessage).join('\n');
+    expect(writerPrompt).toContain('[Current Turn User Input]\n我拔剑迎战秦珏！');
+    expect(writerPrompt).toContain('[战前解析] ' + marker);
+    expect(writerPrompt.indexOf('[战前解析] ' + marker)).toBeGreaterThan(writerPrompt.indexOf('[Current Turn User Input]'));
+
+    // Subsequent writer without a new staged prompt must NOT see stale marker
+    expect(store.getSession('default').pendingDirectorScriptPrompts).toBeUndefined();
+    expect(store.getSession('default').stagedScriptPrompts).toBeUndefined();
+
+    // Verify rollback clears director state & sandbox prunes rolled-back turns with MESSAGE_DELETED
+    const deletedEvents: number[] = [];
+    stage.frame.eventOn(stage.frame.tavern_events.MESSAGE_DELETED, (id: number) => deletedEvents.push(id));
+    stage.message({ type: 'tavern:statSync', statData: { hp: 5 }, turnCountChanged: true, lastMessageId: 0 });
+    expect(deletedEvents).toEqual([0]);
+    expect(stage.frame.getLastMessageId()).toBe(0);
+
+    await call('story_commit_turn', { narrative: 'First floor prose.' });
+    const boot1 = await call('story_app_bootstrap');
+    const turnId = boot1.storyTurns.at(-1).turnId;
+    await call('story_app_stage_director_input', { text: 'stale', injectedPrompts: prepResult?.prompts });
+    const rolled = await call('story_app_rollback_turn', { turnId, inclusive: false });
+    expect(rolled.storyTurns).toHaveLength(0);
+    const afterRollback = store.getSession('default');
+    expect(afterRollback.directorTurnState).toBe('idle');
+    expect(afterRollback.stagedSidePaneInput).toBeUndefined();
+    expect(afterRollback.stagedScriptPrompts).toBeUndefined();
+
+    // Ensure TavernFrontendHost never mounts a duplicate helper-scripts iframe (single-instance floating balls)
+    const hostSource = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), '../src/ui/TavernFrontendHost.tsx'), 'utf8');
+    expect(hostSource).not.toContain('buildHelperScriptsStageHtml');
+  });
+
+  it('publishes initializeGlobal to the shared parent window and supports cross-iframe jQuery .ready() and node wrapping', async () => {
+    const sharedParent: Record<string, any> = {
+      document: {},
+      postMessage: () => {},
+      SillyTavern: { getContext: () => ({ eventSource: createContextEventSource() }) },
+    };
+    function bootFrame(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = []) {
+      const winEvents = new EventTarget();
+      const docEvents = new EventTarget();
+      const doc = Object.assign(docEvents, {
+        nodeType: 9,
+        readyState: 'complete',
+        baseURI: 'https://pane.example/',
+        body: null,
+        querySelectorAll: () => [],
+      });
+      const frame = vm.createContext({
+        parent: sharedParent,
+        document: doc,
+        fetch: vi.fn(async () => new Response('ok')),
+        Headers, Response, Request, URL, console, setTimeout, clearTimeout,
+        addEventListener: winEvents.addEventListener.bind(winEvents),
+        dispatchEvent: winEvents.dispatchEvent.bind(winEvents),
+      });
+      frame.window = frame;
+      const html = buildSandboxedSrcDoc(buildHelperScriptsStageHtml(scripts), {
+        widgetId: 'f', charName: 'Char', userName: 'User', statData: {}, storyTurns: [],
+      });
+      for (const [, js] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
+        new vm.Script(js).runInContext(frame);
+      }
+      return { frame, winEvents };
+    }
+
+    // Frame B waits before Frame A publishes, and also checks sharedParent.DSHStatic453 directly
+    const floorFrame = bootFrame();
+    const waitPromise = floorFrame.frame.waitGlobalInitialized('DSHStatic453');
+    const helperFrame = bootFrame([
+      { id: 'pub', name: '公共静态资料', content: 'initializeGlobal("DSHStatic453", { revision: 453, ok: true });' },
+    ]);
+    await expect(waitPromise).resolves.toEqual({ revision: 453, ok: true });
+    expect(sharedParent.DSHStatic453).toEqual({ revision: 453, ok: true });
+    expect(floorFrame.frame.DSHStatic453).toEqual({ revision: 453, ok: true });
+
+    // Cross-iframe jQuery: childDoc (loading -> DOMContentLoaded) & cross-realm Element node
+    const childDocEvents = new EventTarget();
+    const childEl = { nodeType: 1, textContent: '初见', ownerDocument: null as unknown };
+    const childDoc = Object.assign(childDocEvents, {
+      nodeType: 9,
+      readyState: 'loading',
+      querySelectorAll: (sel: string) => (sel === '#scrollRoller' ? [childEl] : []),
+    });
+    childEl.ownerDocument = childDoc;
+
+    const base$ = floorFrame.frame.$;
+    const scoped = (selector: unknown, context?: unknown) =>
+      typeof selector === 'function' ? base$(childDoc).ready(selector) : base$(selector, context === undefined ? childDoc : context);
+
+    expect(scoped(childDoc).length).toBe(1);
+    expect(scoped(childEl).length).toBe(1);
+    expect(scoped(childEl).text()).toBe('初见');
+    expect(scoped('#scrollRoller').text()).toBe('初见');
+
+    let readyFired = 0;
+    scoped(() => { readyFired += 1; });
+    expect(readyFired).toBe(0);
+    childDoc.readyState = 'complete';
+    childDocEvents.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(readyFired).toBe(1);
+    // Already-complete childDoc invokes .ready() synchronously
+    scoped(() => { readyFired += 1; });
+    expect(readyFired).toBe(2);
+
+    // pagehide on helperFrame cleans up sharedParent global cleanly
+    helperFrame.winEvents.dispatchEvent(new Event('pagehide'));
+    expect(sharedParent.DSHStatic453).toBeUndefined();
+  });
+
+  it('saves exported JSON files safely via story_app_save_export and enables allow-downloads on sandbox iframes', async () => {
+    const exportDir = path.join(dataDir, 'test-exports');
+    const prevExportDir = process.env.TAVERN_EXPORT_DIR;
+    process.env.TAVERN_EXPORT_DIR = exportDir;
+    try {
+      const sampleJson = JSON.stringify({ n: '魏元昊', version: 389, ok: true }, null, 2);
+      const first = await call('story_app_save_export', {
+        filename: '大凉龙虎传人设_魏元昊.json',
+        content: sampleJson,
+        encoding: 'utf8',
+      });
+      expect(first.ok).toBe(true);
+      expect(first.filename).toBe('大凉龙虎传人设_魏元昊.json');
+      expect(JSON.parse(fs.readFileSync(first.savedPath, 'utf8'))).toEqual({ n: '魏元昊', version: 389, ok: true });
+
+      // Duplicate filename does not overwrite existing file
+      const second = await call('story_app_save_export', {
+        filename: '大凉龙虎传人设_魏元昊.json',
+        content: '{"copy":2}',
+      });
+      expect(second.filename).toBe('大凉龙虎传人设_魏元昊 (1).json');
+      expect(JSON.parse(fs.readFileSync(second.savedPath, 'utf8'))).toEqual({ copy: 2 });
+      expect(JSON.parse(fs.readFileSync(first.savedPath, 'utf8'))).toEqual({ n: '魏元昊', version: 389, ok: true });
+
+      // Path traversal is stripped to safe basename inside exportDir
+      const safe = await call('story_app_save_export', {
+        filename: '..\\..\\outside/nested/diag.json',
+        content: '{"safe":true}',
+      });
+      expect(path.dirname(safe.savedPath)).toBe(path.resolve(exportDir));
+      expect(safe.filename).toBe('diag.json');
+    } finally {
+      if (prevExportDir === undefined) delete process.env.TAVERN_EXPORT_DIR;
+      else process.env.TAVERN_EXPORT_DIR = prevExportDir;
+    }
+
+    // Verify all inner <iframe ... sandbox="..."> elements include allow-downloads
+    const rootDir = path.dirname(fileURLToPath(import.meta.url));
+    for (const rel of ['../src/ui/FloorRenderer.tsx', '../src/ui/MvuZodRuntimeHost.tsx', '../src/ui/TavernFrontendHost.tsx']) {
+      const code = fs.readFileSync(path.join(rootDir, rel), 'utf8').replace(/\/\*[\s\S]*?\*\//g, '');
+      const matches = [...code.matchAll(/<iframe\b[^>]*\bsandbox="([^"]+)"/g)];
+      expect(matches.length).toBeGreaterThan(0);
+      for (const m of matches) expect(m[1]).toContain('allow-downloads');
+    }
+  });
+});

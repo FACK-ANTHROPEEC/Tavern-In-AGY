@@ -1,13 +1,18 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
-import type { MemoryPluginConfig, RegexScript } from '../core/types';
+import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelperScript, TavernHelperScriptButton } from '../core/types';
+import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
+import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
+import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo } from './world-info';
+import { createContextEventSource, ST_EVENT_TYPES } from './st-context';
 import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
-import { MvuZodRuntimeHost } from './MvuZodRuntimeHost';
+import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
+import { StoryFloor } from './StoryFloor';
 import { isProseBeautifierScript, type SandboxWorldbookEntry } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
@@ -26,7 +31,7 @@ interface EmbeddedLoreEntrySummary {
   order: number;
 }
 
-interface HelperScriptSummary {
+interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
   index: number;
   name: string;
   enabled: boolean;
@@ -44,8 +49,10 @@ interface CardSummary {
   activeGreetingIndex?: number;
   tags: string[];
   avatarDataUrl?: string;
+  avatar?: string;
   hasEmbeddedLorebook: boolean;
   embeddedLorebookName?: string;
+  charWorldbookName?: string;
   embeddedLorebookCount: number;
   embeddedLorebookEntries?: EmbeddedLoreEntrySummary[];
   hasFrontendHtml?: boolean;
@@ -116,6 +123,7 @@ interface StoryTurnItem {
   index: number;
   userMessage?: string;
   narrative: string;
+  displayNarrative?: string;
   memorySummary?: string;
   statsSnapshot?: {
     location?: string;
@@ -136,6 +144,7 @@ interface ChatSlotSummary {
 
 interface TavernConfig {
   enabled: boolean;
+  allowExternalApiProxy?: boolean;
   userName: string;
   userPersona: string;
   activeCardId: string | null;
@@ -160,6 +169,7 @@ interface TavernConfig {
 }
 
 interface BootstrapData {
+  addedResourceOrigins?: string[];
   config: TavernConfig;
   cards: CardSummary[];
   presets: PresetSummary[];
@@ -184,6 +194,11 @@ export function AppView() {
   const [data, setData] = useState<BootstrapData | null>(null);
   const [tab, setTab] = useState<TabKey>('chat');
   const [statusMsg, setStatusMsg] = useState<string>('正在连接 TavernInAGY 本地引擎...');
+  const [helperNotice, setHelperNotice] = useState('');
+  const noticeDialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
+  }, [helperNotice]);
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
   const [canMessage, setCanMessage] = useState(false);
@@ -197,6 +212,74 @@ export function AppView() {
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
+  const [runtimeRevision, setRuntimeRevision] = useState(0);
+  const [runtimeReady, setRuntimeReady] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
+  const pendingUserTextRef = useRef<string | null>(null);
+  const [buttonOverrides, setButtonOverrides] = useState(() => new Map<string, TavernHelperScriptButton[]>());
+  const [newOrigins, setNewOrigins] = useState<string[]>([]);
+  const [pendingProxySetting, setPendingProxySetting] = useState<boolean | null>(null);
+  const proxyScope = JSON.stringify([data?.config.activeCardId, data?.activeChatSlot]);
+  const generationSequence = useRef(0);
+  const [generationReceipt, setGenerationReceipt] = useState<{
+    scope: string; time: string; status?: number; excerpt: string;
+  } | null>(null);
+  const eventSource = useMemo(createContextEventSource, []);
+  const handleButtonsSync = useCallback((id: string, buttons: TavernHelperScriptButton[]) => {
+    setButtonOverrides(previous => new Map(previous).set(id, buttons));
+  }, []);
+  const handleApiProxy = useCallback<SandboxApiProxy>(async (mode, payload, signal) => {
+    const sequence = mode === 'generate' ? ++generationSequence.current : undefined;
+    if (sequence !== undefined) setGenerationReceipt(null);
+    let response: SandboxProxyResult | undefined;
+    try {
+      const result = await appRef.current?.callServerTool(
+        { name: 'story_app_proxy_chat_api', arguments: { mode, payload } },
+        { timeout: mode === 'generate' ? 185_000 : 35_000, signal },
+      );
+      const value = result?.structuredContent as SandboxProxyResult | undefined;
+      if (!result?.isError && value && Number.isInteger(value.status)) response = value;
+    } finally {
+      if (sequence === generationSequence.current) {
+        const body = response?.body as { choices?: Array<{ message?: { content?: unknown }; text?: string }> } | null;
+        const choice = body?.choices?.[0];
+        const content = choice?.message?.content ?? choice?.text;
+        const reply = typeof content === 'string' ? content :
+          Array.isArray(content) ? content.map(part => typeof part?.text === 'string' ? part.text : '').join('') : '';
+        setGenerationReceipt({ scope: proxyScope, time: new Date().toLocaleTimeString(), status: response?.status,
+          excerpt: reply.length > 300 ? reply.slice(0, 300) + '…' : reply });
+      }
+    }
+    if (!response) {
+      return { status: 502, body: { error: { message: '侧栏无法连接模型转发工具' } } };
+    }
+    return response;
+  }, [proxyScope]);
+  const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await app.callServerTool({
+        name: 'story_app_save_export',
+        arguments: {
+          filename: payload.filename,
+          content: payload.content,
+          encoding: payload.encoding ?? 'utf8',
+          mimeType: payload.mimeType,
+        },
+      });
+      const sc = res?.structuredContent as { ok?: boolean; savedPath?: string; filename?: string; bytes?: number } | undefined;
+      if (!res?.isError && sc?.savedPath) {
+        const kb = Math.max(0.1, (sc.bytes ?? payload.content.length) / 1024).toFixed(1);
+        setStatusMsg(`已导出文件至本地：${sc.savedPath} (${kb} KB)`);
+      } else {
+        setStatusMsg(`导出文件失败：请检查侧栏连接或稍后重试`);
+      }
+    } catch (err) {
+      setStatusMsg(`导出文件失败：${String(err)}`);
+    }
+  }, []);
   const [mvuSchemaCount, setMvuSchemaCount] = useState<number>(0);
   const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
@@ -361,43 +444,52 @@ export function AppView() {
     }
   }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
 
-  // Lightweight auto-poll ONLY while waiting for a reply (tracks latest turnId so >50 turns never stalls)
+  // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   useEffect(() => {
     if (!pendingSend) return;
     let cancelled = false;
-    let ticks = 0;
-    const timer = window.setInterval(async () => {
+    const startedAt = Date.now();
+    const MAX_POLL_MS = 20 * 60 * 1000;
+    let timer = 0;
+
+    const pollOnce = async () => {
       if (cancelled) return;
-      ticks += 1;
-      if (ticks > 90) {
-        // Stop polling after ~3.75 minutes
-        window.clearInterval(timer);
+      if (Date.now() - startedAt > MAX_POLL_MS) {
+        setPendingSend(null);
+        setStatusMsg('等待同步超时，如左侧已完成回复，请点击右上角「刷新」同步。');
         return;
       }
       const app = appRef.current;
-      if (!app) return;
-      try {
-        const res = await app.callServerTool({ name: 'story_app_bootstrap', arguments: {} });
-        const sc = res?.structuredContent as BootstrapData | undefined;
-        if (!cancelled && sc && sc.config) {
-          const turns = sc.storyTurns ?? [];
-          const latestTurn = turns[turns.length - 1];
-          const latestId = latestTurn?.turnId ?? null;
-          if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
-            setData(sc);
-            setPendingSend(null);
-            setStatusMsg(`已自动同步第 #${latestTurn.index} 楼正文`);
-            window.clearInterval(timer);
+      if (app) {
+        try {
+          const res = await app.callServerTool({ name: 'story_app_bootstrap', arguments: {} });
+          const sc = res?.structuredContent as BootstrapData | undefined;
+          if (!cancelled && sc && sc.config) {
+            const turns = sc.storyTurns ?? [];
+            const latestTurn = turns[turns.length - 1];
+            const latestId = latestTurn?.turnId ?? null;
+            if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+              setData(sc);
+              setPendingSend(null);
+              setStatusMsg(`已自动同步第 #${latestTurn.index} 楼正文`);
+              return;
+            }
           }
+        } catch {
+          // ignore transient poll errors
         }
-      } catch {
-        // ignore transient poll errors
       }
-    }, 2500);
+      if (!cancelled) {
+        const delay = Date.now() - startedAt < 180_000 ? 2500 : 5000;
+        timer = window.setTimeout(pollOnce, delay);
+      }
+    };
+
+    timer = window.setTimeout(pollOnce, 2500);
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      window.clearTimeout(timer);
     };
   }, [pendingSend]);
 
@@ -422,7 +514,16 @@ export function AppView() {
       const sc = res?.structuredContent as BootstrapData | undefined;
       if (sc && sc.config) {
         setData(sc);
-        if (name === 'story_app_bootstrap') {
+        if (sc.addedResourceOrigins?.length) {
+          const added = sc.addedResourceOrigins;
+          setNewOrigins(previous => [...new Set([...previous, ...added])]);
+        }
+        const latestId = sc.storyTurns?.[sc.storyTurns.length - 1]?.turnId ?? null;
+        if (
+          name === 'story_app_bootstrap' ||
+          name === 'story_app_rollback_turn' ||
+          (latestId && latestId !== pendingBaseLastTurnIdRef.current)
+        ) {
           setPendingSend(null);
         }
       }
@@ -483,23 +584,36 @@ export function AppView() {
     const useStateless = !useDirector && Boolean(data?.config.statelessPerTurn);
     composerTextRef.current = '';
     setComposerText('');
+    if (composerRef.current) {
+      composerRef.current.value = '';
+    }
     const currentTurns = data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
+    pendingUserTextRef.current = text;
     setPendingSend(text);
-    setStatusMsg(
-      useDirector
-        ? '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
-        : useStateless
-          ? '已按无状态单轮模式拉起全新上下文，等待角色落笔（完成后自动同步）...'
-          : '已发送，等待角色落笔回应（完成后将自动同步）...',
-    );
     try {
+      let injectedPrompts: ScriptInjectedPrompt[] = [];
+      if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
+        setStatusMsg('正在运行卡片战前脚本与副模型解析...');
+        try {
+          injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+        } catch {
+          injectedPrompts = [];
+        }
+      }
+      setStatusMsg(
+        useDirector
+          ? '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+          : useStateless
+            ? '已按无状态单轮模式拉起全新上下文，等待角色落笔（完成后自动同步）...'
+            : '已发送，等待角色落笔回应（完成后将自动同步）...',
+      );
       let outboundText = text;
       if (useDirector) {
         try {
           const stageRes = await app.callServerTool({
             name: 'story_app_stage_director_input',
-            arguments: { text },
+            arguments: { text, injectedPrompts },
           });
           if (!stageRes?.isError) {
             const nextFloor = currentTurns.length + 1;
@@ -507,6 +621,15 @@ export function AppView() {
           }
         } catch {
           // Fallback to sending raw text if staging fails
+        }
+      } else if (injectedPrompts.length > 0) {
+        try {
+          await app.callServerTool({
+            name: 'story_app_stage_director_input',
+            arguments: { promptsOnly: true, injectedPrompts },
+          });
+        } catch {
+          // Ignore non-fatal prompt staging failure
         }
       }
       const payload = useStateless
@@ -526,6 +649,7 @@ export function AppView() {
       setComposerText(text);
       setStatusMsg(`发送失败: ${String(err)}`);
     } finally {
+      pendingUserTextRef.current = null;
       sendingRef.current = false;
     }
   }
@@ -643,39 +767,143 @@ export function AppView() {
     return data.presets.find((p) => p.id === data.config.activePresetId) ?? null;
   }, [data]);
 
-  const enabledHelperSig = useMemo(() => {
-    const cardPart = (activeCard?.helperScripts ?? [])
-      .filter((s) => s.enabled)
-      .map((s) => `${s.index}:${s.name}`)
-      .join(',');
-    const presetPart = (activePreset?.helperScripts ?? [])
-      .filter((s) => s.enabled)
-      .map((s) => `${s.index}:${s.name}`)
-      .join(',');
-    return `${activeCard?.id ?? ''}|${activePreset?.id ?? ''}|${cardPart}|${presetPart}`;
-  }, [activeCard, activePreset]);
+  const frontend = cardFrontend?.cardId === (activeCard?.id ?? '') &&
+    (!('presetId' in cardFrontend) || (cardFrontend.presetId ?? null) === (activePreset?.id ?? null))
+    ? cardFrontend : null;
+  const cardKey = data?.config.activeCardId ?? '';
+  const slotKey = data?.activeChatSlot ?? 'default';
+  const floorCardContext = useMemo(() => ({
+    chatSlot: slotKey, charData: frontend?.charData, customExtensions: frontend?.customExtensions,
+  }), [slotKey, frontend?.charData, frontend?.customExtensions]);
+  const loadFloorSnapshot = useCallback(async (turnId: string) => {
+    const result = await appRef.current?.callServerTool({
+      name: 'story_app_get_turn_stat_data', arguments: { cardId: cardKey, chatSlot: slotKey, turnId },
+    });
+    const snapshot = result?.structuredContent as { found: boolean; statData?: Record<string, unknown> } | undefined;
+    if (result?.isError || !snapshot) throw new Error('读取楼层变量失败');
+    return snapshot.found ? snapshot.statData ?? {} : null;
+  }, [cardKey, slotKey]);
+  const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
+  const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
+  const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
+  const storedChat = useMemo(() => {
+    const user = data?.config.userName || 'User', character = activeCard?.name || 'Character';
+    const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
+    return [
+      ...(opening !== undefined ? [row(character, opening, false)] : []),
+      ...(data?.storyTurns ?? []).flatMap(turn => [
+        ...(turn.userMessage ? [row(user, turn.userMessage, true)] : []), row(character, turn.narrative, false),
+      ]),
+    ];
+  }, [opening, activeCard?.name, data?.config.userName, data?.storyTurns]);
+  async function loadWorldInfo(name: string) {
+    if (!appRef.current) throw new Error('酒馆面板尚未连接');
+    const result = await readWorldbook(appRef.current, name, cardKey, 'native');
+    if (!result) return null;
+    revisions.set(name, result.revision);
+    return result.value as NativeWorldInfo;
+  }
+  async function saveWorldInfo(name: string, document: NativeWorldInfo, _immediately = false) {
+    const app = appRef.current;
+    if (!app) throw new Error('酒馆面板尚未连接');
+    if (!revisions.has(name) && !await loadWorldInfo(name)) throw new Error('找不到要保存的世界书');
+    const revision = revisions.get(name);
+    const payload = await stageUploadText(JSON.stringify(document), '世界书 ' + name);
+    if (!payload) throw new Error('世界书上传未完成');
+    const result = await app.callServerTool({ name: 'story_app_save_worldinfo', arguments: { bookName: name, cardId: cardKey, revision, ...payload } });
+    const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
+    if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
+    revisions.set(name, receipt.revision);
+    await reloadWorldInfoEditor(name);
+  }
+  async function reloadWorldInfoEditor(name: string) {
+    const fresh = await handleGetWorldbook(name);
+    if (!fresh.found) throw new Error('刷新世界书失败');
+    setData(current => current && current.config.activeCardId === cardKey ? {
+      ...current,
+      cards: current.cards.map(card => card.id === cardKey && [card.embeddedLorebookName, card.charWorldbookName].includes(name)
+        ? { ...card, embeddedLorebookCount: fresh.entries.length, embeddedLorebookEntries: fresh.entries.map(entry => ({
+          uid: String(entry.uid), comment: entry.comment ?? entry.name ?? '', keys: entry.keys ?? [],
+          constant: entry.constant ?? false, enabled: entry.enabled ?? !entry.disable, order: entry.order ?? 100,
+        })) } : card),
+      lorebooks: current.lorebooks.map(book => book.id === name || book.name === name ? { ...book, entryCount: fresh.entries.length } : book),
+    } : current);
+    await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
+  }
+  const readContext = () => {
+    const chatId = data?.activeChatSlot || 'default';
+    const statData = data?.statData ?? {};
+    const name1 = data?.config.userName || 'User';
+    const name2 = activeCard?.name || 'Character';
+    const charData = {
+      name: name2, description: activeCard?.description, personality: activeCard?.personality,
+      scenario: activeCard?.scenario, first_mes: activeCard?.firstMessage, tags: activeCard?.tags,
+      ...frontend?.charData,
+      extensions: {
+        ...frontend?.customExtensions,
+        world: frontend?.customExtensions.world || activeCard?.charWorldbookName || frontend?.charWorldbookName || activeCard?.embeddedLorebookName || '',
+      },
+    };
+    const draft = pendingUserTextRef.current;
+    // ST keeps the chat array identity until the user switches character or slot.
+    if (chatBuffer[0] !== storedChat[0] || chatBuffer.length !== storedChat.length + (draft ? 1 : 0) ||
+        (draft && chatBuffer.at(-1)?.mes !== draft)) {
+      chatBuffer.splice(0, chatBuffer.length, ...storedChat);
+      if (draft) chatBuffer.push({ name: name1, is_user: true, is_system: false, mes: draft, message: draft });
+    }
+    return {
+      name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
+      characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
+      chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
+      chatCompletionSettings: activePreset?.samplingMeta ?? {},
+      // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
+      getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
+      chatMetadata: { variables: { ...statData, stat_data: statData } },
+      eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+    };
+  };
+  const contextReader = useRef(readContext);
+  useLayoutEffect(() => { contextReader.current = readContext; });
+  useLayoutEffect(() => {
+    const host = window as Window & { SillyTavern?: { getContext: () => unknown } };
+    const previous = host.SillyTavern;
+    const originalFetch = window.fetch;
+    host.SillyTavern = { getContext: () => contextReader.current() };
+    const worldFetch = createWorldInfoFetch(originalFetch.bind(window), name => contextReader.current().loadWorldInfo(name), document.baseURI);
+    window.fetch = createChatApiFetch(worldFetch, handleApiProxy, document.baseURI);
+    const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
+    return () => {
+      uninstallExportBridge();
+      if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
+      window.fetch = originalFetch;
+    };
+  }, [handleApiProxy, handleExportFile]);
 
-  // Clear manually loaded cardFrontend only when switching active card
+  const enabledHelperSig = useMemo(() => {
+    return JSON.stringify([activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts]);
+  }, [activeCard, activePreset]);
+  const cardRegexSignature = JSON.stringify(activeCard?.regexScripts?.map(rule => [rule.scriptName, rule.disabled]));
+
   useEffect(() => {
     setCardFrontend(null);
     setMvuSchemaCount(0);
     setScriptErrors([]);
-  }, [activeCard?.id]);
+  }, [enabledHelperSig]);
+  useEffect(() => { setButtonOverrides(new Map()); }, [enabledHelperSig, data?.config.userName]);
 
   // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer
   const activeProseBeautifierScripts = useMemo(() => {
-    if (!cardFrontend || !activeCard || cardFrontend.cardId !== activeCard.id) return [];
-    return (cardFrontend.helperScripts ?? []).filter(
+    return (frontend?.helperScripts ?? []).filter(
       (s) => s.enabled && isProseBeautifierScript(s.content),
     );
-  }, [cardFrontend, activeCard]);
+  }, [frontend]);
 
   // Auto-load card/preset helper scripts in the background so MVU Zod schemas register automatically
   useEffect(() => {
     const hasAnyHelper =
       Boolean(activeCard?.hasHelperScripts) ||
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
-    if (!activeCard || !hasAnyHelper) {
+    if (!hasAnyHelper && !activeCard?.hasFrontendHtml) {
       setMvuSchemaCount(0);
       return;
     }
@@ -685,7 +913,7 @@ export function AppView() {
     app
       .callServerTool({
         name: 'story_app_get_card_frontend',
-        arguments: { cardId: activeCard.id },
+        arguments: { cardId: activeCard?.id },
       })
       .then((res) => {
         if (cancelled || res?.isError) return;
@@ -698,9 +926,8 @@ export function AppView() {
     return () => {
       cancelled = true;
     };
-    // Depend ONLY on primitive enabledHelperSig (includes cardId, presetId, and enabled script lists)
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledHelperSig]);
+  }, [enabledHelperSig, cardRegexSignature, activeCard?.hasFrontendHtml]);
 
   const handleSilentStatUpdate = useCallback((nextStat: Record<string, unknown>) => {
     callTool('story_app_set_stat_data', { statData: nextStat });
@@ -712,31 +939,24 @@ export function AppView() {
       const app = appRef.current;
       if (!app) return { found: false, entries: [] };
       try {
-        const res = await app.callServerTool({
-          name: 'story_app_get_worldbook',
-          arguments: { bookName },
-        });
-        if (res?.isError) return { found: false, entries: [] };
-        const sc = res?.structuredContent as
-          | { found?: boolean; entries?: SandboxWorldbookEntry[] }
-          | undefined;
-        return {
-          found: Boolean(sc?.found),
-          entries: Array.isArray(sc?.entries) ? sc.entries : [],
-        };
+        const book = await readWorldbook(app, bookName, cardKey, 'helper');
+        return { found: Boolean(book), entries: book?.value as SandboxWorldbookEntry[] ?? [] };
       } catch {
         return { found: false, entries: [] };
       }
     },
-    [],
+    [cardKey],
   );
 
   const handleReplaceWorldbook = useCallback(
-    (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => {
-      callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty });
+    async (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => {
+      if (await callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty })) {
+        try { await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, bookName, entries); }
+        catch (err) { handleScriptError('runtime', String(err)); }
+      }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [],
+    [eventSource],
   );
 
   const handleScriptError = useCallback((scriptName: string, message: string) => {
@@ -817,8 +1037,21 @@ export function AppView() {
 
   return (
     <div className="app-shell" style={shellStyle}>
+      {helperNotice && (
+        <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
+          <p>{helperNotice}</p>
+          <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
+        </dialog>
+      )}
       <MvuZodRuntimeHost
-        frontend={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend : null}
+        ref={runtimeRef}
+        onNotice={setHelperNotice}
+        runtimeRevision={runtimeRevision}
+        onReadyChange={setRuntimeReady}
+        frontend={frontend}
+        onScriptButtonsSync={handleButtonsSync}
+        onApiProxy={handleApiProxy}
+        onExportFile={handleExportFile}
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
         chatSlot={data.activeChatSlot}
@@ -862,6 +1095,16 @@ export function AppView() {
         </div>
       </div>
 
+      {newOrigins.length > 0 && (
+        <aside className="resource-notice" role="status">
+          <div>
+            <strong>检测到新的第三方资源域名</strong>
+            <div className="resource-domains">{newOrigins.join('、')}</div>
+            图片或媒体加载失败时，请关闭并重新打开 TavernInAGY 侧栏以更新浏览器 CSP。右上角「刷新」仅同步数据。
+          </div>
+          <button className="btn btn-xs" onClick={() => setNewOrigins([])} aria-label="关闭资源域名提示">关闭</button>
+        </aside>
+      )}
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
           正文 ({data.storyTurns?.length ?? 0})
@@ -1002,6 +1245,9 @@ export function AppView() {
                     />
                   ) : (
                     <FloorRenderer
+                      cardContext={floorCardContext}
+                      onApiProxy={handleApiProxy}
+                      onExportFile={handleExportFile}
                       key={`opening-${activeCard.id}-${gIdx}`}
                       narrative={currentOpening
                         .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
@@ -1018,8 +1264,8 @@ export function AppView() {
                       storyTurns={allStoryTurns}
                       greetings={allGreetings}
                       activeGreetingIndex={gIdx}
-                      worldbookNames={cardFrontend?.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
-                      charWorldbookName={cardFrontend?.cardId === activeCard.id ? cardFrontend.charWorldbookName : undefined}
+                      worldbookNames={frontend?.worldbookNames}
+                      charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
                       onSendMessage={sendTextToChat}
                       onSetInput={(txt) => {
                         composerTextRef.current = txt;
@@ -1121,7 +1367,7 @@ export function AppView() {
                             title="编辑本层正文"
                             onClick={() => {
                               setEditingTurnId(t.turnId);
-                              setEditingDraft(t.narrative);
+                              setEditingDraft(t.displayNarrative ?? t.narrative);
                             }}
                           >
                             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -1188,8 +1434,14 @@ export function AppView() {
                         onChange={(e) => setEditingDraft(e.target.value)}
                       />
                     ) : (
-                      <FloorRenderer
+                      <StoryFloor
+                        cardContext={floorCardContext}
+                        turnId={t.turnId}
+                        loadSnapshot={loadFloorSnapshot}
+                        onApiProxy={handleApiProxy}
+                        onExportFile={handleExportFile}
                         narrative={t.narrative}
+                        displayNarrative={t.displayNarrative}
                         messageId={t.index}
                         depth={depth}
                         regexScripts={data.activeDisplayRegexScripts ?? []}
@@ -1203,8 +1455,8 @@ export function AppView() {
                         userName={data.config.userName || 'User'}
                         statData={data.statData ?? {}}
                         storyTurns={data.storyTurns ?? []}
-                        worldbookNames={cardFrontend?.cardId === activeCard?.id ? cardFrontend.worldbookNames : undefined}
-                        charWorldbookName={cardFrontend?.cardId === activeCard?.id ? cardFrontend.charWorldbookName : undefined}
+                        worldbookNames={frontend?.worldbookNames}
+                        charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
                         onSendMessage={sendTextToChat}
                         onSetInput={(txt) => {
                           composerTextRef.current = txt;
@@ -1239,6 +1491,24 @@ export function AppView() {
           </div>
 
           <div className="composer-dock">
+            <div className="script-shortcuts">
+              {frontend?.helperScripts.flatMap(script => {
+                if (!script.enabled || script.button?.enabled === false || !script.id) return [];
+                const id = script.id;
+                return (buttonOverrides.get(id) ?? script.button?.buttons ?? []).filter(button => button.visible).map((button, index) => (
+                  <button key={JSON.stringify([id, button.name, index])} className="btn btn-xs" title={script.name} disabled={!runtimeReady}
+                    onClick={() => runtimeRef.current?.clickButton(id, button.name)}>
+                    {button.name}
+                  </button>
+                ));
+              })}
+            </div>
+            {generationReceipt?.scope === proxyScope && (
+              <details className="muted">
+                <summary>最近一次副模型返回 · {generationReceipt.status ? `HTTP ${generationReceipt.status}` : '转发工具未返回'} · {generationReceipt.time}</summary>
+                <div style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{generationReceipt.excerpt || '没有可显示的模型回复正文。'}</div>
+              </details>
+            )}
             <div className="composer-row">
               <textarea
                 id="send_textarea"
@@ -1316,26 +1586,39 @@ export function AppView() {
                 <button
                   className="btn btn-xs"
                   style={{ whiteSpace: 'nowrap' }}
-                  disabled={Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
+                  disabled={rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
                   onClick={async () => {
+                    if (rollingBack) return;
                     const turns = data.storyTurns ?? [];
                     const last = turns[turns.length - 1];
                     if (!last) return;
                     const promptToReplay = last.userMessage?.trim();
-                    await callTool('story_app_rollback_turn', {
-                      turnId: last.turnId,
-                      inclusive: false,
-                    });
-                    if (promptToReplay) {
-                      setComposerText(promptToReplay);
-                      setStatusMsg(`已撤回第 #${last.index} 楼并将原指令填回输入框，按 Enter 即可重发`);
-                    } else {
-                      setStatusMsg(`已撤回第 #${last.index} 楼，请在下方输入新指令`);
+                    setRollingBack(true);
+                    setStatusMsg(`正在撤回第 #${last.index} 楼...`);
+                    try {
+                      const ok = await callTool('story_app_rollback_turn', {
+                        turnId: last.turnId,
+                        inclusive: false,
+                      });
+                      if (!ok) return;
+                      if (promptToReplay) {
+                        composerTextRef.current = promptToReplay;
+                        setComposerText(promptToReplay);
+                        setStatusMsg(
+                          canMessage
+                            ? `已撤回第 #${last.index} 楼并将原指令填回输入框，按 Enter 即可重发`
+                            : `已撤回第 #${last.index} 楼（当前面板未绑定左侧对话，请在左侧发 /rp 重开面板后发送）`,
+                        );
+                      } else {
+                        setStatusMsg(`已撤回第 #${last.index} 楼，请在下方输入新指令`);
+                      }
+                    } finally {
+                      setRollingBack(false);
                     }
                   }}
                   title="撤回最新一楼并将原指令填回输入框，方便微调后按 Enter 手动重发"
                 >
-                  ↻ 重Roll本楼
+                  {rollingBack ? '撤回中...' : '↻ 重Roll本楼'}
                 </button>
               </div>
 
@@ -2247,9 +2530,17 @@ export function AppView() {
                 (activeCard.hasFrontendHtml ||
                   activeCard.hasHelperScripts ||
                   Boolean(activePreset?.helperScripts?.some((s) => s.enabled))) && (
-                cardFrontend && cardFrontend.cardId === activeCard.id ? (
+                frontend ? (
                   <TavernFrontendHost
-                    frontend={cardFrontend}
+                    onApiProxy={handleApiProxy}
+                    onExportFile={handleExportFile}
+                    chatSlot={data.activeChatSlot}
+                    frontend={frontend}
+                    helperRuntimeReady={runtimeReady}
+                    onRestartHelperRuntime={() => {
+                      setRuntimeRevision((r) => r + 1);
+                      setStatusMsg('已重启后台脚本运行环境');
+                    }}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}
                     storyTurns={data.storyTurns ?? []}
@@ -2371,6 +2662,18 @@ export function AppView() {
                   }
                 />
               </div>
+
+              <label className="card-box proxy-setting">
+                <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
+                  disabled={pendingProxySetting !== null}
+                  onChange={async e => {
+                    const enabled = e.currentTarget.checked;
+                    setPendingProxySetting(enabled);
+                    try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
+                    finally { setPendingProxySetting(null); }
+                  }} />
+                允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
+              </label>
 
               <div className="card-box">
                 <div className="row">

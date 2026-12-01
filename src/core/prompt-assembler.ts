@@ -4,6 +4,7 @@ import type {
   LiveCharacterState,
   Lorebook,
   Preset,
+  ScriptInjectedPrompt,
   SessionRuntime,
   TavernConfig,
 } from './types.js';
@@ -134,6 +135,8 @@ export function assembleSessionStart(params: {
   recentTurnTexts?: string[];
   /** Current turn user input (Director Mode); placed strictly BEFORE Depth=0 blocks and Post-History Instructions */
   currentUserInput?: string;
+  /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
+  scriptInjectedPrompts?: ScriptInjectedPrompt[];
 }): SessionStartBundle {
   const {
     config,
@@ -144,6 +147,7 @@ export function assembleSessionStart(params: {
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput,
+    scriptInjectedPrompts,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -287,6 +291,26 @@ export function assembleSessionStart(params: {
     });
   }
 
+  // Merge runtime script-injected prompts (e.g. Tavern Helper `injectPrompts` from pre-generation scripts)
+  for (const [idx, prompt] of (scriptInjectedPrompts ?? []).entries()) {
+    if (!prompt || prompt.position === 'none') continue;
+    const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
+    if (!text) continue;
+    if (prompt.position === 'before_char') {
+      parts.unshift(text);
+    } else if (prompt.position === 'after_char') {
+      parts.push(text);
+    } else {
+      allDepthBlocks.push({
+        text,
+        depth: typeof prompt.depth === 'number' && Number.isFinite(prompt.depth) ? prompt.depth : 0,
+        role: prompt.role === 'user' || prompt.role === 'assistant' ? prompt.role : 'system',
+        order: 10000 + idx,
+        seq: depthSeq++,
+      });
+    }
+  }
+
   // Split unified In-Chat depth blocks around [Current Turn User Input] per official SillyTavern spec:
   // - Depth >= 1: injected BEFORE the latest user message (depth desc -> user/assistant/system -> order asc)
   // - Depth = 0:  injected AFTER the latest user message (user/assistant/system -> order asc)
@@ -386,8 +410,9 @@ export function assemblePreInvocation(params: {
   lorebooks: Lorebook[];
   session: SessionRuntime;
   recentMessages: string[];
+  scriptInjectedPrompts?: ScriptInjectedPrompt[];
 }): PreInvocationBundle {
-  const { config, card, preset, lorebooks, session, recentMessages } = params;
+  const { config, card, preset, lorebooks, session, recentMessages, scriptInjectedPrompts } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const nextTurn = session.turnCount + 1;
 
@@ -476,6 +501,13 @@ export function assemblePreInvocation(params: {
     session.memoryContractInjected = true;
   } else if (!memContract && session.memoryContractInjected) {
     session.memoryContractInjected = false;
+  }
+
+  // L3d: Runtime helper-script injected prompts (e.g. `injectPrompts` from pre-generation scripts)
+  for (const prompt of scriptInjectedPrompts ?? []) {
+    if (!prompt || prompt.position === 'none') continue;
+    const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
+    if (text) parts.push(text);
   }
 
   return {

@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import type { Lorebook } from '../core/types.js';
+import type { Lorebook, ScriptInjectedPrompt } from '../core/types.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -47,6 +47,7 @@ export function handleSessionStart(
   const session = storage.getSession(convId);
   // Sync latest live state & MVU statData written by MCP server ('default' shared store)
   let pendingDirectorInput = '';
+  let scriptInjectedPrompts: ScriptInjectedPrompt[] | undefined;
   const shared = convId === 'default' ? session : storage.getSession('default');
   if (convId !== 'default') {
     session.state = { ...session.state, ...shared.state };
@@ -64,9 +65,10 @@ export function handleSessionStart(
 
   if (config.directorMode) {
     if (!hasFreshDirectorInput) {
-      if (shared.pendingDirectorInput) {
+      if (shared.pendingDirectorInput || shared.pendingDirectorScriptPrompts) {
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
+        shared.pendingDirectorScriptPrompts = undefined;
         storage.saveSession(shared);
       }
       // If the user just clicked "Fork Branch" into a new conversation, bind this window to RP mode
@@ -78,18 +80,39 @@ export function handleSessionStart(
       return {};
     }
     pendingDirectorInput = shared.pendingDirectorInput!;
+    scriptInjectedPrompts = shared.pendingDirectorScriptPrompts;
     shared.pendingDirectorInput = undefined;
     shared.pendingDirectorInputAt = undefined;
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
+    shared.pendingDirectorScriptPrompts = undefined;
+    shared.stagedScriptPrompts = undefined;
+    shared.stagedScriptPromptsAt = undefined;
     storage.saveSession(shared);
     session.isWriterSubagent = true;
   } else {
-    if (shared.pendingDirectorInput || shared.stagedSidePaneInput) {
+    const hasFreshStagedPrompts =
+      Array.isArray(shared.stagedScriptPrompts) &&
+      shared.stagedScriptPrompts.length > 0 &&
+      Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
+    if (config.statelessPerTurn && hasFreshStagedPrompts) {
+      scriptInjectedPrompts = shared.stagedScriptPrompts;
+    }
+    if (
+      shared.pendingDirectorInput ||
+      shared.stagedSidePaneInput ||
+      shared.pendingDirectorScriptPrompts ||
+      (config.statelessPerTurn && (shared.stagedScriptPrompts || shared.stagedScriptPromptsAt))
+    ) {
       shared.pendingDirectorInput = undefined;
       shared.pendingDirectorInputAt = undefined;
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
+      shared.pendingDirectorScriptPrompts = undefined;
+      if (config.statelessPerTurn) {
+        shared.stagedScriptPrompts = undefined;
+        shared.stagedScriptPromptsAt = undefined;
+      }
       storage.saveSession(shared);
     }
     // Non-director isolation: only inject into conversations bound via `/rp`, stateless per-turn mode,
@@ -157,6 +180,7 @@ export function handleSessionStart(
     resumedStoryBlock,
     recentTurnTexts,
     currentUserInput: pendingDirectorInput || undefined,
+    scriptInjectedPrompts,
   });
 
   session.variables = bundle.variables;
