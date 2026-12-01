@@ -209,6 +209,32 @@ export class StoryLogStore {
   }
 
   /**
+   * Counts non-empty JSONL turn lines by scanning raw UTF-8 bytes directly without JSON.parse.
+   */
+  countTurns(storyKey: string): number {
+    const p = this.filePath(storyKey);
+    if (!fs.existsSync(p)) return 0;
+    try {
+      const buf = fs.readFileSync(p);
+      let count = 0;
+      let hasNonWhitespace = false;
+      for (let i = 0; i < buf.length; i++) {
+        const b = buf[i];
+        if (b === 0x0a) {
+          if (hasNonWhitespace) count += 1;
+          hasNonWhitespace = false;
+        } else if (b !== 0x0d && b !== 0x20 && b !== 0x09) {
+          hasNonWhitespace = true;
+        }
+      }
+      if (hasNonWhitespace) count += 1;
+      return count;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
    * Rolls back the JSONL story log:
    * - inclusive=true: keeps turns up to and including `turnId` (drops everything after)
    * - inclusive=false: deletes `turnId` and everything after (for re-rolling that turn)

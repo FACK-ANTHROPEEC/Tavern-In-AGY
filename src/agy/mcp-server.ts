@@ -16,6 +16,7 @@ import {
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { createDefaultState, type CharacterCard, type Lorebook, type TavernConfig } from '../core/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -519,9 +520,11 @@ server.registerTool(
     }
     st.updatedAt = new Date().toISOString();
 
+    // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
+    const healedNarrativeInput = closeDanglingCotTags(args.narrative);
     // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
     const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    const mvuRes = applyMvuUpdates(session.statData ?? {}, args.narrative, {
+    const mvuRes = applyMvuUpdates(session.statData ?? {}, healedNarrativeInput, {
       userName: config.userName || 'User',
       charName: activeCardForMvu?.name,
     });
@@ -555,7 +558,7 @@ server.registerTool(
     }
 
     const storyKey = getActiveStoryKey(config);
-    const cleanedNarrative = mvuRes.cleanedText || args.narrative;
+    const cleanedNarrative = mvuRes.cleanedText || healedNarrativeInput;
     const extractedMem = extractMemorySummary(cleanedNarrative);
     const persistedNarrative =
       extractedMem.matchedTag === 'memory_summary' ? extractedMem.strippedText : cleanedNarrative;

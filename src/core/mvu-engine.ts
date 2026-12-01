@@ -1,5 +1,6 @@
 import { load as parseYaml } from 'js-yaml';
 import type { Lorebook } from './types.js';
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -664,16 +665,41 @@ export function applyMvuUpdates(
   let appliedCount = 0;
   const rejectedPaths: string[] = [];
 
-  const blockRegex = /<update(?:variable)?>([\s\S]*?)<\/update(?:variable)?>/gi;
+  if (!text) {
+    return { statData: next, appliedCount: 0, rejectedPaths: [], cleanedText: '' };
+  }
+
+  // Blank out CoT blocks, inline code, and non-MVU fenced code blocks with equal-length spaces
+  // so character offsets remain 1:1 with `text` and literal tag mentions never pair with real blocks.
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+
+  // Match strict same-tag innermost blocks so `<update>` cannot be closed by `</UpdateVariable>`.
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const removableSpans: TextSpan[] = [];
   let match: RegExpExecArray | null;
 
-  while ((match = blockRegex.exec(text)) !== null) {
-    let body = match[1];
+  while ((match = blockRegex.exec(scannable)) !== null) {
+    const matchStart = match.index;
+    const matchEnd = matchStart + match[0].length;
+    removableSpans.push({ start: matchStart, end: matchEnd });
+
+    const openTagEnd = scannable.indexOf('>', matchStart) + 1;
+    const closeTagStart = matchEnd - (`</${match[1]}>`).length;
+    let body = text.slice(openTagEnd, closeTagStart);
     if (options?.userName) {
-      body = body.replace(/<user>|\{\{user\}\}/gi, options.userName);
+      const safeUser = options.userName;
+      body = body.replace(/<user>|\{\{user\}\}/gi, () => safeUser);
     }
     if (options?.charName) {
-      body = body.replace(/<char>|\{\{char\}\}/gi, options.charName);
+      const safeChar = options.charName;
+      body = body.replace(/<char>|\{\{char\}\}/gi, () => safeChar);
     }
 
     // 1. Try <JSONPatch> / <json_patch>, fenced json array, or balanced raw JSON array inside block
@@ -863,12 +889,11 @@ export function applyMvuUpdates(
     }
   }
 
-  // Strip MVU patch blocks from narrative; keep <StatusPlaceHolderImpl/> so card display regexes can render status bars
-  // (if no card regex consumes it, FloorRenderer's generic fallback cleanly strips leftover empty placeholders).
-  const cleanedText = text
-    .replace(/<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi, '')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
+  // Remove only the exact executable MVU block spans; leave untouched text intact when none matched.
+  const cleanedText =
+    removableSpans.length > 0
+      ? removeSpans(text, removableSpans).replace(/\n{3,}/g, '\n\n').trim()
+      : text;
 
   return {
     statData: next,

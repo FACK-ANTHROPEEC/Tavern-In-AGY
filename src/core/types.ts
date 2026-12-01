@@ -43,6 +43,8 @@ export interface TavernHelperScript {
 export interface CharacterCard {
   id: string;
   name: string;
+  creator?: string;
+  characterVersion?: string;
   description: string;
   personality: string;
   scenario: string;
