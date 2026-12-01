@@ -151,6 +151,8 @@ export interface StoryTurn {
   };
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
+  /** Explicit message-variable replacement, including intentionally removed or empty data. */
+  statDataReplaced?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   createdAt: string;
 }

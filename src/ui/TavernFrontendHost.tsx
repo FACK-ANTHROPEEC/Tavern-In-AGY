@@ -6,6 +6,7 @@ import {
   buildSandboxedSrcDoc,
   parseSlashCommandToMessage,
   type SandboxCharData,
+  type SandboxStatUpdate,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
 } from './sandbox-shim';
@@ -36,13 +37,14 @@ interface TavernFrontendHostProps {
   statData: Record<string, unknown>;
   userName: string;
   chatSlot?: string;
+  activeGreetingIndex?: number;
   helperRuntimeReady?: boolean;
   onRestartHelperRuntime?: () => void;
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   storyTurns: Array<{ index: number; userMessage?: string; narrative: string }>;
   onSendSlashOrMessage: (text: string) => void;
-  onUpdateStatData: (nextStatData: Record<string, unknown>) => void;
+  onUpdateStatData: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onScriptError?: (scriptName: string, message: string) => void;
@@ -54,6 +56,7 @@ export function TavernFrontendHost({
   statData,
   userName,
   chatSlot,
+  activeGreetingIndex,
   helperRuntimeReady = false,
   onRestartHelperRuntime,
   onApiProxy,
@@ -98,7 +101,7 @@ export function TavernFrontendHost({
         const parsed = parseSlashCommandToMessage(msg.cmd);
         if (parsed) onSendSlashOrMessage(parsed);
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
-        onUpdateStatData(msg.statData as Record<string, unknown>);
+        onUpdateStatData(msg.statData as Record<string, unknown>, msg.scope);
       } else if (msg.type === 'tavern:worldbookGet' && typeof msg.requestId === 'string' && typeof msg.bookName === 'string') {
         const reqId = msg.requestId;
         const bName = msg.bookName;
@@ -171,9 +174,11 @@ export function TavernFrontendHost({
       widgetId,
       currentMessageId: previewFloor,
       currentNarrative: sampleFloor ? '' : undefined,
+      cardId: frontend.cardId,
       charName: frontend.cardName,
       userName,
       chatSlot,
+      activeGreetingIndex,
       statData,
       storyTurns,
       customExtensions: frontend.customExtensions,
@@ -185,7 +190,7 @@ export function TavernFrontendHost({
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [previewOpen, previewRevision, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, previewFloor, sampleFloor]);
+  }, [previewOpen, previewRevision, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, activeGreetingIndex, previewFloor, sampleFloor]);
 
   return (
     <div className="card-box">

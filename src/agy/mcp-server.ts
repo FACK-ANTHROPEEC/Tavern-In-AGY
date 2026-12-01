@@ -10,6 +10,7 @@ import { TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
+import { readableMvuData } from '../core/mvu-data.js';
 import { nativeWorldInfo, applyNativeWorldInfo, worldInfoRevision } from '../core/world-info.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
@@ -214,11 +215,11 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const turns = storyLog.readTurns(storyKey);
   const lastTurn = turns[turns.length - 1];
-  const lastTurnWithStat = [...turns].reverse().find((t) => t.statData && Object.keys(t.statData).length > 0);
+  const lastTurnWithStat = [...turns].reverse().find((t) => t.statData && (t.statDataReplaced || Object.keys(t.statData).length > 0));
 
   if (lastTurnWithStat?.statData) {
     session.statData = lastTurnWithStat.statData;
-    if (config.activeCardId) {
+    if (config.activeCardId && !lastTurnWithStat.statDataReplaced) {
       const card = storage.getCard(config.activeCardId);
       if (card) {
         const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
@@ -424,7 +425,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     })),
     snapshots,
     sessionState: session.state,
-    statData: session.statData ?? {},
+    statData: readableMvuData(session.statData ?? {}),
     latestOptions: session.latestOptions,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, ...slimTurn }) =>
       mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
@@ -663,7 +664,7 @@ server.registerTool(
         delta: true,
         committedTurn: slimCommittedTurn,
         sessionState: session.state,
-        statData: session.statData ?? {},
+        statData: readableMvuData(session.statData ?? {}),
         latestOptions: session.latestOptions,
       },
     };
@@ -690,7 +691,7 @@ server.registerTool(
       activeCard: card ? { id: card.id, name: card.name, scenario: card.scenario } : null,
       activePreset: preset ? { id: preset.id, name: preset.name } : null,
       state: session.state,
-      statData: session.statData ?? {},
+      statData: readableMvuData(session.statData ?? {}),
       turnCount: session.turnCount,
     };
     return {
@@ -1895,10 +1896,29 @@ server.registerTool(
     description: 'Persist stat_data changes triggered by a card frontend or TavernHelper shim.',
     inputSchema: {
       statData: z.record(z.unknown()),
+      expected: z.object({
+        cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(), greetingIndex: z.number().int().min(0),
+      }).optional(),
+      messageVariables: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ statData }) => {
+  async ({ statData, expected, messageVariables }) => {
+    if (messageVariables && !expected) {
+      return { isError: true, content: [{ type: 'text', text: 'Message writes require the active card, slot and turn.' }] };
+    }
+    if (expected) {
+      const config = storage.getConfig();
+      const cardId = config.activeCardId || 'default';
+      const chatSlot = config.activeChatSlots?.[cardId] || 'default';
+      const storyKey = getActiveStoryKey(config);
+      const card = config.activeCardId ? storage.getCard(config.activeCardId) : undefined;
+      const greetingIndex = Math.max(0, Math.min(card?.alternateGreetings?.length ?? 0, config.activeGreetingIndices?.[storyKey] ?? 0));
+      if (cardId !== expected.cardId || chatSlot !== expected.chatSlot || greetingIndex !== expected.greetingIndex ||
+          !storyLog.checkLatestSnapshot(storyKey, expected.turnId, messageVariables ? statData : undefined)) {
+        return { isError: true, content: [{ type: 'text', text: '楼层或存档已切换，已取消过期的变量写入' }] };
+      }
+    }
     const session = storage.getSession(DEFAULT_SESSION_ID);
     session.statData = statData;
     storage.saveSession(session);
@@ -1913,20 +1933,41 @@ server.registerTool(
   'story_app_get_turn_stat_data',
   {
     title: 'Read Floor MVU Snapshot',
-    description: 'Read the MVU snapshot saved with one floor in the active card and chat slot.',
-    inputSchema: { cardId: z.string(), chatSlot: z.string(), turnId: z.string() },
+    description: 'Read a saved MVU snapshot by turnId, or preload a batch of floor snapshots by turnIds.',
+    inputSchema: {
+      cardId: z.string(), chatSlot: z.string(),
+      turnId: z.string().optional(), turnIds: z.array(z.string()).min(1).max(16).optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ cardId, chatSlot, turnId }) => {
+  async ({ cardId, chatSlot, turnId, turnIds }) => {
+    if ((turnId === undefined) === (turnIds === undefined)) {
+      return { isError: true, content: [{ type: 'text', text: 'Supply either turnId or turnIds.' }] };
+    }
     const config = storage.getConfig();
     const activeId = config.activeCardId || 'default';
     const slot = config.activeChatSlots?.[activeId] || 'default';
-    const statData = cardId === activeId && chatSlot === slot
-      ? storyLog.readTurns(getActiveStoryKey(config)).find(turn => turn.turnId === turnId)?.statData
-      : undefined;
+    const turns = cardId === activeId && chatSlot === slot ? storyLog.readTurns(getActiveStoryKey(config)) : [];
+    if (turnIds) {
+      const wanted = new Set(turnIds);
+      const byId = new Map(turns.filter(turn => wanted.has(turn.turnId)).map(turn => [turn.turnId, turn.statData]));
+      const snapshots: Record<string, Record<string, unknown> | null> = Object.create(null);
+      let bytes = 0;
+      for (const id of turnIds) {
+        const raw = byId.get(id);
+        const snapshot = raw == null ? null : readableMvuData(raw);
+        const size = Buffer.byteLength(JSON.stringify(snapshot), 'utf8');
+        // Always return one snapshot, even if it exceeds the usual batch size.
+        if (bytes && bytes + size > 256 * 1024) break;
+        snapshots[id] = snapshot;
+        bytes += size;
+      }
+      return { content: [], structuredContent: { snapshots } };
+    }
+    const statData = turns.find(turn => turn.turnId === turnId)?.statData;
     return {
       content: [],
-      structuredContent: statData === undefined ? { found: false } : { found: true, statData },
+      structuredContent: statData === undefined ? { found: false } : { found: true, statData: readableMvuData(statData) },
     };
   },
 );

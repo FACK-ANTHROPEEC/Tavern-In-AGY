@@ -1,4 +1,5 @@
 import { load as parseYaml } from 'js-yaml';
+import { readableMvuData } from './mvu-data.js';
 import type { Lorebook, MvuCommand } from './types.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
@@ -350,7 +351,7 @@ export function extractInitVarFromLorebooks(
       }
     }
   }
-  return foundAny ? merged : null;
+  return foundAny ? readableMvuData(merged) : null;
 }
 
 /**
@@ -394,7 +395,7 @@ export function extractInitVarFromText(
       foundAny = true;
     }
   }
-  return foundAny ? merged : null;
+  return foundAny ? readableMvuData(merged) : null;
 }
 
 /**

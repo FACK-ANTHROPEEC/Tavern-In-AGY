@@ -195,6 +195,31 @@ export class StoryLogStore {
     return turn;
   }
 
+  /** Verify the version of the active floor before applying an iframe's queued write. */
+  checkLatestSnapshot(storyKey: string, expectedTurnId: string | null, next?: Record<string, unknown>): boolean {
+    const file = this.filePath(storyKey);
+    if (!fs.existsSync(file)) return expectedTurnId === null;
+    const bytes = fs.readFileSync(file);
+    let end = bytes.length;
+    // Preserve everything outside the final JSON object, including corrupt older lines,
+    // CRLFs, and any trailing whitespace. Only the final record needs parsing.
+    while (end && [0x0a, 0x0d, 0x20, 0x09].includes(bytes[end - 1])) end--;
+    if (!end) return expectedTurnId === null;
+    const start = bytes.lastIndexOf(0x0a, end - 1) + 1;
+    let latest: StoryTurn;
+    try {
+      latest = JSON.parse(bytes.toString('utf8', start, end));
+    } catch {
+      return false;
+    }
+    if (typeof latest?.turnId !== 'string' || latest.turnId !== expectedTurnId) return false;
+    if (next !== undefined) {
+      const updated = Buffer.from(JSON.stringify({ ...latest, statData: next, statDataReplaced: true }));
+      this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+    }
+    return true;
+  }
+
   editTurn(storyKey: string, turnId: string, narrative: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);
@@ -462,11 +487,14 @@ export class StoryLogStore {
   }
 
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
-    const p = this.filePath(storyKey);
+    const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+    this.replaceLogFile(this.filePath(storyKey), body);
+  }
+
+  private replaceLogFile(p: string, body: string | Buffer): void {
     const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
     const tmp = `${p}.${nonce}.tmp`;
-    const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    fs.writeFileSync(tmp, body, 'utf8');
+    fs.writeFileSync(tmp, body);
     renameWithRetry(tmp, p);
   }
 }

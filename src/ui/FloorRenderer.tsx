@@ -16,10 +16,11 @@ import {
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
   type SandboxShimOptions,
+  type SandboxStatUpdate,
 } from './sandbox-shim';
 
 interface FloorRendererProps {
-  cardContext?: Pick<SandboxShimOptions, 'chatSlot' | 'charData' | 'customExtensions'>;
+  cardContext?: Pick<SandboxShimOptions, 'cardId' | 'chatSlot' | 'charData' | 'customExtensions'>;
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   narrative: string;
@@ -47,7 +48,7 @@ interface FloorRendererProps {
   charWorldbookName?: string | null;
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
-  onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
+  onUpdateStatData?: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
@@ -128,7 +129,7 @@ function InlineRegexWidget({
   charWorldbookName?: string | null;
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
-  onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
+  onUpdateStatData?: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
@@ -165,7 +166,7 @@ function InlineRegexWidget({
           onSendMessage(parsed.text);
         }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
-        onUpdateStatData?.(msg.statData as Record<string, unknown>);
+        onUpdateStatData?.(msg.statData as Record<string, unknown>, msg.scope);
       } else if (msg.type === 'tavern:worldbookGet' && typeof msg.requestId === 'string' && typeof msg.bookName === 'string') {
         const reqId = msg.requestId;
         const bName = msg.bookName;
@@ -265,6 +266,7 @@ function InlineRegexWidget({
  * and cleanly fall back to the local `#chat > .mes > .mes_block > .mes_text` stage.
  */
 function SandboxedProseBlock({
+  cardContext,
   onApiProxy,
   onExportFile,
   proseText,
@@ -282,6 +284,7 @@ function SandboxedProseBlock({
   onUpdateStatData,
   onSelectGreeting,
 }: {
+  cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
   onExportFile?: SandboxExportHandler;
   proseText: string;
@@ -296,7 +299,7 @@ function SandboxedProseBlock({
   activeGreetingIndex?: number;
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
-  onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
+  onUpdateStatData?: SandboxStatUpdate;
   onSelectGreeting?: (index: number) => void;
 }) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -331,7 +334,7 @@ function SandboxedProseBlock({
           onSendMessage(parsed.text);
         }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
-        onUpdateStatData?.(msg.statData as Record<string, unknown>);
+        onUpdateStatData?.(msg.statData as Record<string, unknown>, msg.scope);
       }
     };
     window.addEventListener('message', onMessage);
@@ -354,6 +357,8 @@ function SandboxedProseBlock({
   const srcDoc = useMemo(
     () =>
       buildProseBeautifierSrcDoc(proseText, scripts, {
+        cardId: cardContext?.cardId,
+        chatSlot: cardContext?.chatSlot,
         widgetId,
         charName,
         userName,
@@ -365,7 +370,7 @@ function SandboxedProseBlock({
         storyTurns,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex],
+    [proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex, cardContext?.cardId, cardContext?.chatSlot],
   );
 
   return (
@@ -478,6 +483,7 @@ export function FloorRenderer({
           if (allowSandboxIframe && widgetsReady && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
             return (
               <SandboxedProseBlock
+                cardContext={cardContext}
                 onApiProxy={onApiProxy}
                 onExportFile={onExportFile}
                 key={`prose-${idx}`}

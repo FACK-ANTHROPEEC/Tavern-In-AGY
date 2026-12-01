@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { describe, it, expect } from 'vitest';
 import { z as zod4 } from 'zod4';
-import { applyMvuUpdates, extractInitVarFromLorebooks, getByDotPath, setByDotPath, unsetByDotPath } from '../src/core/mvu-engine.js';
+import { readableMvuData } from '../src/core/mvu-data.js';
+import { applyMvuUpdates, extractInitVarFromLorebooks, extractInitVarFromText, getByDotPath, setByDotPath, unsetByDotPath } from '../src/core/mvu-engine.js';
 import { buildProseBeautifierSrcDoc, isProseBeautifierScript } from '../src/ui/sandbox-shim.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 import { evaluateMacros } from '../src/core/macro-engine.js';
@@ -11,6 +12,24 @@ import { assembleSessionStart } from '../src/core/prompt-assembler.js';
 import { createDefaultConfig, createDefaultState } from '../src/core/types.js';
 
 describe('MVU engine (generic stat_data + RFC 6902 JSON Patch)', () => {
+  it('exposes InitVar values to templates without enumerating schema declarations', () => {
+    const schema = { extensible: true };
+    const raw = {
+      inventory: { $meta: schema, $price: 3 },
+      items: ['$__META_EXTENSIBLE__$', { $meta: schema, name: 'lamp' }, { $arrayMeta: true, $meta: schema }],
+      notes: { text: 'ordinary data' },
+    };
+    const json = JSON.stringify(raw);
+    const view = readableMvuData(raw);
+    expect(view).toEqual({ inventory: { $price: 3 }, items: [{ name: 'lamp' }], notes: raw.notes });
+    expect(view.notes).toBe(raw.notes);
+    expect(JSON.stringify(raw)).toBe(json);
+    const initial = extractInitVarFromText('<initvar>' + json + '</initvar>');
+    expect(initial).toEqual(view);
+    expect(renderEjsTemplate('<%- Object.keys(getvar("stat_data.inventory")).join(",") %>', {
+      statData: initial!, vars: {},
+    })).toBe('$price');
+  });
   it('applies replace/add/remove JSON Patch, protects readonly `_` keys, and strips <update> blocks', () => {
     const init = {
       主面: {

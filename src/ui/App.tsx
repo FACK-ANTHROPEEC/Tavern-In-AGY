@@ -13,7 +13,7 @@ import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHo
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
 import { StoryFloor } from './StoryFloor';
-import { isProseBeautifierScript, type SandboxWorldbookEntry } from './sandbox-shim';
+import { isProseBeautifierScript, type SandboxStatUpdate, type SandboxWorldbookEntry } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
 if (typeof window !== 'undefined') {
@@ -774,39 +774,102 @@ export function AppView() {
     ? cardFrontend : null;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
+  const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
+  // A new turn can notify scripts before the saved snapshots arrive. Keep the last two
+  // observed assistant states available until their persisted versions have been read.
+  const recentSnapshots = useMemo(() => new Map<string, Record<string, unknown>>(), [cardKey, slotKey]);
+  const newestTurnId = data?.storyTurns?.at(-1)?.turnId;
+  useLayoutEffect(() => {
+    if (!newestTurnId || !data?.statData) return;
+    recentSnapshots.delete(newestTurnId);
+    recentSnapshots.set(newestTurnId, data.statData);
+    if (recentSnapshots.size > 2) recentSnapshots.delete(recentSnapshots.keys().next().value!);
+  }, [newestTurnId, data?.statData, recentSnapshots]);
+  const [hydratedSnapshots, setHydratedSnapshots] = useState<typeof savedSnapshots | null>(null);
+  const historicalIds = JSON.stringify((data?.storyTurns ?? []).slice(0, -1).map(turn => turn.turnId));
+  const needsScriptHistory = Boolean(frontend?.helperScripts.length);
+  useEffect(() => {
+    if (!needsScriptHistory || !appRef.current) return;
+    const app = appRef.current;
+    const ids: string[] = JSON.parse(historicalIds);
+    const currentIds = new Set(ids);
+    for (const id of savedSnapshots.keys()) if (!currentIds.has(id)) savedSnapshots.delete(id);
+    const missing = ids.filter(id => !savedSnapshots.has(id));
+    let cancelled = false;
+    async function preload() {
+      for (let start = 0; start < missing.length && !cancelled;) {
+        const turnIds = missing.slice(start, start + 16);
+        const result = await app.callServerTool({
+          name: 'story_app_get_turn_stat_data', arguments: { cardId: cardKey, chatSlot: slotKey, turnIds },
+        });
+        const snapshots = result.structuredContent?.snapshots as Record<string, Record<string, unknown> | null> | undefined;
+        if (result.isError || !snapshots) throw new Error('读取历史楼层变量失败');
+        const received = turnIds.filter(id => Object.hasOwn(snapshots, id));
+        if (!received.length) throw new Error('历史楼层变量响应缺失');
+        if (!cancelled) for (const id of received) {
+          if (!savedSnapshots.has(id)) savedSnapshots.set(id, snapshots[id]);
+        }
+        start += received.length;
+      }
+    }
+    void preload().catch(() => {
+      if (!cancelled) setStatusMsg('部分历史楼层变量未能读取');
+    }).finally(() => {
+      if (!cancelled) setHydratedSnapshots(savedSnapshots);
+    });
+    return () => { cancelled = true; };
+  }, [cardKey, slotKey, historicalIds, needsScriptHistory, savedSnapshots, runtimeRevision]);
   const floorCharacter = activeCard?.charData ?? frontend?.charData;
   const floorAvatar = activeCard?.avatar ?? frontend?.charData?.avatar;
   const floorExtensions = frontend?.customExtensions;
   // Bootstrap polling returns fresh objects for unchanged character data. Preserve the
   // frame when only object identity changes, including for cards without helper scripts.
   const floorCardContext = useMemo(() => ({
+    cardId: cardKey,
     chatSlot: slotKey,
     charData: floorCharacter && { ...floorCharacter, avatar: floorAvatar },
     customExtensions: floorExtensions,
-  }), [slotKey, floorExtensions, floorCharacter?.name, floorAvatar,
+  }), [cardKey, slotKey, floorExtensions, floorCharacter?.name, floorAvatar,
     floorCharacter?.description, floorCharacter?.personality, floorCharacter?.scenario,
     floorCharacter?.first_mes, JSON.stringify(floorCharacter?.tags)]);
   const loadFloorSnapshot = useCallback(async (turnId: string) => {
+    if (savedSnapshots.has(turnId)) return savedSnapshots.get(turnId) ?? null;
     const result = await appRef.current?.callServerTool({
       name: 'story_app_get_turn_stat_data', arguments: { cardId: cardKey, chatSlot: slotKey, turnId },
     });
     const snapshot = result?.structuredContent as { found: boolean; statData?: Record<string, unknown> } | undefined;
     if (result?.isError || !snapshot) throw new Error('读取楼层变量失败');
-    return snapshot.found ? snapshot.statData ?? {} : null;
-  }, [cardKey, slotKey]);
+    const value = snapshot.found ? snapshot.statData ?? {} : null;
+    if (!savedSnapshots.has(turnId)) savedSnapshots.set(turnId, value);
+    return savedSnapshots.get(turnId) ?? null;
+  }, [cardKey, slotKey, savedSnapshots]);
   const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
   const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
   const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
   const storedChat = useMemo(() => {
     const user = data?.config.userName || 'User', character = activeCard?.name || 'Character';
     const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
+    const turns = data?.storyTurns ?? [];
+    const openingSwipe = activeCard?.activeGreetingIndex ?? 0;
+    const greetings = activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''];
     return [
-      ...(opening !== undefined ? [row(character, opening, false)] : []),
-      ...(data?.storyTurns ?? []).flatMap(turn => [
-        ...(turn.userMessage ? [row(user, turn.userMessage, true)] : []), row(character, turn.narrative, false),
+      ...(opening !== undefined ? [{
+        ...row(character, opening, false), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
+        variables: greetings.map((_, i) => i === openingSwipe && turns.length === 0 ? { stat_data: data?.statData ?? {} } : {}),
+      }] : []),
+      ...turns.flatMap((turn, i) => [
+        ...(turn.userMessage ? [{ ...row(user, turn.userMessage, true), variables: [{}] }] : []),
+        { ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
+          get variables() {
+            const stat = i === turns.length - 1 ? data?.statData : savedSnapshots.has(turn.turnId)
+              ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);
+            return [stat == null ? {} : { stat_data: stat }];
+          },
+        },
       ]),
     ];
-  }, [opening, activeCard?.name, data?.config.userName, data?.storyTurns]);
+  }, [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
+    data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   async function loadWorldInfo(name: string) {
     if (!appRef.current) throw new Error('酒馆面板尚未连接');
     const result = await readWorldbook(appRef.current, name, cardKey, 'native');
@@ -943,10 +1006,39 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [enabledHelperSig, cardRegexSignature, activeCard?.hasFrontendHtml]);
 
-  const handleSilentStatUpdate = useCallback((nextStat: Record<string, unknown>) => {
-    callTool('story_app_set_stat_data', { statData: nextStat });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  const statWriteQueue = useRef(Promise.resolve());
+  const statWriteVersion = useRef(0);
+  const greetingIndex = activeCard?.activeGreetingIndex ?? 0;
+  const handleSilentStatUpdate = useCallback<SandboxStatUpdate>((statData, origin) => {
+    const app = appRef.current;
+    if (!app) return;
+    const expected = { cardId: cardKey || 'default', chatSlot: slotKey, turnId: newestTurnId ?? null, greetingIndex };
+    if (origin && ((origin.cardId !== undefined && origin.cardId !== expected.cardId) ||
+        (origin.chatSlot !== undefined && origin.chatSlot !== expected.chatSlot) ||
+        (origin.turnId !== undefined && origin.turnId !== expected.turnId) ||
+        (origin.greetingIndex !== undefined && origin.greetingIndex !== expected.greetingIndex))) {
+      setStatusMsg('楼层或存档已切换，已取消过期的变量写入');
+      return;
+    }
+    const version = ++statWriteVersion.current;
+    statWriteQueue.current = statWriteQueue.current.then(async () => {
+      const result = await app.callServerTool({
+        name: 'story_app_set_stat_data', arguments: { statData, expected, messageVariables: origin?.messageVariables },
+      });
+      if (result.isError) throw new Error(result.content?.find(item => item.type === 'text')?.text || '变量保存失败');
+      const currentStat = result.structuredContent?.statData as Record<string, unknown> | undefined;
+      if (origin?.messageVariables && newestTurnId && currentStat) savedSnapshots.set(newestTurnId, currentStat);
+      if (!currentStat || version !== statWriteVersion.current) return;
+      setData(prev => {
+        const card = prev?.cards.find(item => item.id === prev.config.activeCardId);
+        if (!prev || (prev.config.activeCardId || 'default') !== expected.cardId ||
+            (prev.activeChatSlot || 'default') !== expected.chatSlot ||
+            (prev.storyTurns.at(-1)?.turnId ?? null) !== expected.turnId ||
+            (card?.activeGreetingIndex ?? 0) !== expected.greetingIndex) return prev;
+        return { ...prev, statData: currentStat };
+      });
+    }).catch(error => setStatusMsg(error instanceof Error ? error.message : '变量保存失败'));
+  }, [cardKey, slotKey, newestTurnId, greetingIndex, savedSnapshots]);
 
   const handleGetWorldbook = useCallback(
     async (bookName: string): Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }> => {
@@ -1062,13 +1154,14 @@ export function AppView() {
         onNotice={setHelperNotice}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
-        frontend={frontend}
+        frontend={needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend}
         onScriptButtonsSync={handleButtonsSync}
         onApiProxy={handleApiProxy}
         onExportFile={handleExportFile}
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
         chatSlot={data.activeChatSlot}
+        activeGreetingIndex={greetingIndex}
         storyTurns={data.storyTurns ?? []}
         onUpdateStatData={handleSilentStatUpdate}
         onGetWorldbook={handleGetWorldbook}
@@ -1286,9 +1379,7 @@ export function AppView() {
                         setComposerText(txt);
                         setStatusMsg('已将选项填入下方输入框');
                       }}
-                      onUpdateStatData={(nextStat) =>
-                        callTool('story_app_set_stat_data', { statData: nextStat })
-                      }
+                      onUpdateStatData={handleSilentStatUpdate}
                       onGetWorldbook={handleGetWorldbook}
                       onReplaceWorldbook={handleReplaceWorldbook}
                       onSelectGreeting={selectGreeting}
@@ -1477,9 +1568,7 @@ export function AppView() {
                           setComposerText(txt);
                           setStatusMsg('已将选项填入下方输入框');
                         }}
-                        onUpdateStatData={(nextStat) =>
-                          callTool('story_app_set_stat_data', { statData: nextStat })
-                        }
+                        onUpdateStatData={handleSilentStatUpdate}
                         onGetWorldbook={handleGetWorldbook}
                         onReplaceWorldbook={handleReplaceWorldbook}
                       />
@@ -2549,6 +2638,7 @@ export function AppView() {
                     onApiProxy={handleApiProxy}
                     onExportFile={handleExportFile}
                     chatSlot={data.activeChatSlot}
+                    activeGreetingIndex={greetingIndex}
                     frontend={frontend}
                     helperRuntimeReady={runtimeReady}
                     onRestartHelperRuntime={() => {
@@ -2559,9 +2649,7 @@ export function AppView() {
                     userName={data.config.userName || 'User'}
                     storyTurns={data.storyTurns ?? []}
                     onSendSlashOrMessage={(txt) => sendTextToChat(txt)}
-                    onUpdateStatData={(nextStat) =>
-                      callTool('story_app_set_stat_data', { statData: nextStat })
-                    }
+                    onUpdateStatData={handleSilentStatUpdate}
                     onGetWorldbook={handleGetWorldbook}
                     onReplaceWorldbook={handleReplaceWorldbook}
                     onScriptError={handleScriptError}

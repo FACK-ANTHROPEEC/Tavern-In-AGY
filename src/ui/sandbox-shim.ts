@@ -1,9 +1,32 @@
+/// <reference types="vite/client" />
 import { stripLiteral } from 'strip-literal';
+import jquerySource from 'jquery/dist/jquery.min.js?raw';
+import jqueryLicense from 'jquery/LICENSE.txt?raw';
 import { withHelperScriptIds } from '../core/helper-scripts';
 import type { TavernHelperScript } from '../core/types';
 import { ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
+
+const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
+
+function sandboxJQueryScript(opaque: boolean): string {
+  // The Node-side DOM fixture uses the lightweight shim. In a browser every
+  // library installation runs in the child document, before its card scripts.
+  if (typeof window === 'undefined') return '';
+  if (opaque) {
+    // Opaque prose frames cannot read their parent or load a parent blob URL.
+    return '<script>' + licensedJQuery.replace(/<\/script(?=[\s/>])/gi, '<\\/script') + '</script>';
+  }
+  const host = window as Window & { __TAVERN_JQUERY_SOURCE__?: string };
+  host.__TAVERN_JQUERY_SOURCE__ = licensedJQuery;
+  return `<script>(function(){
+    const library = document.createElement('script');
+    library.textContent = window.parent.__TAVERN_JQUERY_SOURCE__;
+    document.head.appendChild(library);
+    library.remove();
+  })();</script>`;
+}
 
 export interface SandboxWorldbookEntry {
   uid: string | number;
@@ -51,8 +74,18 @@ export interface SandboxCharData {
   tags?: string[];
 }
 
+export interface StatWriteScope {
+  cardId?: string;
+  chatSlot?: string;
+  turnId?: string | null;
+  greetingIndex?: number;
+  messageVariables?: boolean;
+}
+export type SandboxStatUpdate = (statData: Record<string, unknown>, scope?: StatWriteScope) => void;
+
 export interface SandboxShimOptions {
   widgetId: string;
+  cardId?: string;
   charName: string;
   userName: string;
   chatSlot?: string;
@@ -65,7 +98,7 @@ export interface SandboxShimOptions {
   greetings?: string[];
   /** Currently active opening greeting index (0-based) */
   activeGreetingIndex?: number;
-  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns?: Array<{ turnId?: string; index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   customExtensions?: Record<string, unknown>;
   /** Active worldbooks (optional preloaded snapshots for tests/inline widgets) */
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -360,7 +393,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         is_hidden: false,
         mes: t.narrative,
         message: t.narrative,
-        data: { stat_data: opts.statData },
+        data: t.statData === undefined ? undefined : { stat_data: t.statData },
       }));
 
   const currentId =
@@ -369,9 +402,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       : chatMessages.length > 0
         ? chatMessages[chatMessages.length - 1].message_id
         : 0;
+  // A historical opening has no saved turn snapshot. Its form still uses live chat variables.
+  const statFloorId = currentId === 0 && (opts.storyTurns?.length ?? 0) > 0 ? null : currentId;
+  const currentRow = chatMessages.find(row => row.message_id === statFloorId);
+  if (currentRow) currentRow.data = { stat_data: opts.statData };
 
   const allGreetings = opts.liteProseMode
-    ? []
+    ? (currentId === 0 ? (opts.greetings?.length ? opts.greetings.map(() => '') : ['']) : [])
     : Array.isArray(opts.greetings) && opts.greetings.length > 0
       ? opts.greetings
       : typeof opts.currentNarrative === 'string' && currentId === 0
@@ -396,7 +433,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       message: allGreetings[activeGreetingIdx] ?? allGreetings[0] ?? '',
       swipe_id: activeGreetingIdx,
       swipes: allGreetings,
-      data: { stat_data: opts.statData },
+      data: statFloorId === 0 ? { stat_data: opts.statData } : undefined,
     };
     if (existingZero >= 0) {
       chatMessages[existingZero] = zeroObj;
@@ -427,7 +464,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
 
-  const bridgeScript = `<script>
+  const bridgeScript = sandboxJQueryScript(Boolean(opts.liteProseMode)) + `<script>
 (function(){
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
@@ -437,7 +474,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const CHAT = ${safeJsonForInlineScript(chatMessages)};
   const CURRENT_ID = ${safeJsonForInlineScript(currentId)};
   let LAST_MESSAGE_ID = CHAT.length > 0 ? CHAT[CHAT.length - 1].message_id : CURRENT_ID;
+  const FIXED_STAT_FLOOR = ${safeJsonForInlineScript(opts.currentMessageId === undefined ? false : statFloorId)};
+  let writeTurnId = ${safeJsonForInlineScript(opts.storyTurns?.at(-1)?.turnId ?? null)};
+  let writeGreetingIndex = ${safeJsonForInlineScript(opts.activeGreetingIndex ?? null)};
+  function statWriteScope(){
+    return { cardId: ${safeJsonForInlineScript(opts.cardId ?? '')} || undefined,
+      chatSlot: chatId, turnId: writeTurnId, greetingIndex: writeGreetingIndex ?? undefined };
+  }
   let LAST_PUSHED_STAT_JSON = '';
+  let pendingHostWrite = null;
   const EXT = ${safeJsonForInlineScript(opts.customExtensions ?? {})};
   let WORLDBOOKS = ${safeJsonForInlineScript(opts.liteProseMode ? [] : (opts.worldbooks ?? []))};
   let WORLDBOOK_NAMES = ${safeJsonForInlineScript(
@@ -761,7 +806,32 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return target;
   }
 
-  function getVariables(){
+  function resolveMessage(id){
+    const host = helperHostChat();
+    const rows = host || CHAT;
+    const latest = id === undefined || id === 'latest';
+    const row = latest ? rows.findLast(r => !r.is_system)
+      : Number.isInteger(id) && (id < 0 ? rows.at(id) : host ? rows[id] : rows.find(r => r.message_id === id));
+    if (!row && !(latest && rows.length)) throw new RangeError('Message not found: ' + String(id ?? 'latest'));
+    return { row, rows, fromHost: Boolean(host) };
+  }
+  function requireWritableMessage(option){
+    if (option?.type !== 'message') return;
+    const { row, rows, fromHost } = resolveMessage(option.message_id);
+    const active = rows.findLast(r => !r.is_user && !r.is_system);
+    if (!row || row !== active || (!fromHost && FIXED_STAT_FLOOR !== false && FIXED_STAT_FLOOR !== row.message_id)
+        || ${opts.currentMessageId !== undefined && currentId < (opts.storyTurns?.at(-1)?.index ?? currentId)}) {
+      throw new Error('Only the active assistant message can update MVU variables');
+    }
+    if (option.swipe_id !== undefined && option.swipe_id !== 'current' && option.swipe_id !== (row.swipe_id ?? 0)) {
+      throw new Error('Only the current swipe can update MVU variables');
+    }
+  }
+  function getVariables(option){
+    if (option?.type === 'message') {
+      const { row, fromHost } = resolveMessage(option.message_id);
+      return row ? cloneDeep(messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {}) : {};
+    }
     const snap = cloneDeep(STAT);
     return Object.assign({ stat_data: snap }, snap);
   }
@@ -773,70 +843,93 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (!norm) return cloneDeep(STAT);
     return getByPath(STAT, norm, def);
   }
-  function pushStatUpdate(nextStat, prevSnap = makeMvuSnapshot(STAT)){
+  function pushStatUpdate(nextStat, prevSnap = makeMvuSnapshot(STAT), option){
     const cleaned = cloneDeep(nextStat || {});
     if (cleaned && typeof cleaned === 'object' && Object.prototype.hasOwnProperty.call(cleaned, 'stat_data')) {
       delete cleaned.stat_data;
     }
     STAT = cleaned;
+    syncFloorVariables();
+    const activeRow = helperHostChat()?.findLast(row => !row.is_user && !row.is_system);
+    pendingHostWrite = activeRow ? { row: activeRow, swipe: activeRow.swipe_id ?? 0, stat: STAT } : null;
     LAST_PUSHED_STAT_JSON = JSON.stringify(STAT);
     try {
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT }, '*');
+      window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT,
+        scope: { ...statWriteScope(), messageVariables: option?.type === 'message' } }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
     emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
   }
-  function replaceVariables(next){
+  function replaceVariables(next, option){
+    requireWritableMessage(option);
     const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
-    pushStatUpdate(unwrapped || {});
+    pushStatUpdate(unwrapped || {}, undefined, option);
     return getVariables();
   }
-  function insertVariables(patch){
+  function insertVariables(patch, option){
+    requireWritableMessage(option);
     const raw = (patch && typeof patch === 'object' && patch.stat_data && typeof patch.stat_data === 'object') ? patch.stat_data : (patch || {});
     const merged = insertMissingDeep(cloneDeep(STAT), raw);
-    pushStatUpdate(merged);
+    pushStatUpdate(merged, undefined, option);
     return getVariables();
   }
-  function insertOrAssignVariables(patchOrPath, maybeVal){
+  function insertOrAssignVariables(patchOrPath, maybeVal, option){
+    if (typeof patchOrPath !== 'string') option = maybeVal;
+    requireWritableMessage(option);
     if (typeof patchOrPath === 'string') {
       const norm = normalizeVarPath(patchOrPath);
       const next = cloneDeep(STAT);
       if (!norm && maybeVal && typeof maybeVal === 'object') {
-        pushStatUpdate(maybeVal);
+        pushStatUpdate(maybeVal, undefined, option);
       } else if (norm) {
         setByPath(next, norm, cloneDeep(maybeVal));
-        pushStatUpdate(next);
+        pushStatUpdate(next, undefined, option);
       }
       return getVariables();
     }
     const raw = (patchOrPath && typeof patchOrPath === 'object' && patchOrPath.stat_data && typeof patchOrPath.stat_data === 'object') ? patchOrPath.stat_data : (patchOrPath || {});
     const merged = mergeDeep(cloneDeep(STAT), raw);
-    pushStatUpdate(merged);
+    pushStatUpdate(merged, undefined, option);
     return getVariables();
   }
-  function deleteVariable(path){
+  function deleteVariable(path, option){
+    requireWritableMessage(option);
     const norm = normalizeVarPath(path);
     if (!norm) return { variables: getVariables(), delete_occurred: false };
     const next = cloneDeep(STAT);
     const occurred = unsetByPath(next, norm);
-    if (occurred) pushStatUpdate(next);
+    if (occurred) pushStatUpdate(next, undefined, option);
     return { variables: getVariables(), delete_occurred: occurred };
   }
-  function updateVariablesWith(updater){
+  function updateVariablesWith(updater, option){
+    requireWritableMessage(option);
     const prevSnap = cloneDeep(STAT);
     const prevJson = JSON.stringify(prevSnap);
+    const originalScope = JSON.stringify(statWriteScope());
     const draft = Object.assign({ stat_data: cloneDeep(prevSnap) }, cloneDeep(prevSnap));
-    try {
-      const res = typeof updater === 'function' ? updater(draft) : draft;
+    const finish = res => {
       const target = (res && typeof res === 'object') ? res : draft;
       const topClone = cloneDeep(target);
       const sd = (target.stat_data && typeof target.stat_data === 'object') ? cloneDeep(target.stat_data) : null;
       delete topClone.stat_data;
       // Prefer explicit stat_data edits when stat_data changed; otherwise honor top-level edits on draft
       const sdChanged = sd !== null && JSON.stringify(sd) !== prevJson;
-      const nextStat = sdChanged ? sd : topClone;
-      pushStatUpdate(nextStat);
+      const nextStat = sdChanged || (sd && Object.keys(topClone).length === 0) ? sd : topClone;
+      pushStatUpdate(nextStat, undefined, option);
       return getVariables();
+    };
+    try {
+      const res = typeof updater === 'function' ? updater(draft) : draft;
+      if (res && typeof res.then === 'function') {
+        return Promise.resolve(res).then(value => {
+          if (originalScope !== JSON.stringify(statWriteScope()) || prevJson !== JSON.stringify(STAT)) {
+            throw new Error('MVU variables changed while the update was pending');
+          }
+          requireWritableMessage(option);
+          return finish(value);
+        });
+      }
+      return finish(res);
     } catch(e){
       reportScriptError('updateVariablesWith', e);
       return getVariables();
@@ -859,6 +952,35 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const hostMessages = ${opts.helperRuntime ? 'true' : 'false'} ? parentContext()?.chat : null;
     return Array.isArray(hostMessages) ? hostMessages : null;
   }
+  function messageVariables(row, fromHost){
+    if (fromHost) {
+      const variables = row.variables ?? row.swipes_data ?? (row.data ? { [row.swipe_id ?? 0]: row.data } : {});
+      if (pendingHostWrite?.row === row && pendingHostWrite.swipe === (row.swipe_id ?? 0)) {
+        return { ...variables, [pendingHostWrite.swipe]: { ...variables[pendingHostWrite.swipe], stat_data: pendingHostWrite.stat } };
+      }
+      return variables;
+    }
+    if (!row.data && !row.__pendingUser) {
+      const saved = parentContext()?.chat?.find(r => r.tavernTurnIndex === row.message_id);
+      if (saved?.variables) return saved.variables;
+    }
+    return row.data ? { [row.swipe_id ?? 0]: row.data } : {};
+  }
+  function contextChat(){
+    const host = helperHostChat();
+    if (host) return host;
+    for (const row of CHAT) {
+      row.swipe_id ??= 0;
+      const variables = messageVariables(row, false);
+      row.variables = (row.swipes ?? [row.message]).map((_, i) => variables[i] ?? {});
+    }
+    return CHAT;
+  }
+  function syncFloorVariables(){
+    const floorId = FIXED_STAT_FLOOR === false ? LAST_MESSAGE_ID : FIXED_STAT_FLOOR;
+    const row = CHAT.find(r => r.message_id === floorId && !r.is_user && !r.is_system);
+    if (row) row.data = { stat_data: cloneDeep(STAT) };
+  }
   function getChatMessages(range, options){
     const hostMessages = helperHostChat();
     const messages = hostMessages ? hostMessages.map((row, i) => ({
@@ -866,14 +988,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     })) : CHAT;
     let selected = selectChatRange(messages, range);
     if (options?.role && options.role !== 'all') selected = selected.filter(row => row.role === options.role);
-    if (!options?.include_swipes) return selected;
-    const latest = [...messages].reverse().find(row => !row.is_user && !row.is_system);
     return selected.map(row => {
       const swipe = row.swipe_id ?? 0;
-      const data = row === latest ? { stat_data: cloneDeep(STAT) } : row.data;
-      const swipesData = (row.swipes_data || []).slice();
-      if (data) swipesData[swipe] = data;
-      return { ...row, swipe_id: swipe, swipes: row.swipes ?? [row.message], swipes_data: swipesData };
+      const swipes = row.swipes ?? [row.message];
+      const variables = messageVariables(hostMessages?.[row.message_id] ?? row, Boolean(hostMessages));
+      const swipesData = swipes.map((_, i) => variables[i] ?? {});
+      return cloneDeep({ ...row, data: swipesData[swipe] ?? {}, swipe_id: swipe, swipes, swipes_data: swipesData });
     });
   }
   function selectChatRange(messages, range){
@@ -890,8 +1010,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     const rangeMatch = raw.match(/^(-?\\d+)\\s*-\\s*(-?\\d+)$/);
     if (rangeMatch) {
-      const start = Number(rangeMatch[1]);
-      const end = Number(rangeMatch[2]);
+      const asMessageId = value => value < 0 ? messages.at(value)?.message_id : value;
+      const start = asMessageId(Number(rangeMatch[1]));
+      const end = asMessageId(Number(rangeMatch[2]));
       return messages.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
     }
     const num = Number(raw);
@@ -908,16 +1029,37 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   function setChatMessages(messages){
     if (Array.isArray(messages)) {
+      // Check the entire batch before sending even a greeting selection or a stat write.
+      for (const item of messages) {
+        if (!item || (!item.data?.stat_data && !Array.isArray(item.swipes_data))) continue;
+        requireWritableMessage({ type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
+        if (Array.isArray(item.swipes_data)) {
+          const { row, fromHost } = resolveMessage(item.message_id);
+          const vars = messageVariables(row, fromHost);
+          if (item.swipes_data.some((data, i) => i !== (row.swipe_id ?? 0) && JSON.stringify(data ?? {}) !== JSON.stringify(vars[i] ?? {}))) {
+            throw new Error('Only the current swipe can update MVU variables');
+          }
+        }
+      }
       for (let i = 0; i < messages.length; i++){
         const item = messages[i];
         if (!item || typeof item !== 'object') continue;
-        if (item.message_id === 0 && typeof item.swipe_id === 'number') {
+        const hasVariables = item.data?.stat_data !== undefined || Array.isArray(item.swipes_data);
+        if (item.message_id === 0 && typeof item.swipe_id === 'number' && !hasVariables) {
           try {
             window.parent.postMessage({ widgetId: WID, type: 'tavern:selectGreeting', index: item.swipe_id }, '*');
           } catch(e){}
         }
-        if (item.data && typeof item.data === 'object' && item.data.stat_data && typeof item.data.stat_data === 'object') {
-          replaceVariables(item.data.stat_data);
+        let data = item.data;
+        if (Array.isArray(item.swipes_data)) {
+          const { row, fromHost } = resolveMessage(item.message_id);
+          const swipe = row.swipe_id ?? 0;
+          const before = messageVariables(row, fromHost)[swipe] ?? {};
+          const supplied = item.swipes_data[swipe];
+          if (supplied && (!data || JSON.stringify(supplied) !== JSON.stringify(before))) data = supplied;
+        }
+        if (data?.stat_data && typeof data.stat_data === 'object') {
+          replaceVariables(data.stat_data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
         }
       }
     }
@@ -1264,7 +1406,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     isSendPress: false,
     getCurrentChatId: () => chatId,
     get characters(){ return [getCharData()]; },
-    get chat(){ return CHAT; },
+    get chat(){ return contextChat(); },
     get chatMetadata(){ return { variables: getVariables() }; },
     getContext: function(){
       const host = parentContext();
@@ -1281,7 +1423,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
         characters: [getCharData()],
-        chat: CHAT,
+        chat: contextChat(),
         chatMetadata: { variables: getVariables() },
       };
     },
@@ -1307,9 +1449,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const afterJson = JSON.stringify(current);
     if (afterJson !== beforeJson) {
       STAT = cloneDeep(current);
+      syncFloorVariables();
       if (emitUpdateIfChanged) {
         try {
-          window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT }, '*');
+          window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT, scope: statWriteScope() }, '*');
         } catch(e){}
       }
     }
@@ -1380,14 +1523,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const Mvu = {
     events: MVU_EVENTS,
     registerMvuSchema: registerMvuSchema,
-    getMvuData: function(){
+    getMvuData: function(option){
+      if (option?.type === 'message') {
+        const vars = getVariables(option);
+        return Object.assign(makeMvuSnapshot(vars.stat_data), vars);
+      }
       return makeMvuSnapshot(STAT);
     },
-    replaceMvuData: function(next){
+    replaceMvuData: function(next, option){
+      requireWritableMessage(option);
       const prevSnap = makeMvuSnapshot(STAT);
       const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
       const derived = runRegisteredSchemas(unwrapped || {}, false);
-      pushStatUpdate(derived, prevSnap);
+      pushStatUpdate(derived, prevSnap, option);
       return makeMvuSnapshot(STAT);
     },
     setMvuVariable: function(mvuData, path, value){
@@ -1761,12 +1909,34 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   const jQueryShim = typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim();
+  if (jQueryShim.fn?.jquery) {
+    const nativeReady = jQueryShim.fn.ready;
+    jQueryShim.fn.ready = function(fn){
+      const targetDocument = this[0];
+      if (typeof fn !== 'function' || targetDocument?.nodeType !== 9 || targetDocument === document) {
+        return nativeReady.apply(this, arguments);
+      }
+      // Card-created inner frames often use base$(theirDocument).ready(...).
+      // jQuery's native ready queue belongs to the outer library instance.
+      const notify = () => fn.call(targetDocument, jQueryShim);
+      if (targetDocument.readyState === 'loading') targetDocument.addEventListener('DOMContentLoaded', notify, { once: true });
+      else setTimeout(notify, 0);
+      return this;
+    };
+  }
   window.__tavernScriptCallbacks = function(owner, id){
     // Lexical entry points also retain the registering script after a top-level await.
     const scopedJQ = new Proxy(jQueryShim, {
       apply(target, receiver, args){
         if (typeof args[0] === 'function') args[0] = ownedCallback(args[0], owner, id);
-        return Reflect.apply(target, receiver, args);
+        const result = Reflect.apply(target, receiver, args);
+        if (target.fn?.jquery && args[0]?.nodeType === 9) {
+          const ready = result.ready;
+          result.ready = function(fn){
+            return ready.call(this, typeof fn === 'function' ? ownedCallback(fn, owner, id) : fn);
+          };
+        }
+        return result;
       },
     });
     return {
@@ -2005,6 +2175,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:statSync' && msg.statData && typeof msg.statData === 'object') {
+      if (typeof msg.chatSlot === 'string') chatId = msg.chatSlot;
+      if (typeof msg.activeGreetingIndex === 'number') writeGreetingIndex = msg.activeGreetingIndex;
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
       const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
       if (hadPendingUser && (msg.turnCountChanged || msg.latestTurn)) {
@@ -2017,6 +2189,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       let rolledBack = false;
       if (msg.latestTurn && typeof msg.latestTurn === 'object' && typeof msg.latestTurn.index === 'number') {
         const lt = msg.latestTurn;
+        writeTurnId = lt.turnId ?? null;
         const turnObj = {
           message_id: lt.index,
           name: CHAR,
@@ -2043,6 +2216,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           rolledBack = true;
         }
       } else if (typeof msg.lastMessageId === 'number') {
+        if (msg.lastMessageId === 0) writeTurnId = null;
         if (msg.lastMessageId > LAST_MESSAGE_ID) {
           LAST_MESSAGE_ID = msg.lastMessageId;
         } else if (msg.lastMessageId < LAST_MESSAGE_ID) {
@@ -2065,6 +2239,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       // P1-2: Skip duplicate variable events when incoming statData matches current state or local echo
       const curStatJson = JSON.stringify(STAT);
       const incomingStatJson = JSON.stringify(msg.statData);
+      pendingHostWrite = null;
       const isLocalEcho = incomingStatJson === LAST_PUSHED_STAT_JSON;
       if (isLocalEcho) LAST_PUSHED_STAT_JSON = '';
       const statChanged = incomingStatJson !== curStatJson && !isLocalEcho;
@@ -2074,6 +2249,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       if (statChanged || commands?.length) {
         const prevSnap = makeMvuSnapshot(STAT);
         STAT = cloneDeep(msg.statData);
+        syncFloorVariables();
         const incomingSnap = makeMvuSnapshot(STAT);
         const initializing = !mvuInitEmitted && Object.keys(STAT).length > 0;
         if (initializing) {
