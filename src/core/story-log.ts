@@ -450,6 +450,12 @@ export class StoryLogStore {
     return [...header, ...selectedBlocks].join('\n');
   }
 
+  replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
+    const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
+    this.rewrite(storyKey, normalized);
+    return normalized;
+  }
+
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
     const p = this.filePath(storyKey);
     const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;

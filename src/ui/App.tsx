@@ -625,6 +625,28 @@ export function AppView() {
     }
   }
 
+  async function handleImportChatHistory(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      setStatusMsg(`正在解析并上传聊天记录 ${file.name}...`);
+      const text = await file.text();
+      const staged = await stageUploadText(text, `聊天记录 ${file.name}`);
+      if (!staged) return;
+      const ok = await callTool('story_app_import_chat_history', {
+        filename: file.name,
+        ...staged,
+      });
+      if (ok) {
+        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${ok.storyTurns?.length ?? 0} 轮）`);
+      }
+    } catch (err) {
+      setStatusMsg(`导入聊天记录失败: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      e.target.value = '';
+    }
+  }
+
   async function handleForkBranch() {
     await callTool('story_app_prepare_fork', {});
     const app = appRef.current;
@@ -1336,6 +1358,21 @@ export function AppView() {
                   >
                     + 新存档
                   </button>
+                )}
+                {activeCard && (
+                  <label
+                    className="btn btn-xs"
+                    style={{ whiteSpace: 'nowrap', cursor: 'pointer' }}
+                    title="导入 SillyTavern 导出的 .jsonl 聊天记录（当前存档非空时自动创建新存档，绝不覆盖旧记录）"
+                  >
+                    导入ST记录
+                    <input
+                      type="file"
+                      accept=".jsonl,application/x-ndjson,text/plain"
+                      style={{ display: 'none' }}
+                      onChange={handleImportChatHistory}
+                    />
+                  </label>
                 )}
                 <button
                   className="btn btn-xs"
