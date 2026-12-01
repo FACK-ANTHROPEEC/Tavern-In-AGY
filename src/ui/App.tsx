@@ -206,6 +206,8 @@ export function AppView() {
   const sendingRef = useRef<boolean>(false);
   const pendingBaseLastTurnIdRef = useRef<string | null>(null);
   const [cardFrontend, setCardFrontend] = useState<CardFrontendPayload | null>(null);
+  const [runtimeRevision, setRuntimeRevision] = useState(0);
+  const [runtimeReady, setRuntimeReady] = useState(false);
   const [mvuSchemaCount, setMvuSchemaCount] = useState<number>(0);
   const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
@@ -830,6 +832,8 @@ export function AppView() {
   return (
     <div className="app-shell" style={shellStyle}>
       <MvuZodRuntimeHost
+        runtimeRevision={runtimeRevision}
+        onReadyChange={setRuntimeReady}
         frontend={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend : null}
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
@@ -2270,6 +2274,8 @@ export function AppView() {
                 cardFrontend && cardFrontend.cardId === activeCard.id ? (
                   <TavernFrontendHost
                     frontend={cardFrontend}
+                    helperRuntimeReady={runtimeReady}
+                    onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}
                     storyTurns={data.storyTurns ?? []}
