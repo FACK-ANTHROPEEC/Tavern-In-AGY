@@ -59,6 +59,16 @@ describe('inline floor display data', () => {
     expect(plainFloor.displayNarrative).toBeUndefined();
   });
 
+  it('marks the opening preview so a delayed launch cannot replace the transcript', async () => {
+    const log = new StoryLogStore(dataDir);
+    const turn = log.appendTurn(cardId, { narrative: 'Already saved.' });
+    const preview = await call('story_open_panel', {});
+    expect(preview).toMatchObject({ panelPreview: true, storyTurns: [] });
+    const full = await call('story_app_bootstrap', {});
+    expect(full.panelPreview).toBeUndefined();
+    expect(full.storyTurns.some((row: { turnId: string }) => row.turnId === turn.turnId)).toBe(true);
+  });
+
   it('preserves empty snapshots and reports an older turn without a snapshot as missing', async () => {
     const log = new StoryLogStore(dataDir);
     const legacy = log.appendTurn(cardId, { narrative: 'Legacy.' });

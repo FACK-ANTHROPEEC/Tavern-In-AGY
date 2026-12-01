@@ -13,6 +13,7 @@ import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHo
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
 import { StoryFloor } from './StoryFloor';
+import { preferredPanelHeight } from './panel-height';
 import { isProseBeautifierScript, type SandboxStatUpdate, type SandboxWorldbookEntry } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
@@ -171,6 +172,7 @@ interface TavernConfig {
 }
 
 interface BootstrapData {
+  panelPreview?: true;
   addedResourceOrigins?: string[];
   config: TavernConfig;
   cards: CardSummary[];
@@ -308,8 +310,20 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.8.4' }, {});
+    const app = new App({ name: 'TavernInAGY', version: '0.8.4' }, {}, { autoResize: false });
     appRef.current = app;
+    let lastRequestedHeight: number | undefined;
+    const syncHost = () => {
+      if (appRef.current !== app) return;
+      const caps = app.getHostCapabilities();
+      setCanMessage(Boolean(caps && 'message' in caps));
+      const height = preferredPanelHeight(app.getHostContext());
+      if (height === lastRequestedHeight) return;
+      lastRequestedHeight = height;
+      if (height !== undefined) void app.sendSizeChanged({ height }).catch(() => {
+        if (lastRequestedHeight === height) lastRequestedHeight = undefined;
+      });
+    };
 
     app.ontoolresult = (result) => {
       const sc = result?.structuredContent as
@@ -351,6 +365,12 @@ export function AppView() {
       }
 
       if ('config' in sc && sc.config) {
+        // Older story_open_panel results omit display regexes as well as the transcript.
+        // A launch notification may be delivered again after the full bootstrap.
+        if (sc.panelPreview || (sc.activeDisplayRegexScripts === undefined && sc.storyTurns?.length === 0)) {
+          setData(prev => prev ?? { ...sc, panelPreview: true });
+          return;
+        }
         setData((prev) => ({
           ...sc,
           activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
@@ -368,23 +388,22 @@ export function AppView() {
       }
     };
 
-    app.onhostcontextchanged = () => {
-      const caps = app.getHostCapabilities();
-      if (caps) {
-        setCanMessage('message' in caps);
-      }
-    };
+    app.onhostcontextchanged = syncHost;
 
     app
       .connect()
       .then(async () => {
-        const caps = app.getHostCapabilities();
-        setCanMessage(Boolean(caps && 'message' in caps));
+        if (appRef.current !== app) return;
+        syncHost();
         await callTool('story_app_bootstrap', {});
       })
       .catch((err) => {
-        setStatusMsg(`连接失败: ${String(err)}`);
+        if (appRef.current === app) setStatusMsg(`连接失败: ${String(err)}`);
       });
+    return () => {
+      if (appRef.current === app) appRef.current = null;
+      void app.close().catch(() => {});
+    };
   }, []);
 
   // Sync controlled text & numeric drafts whenever persisted config updates
@@ -980,7 +999,7 @@ export function AppView() {
       Boolean(activeCard?.hasHelperScripts) ||
       Boolean(activeCard?.hasFrontendHtml) ||
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
-    if (!needsFrontend) {
+    if (!needsFrontend || data?.panelPreview) {
       setMvuSchemaCount(0);
       return;
     }
@@ -1004,7 +1023,7 @@ export function AppView() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledHelperSig, cardRegexSignature, activeCard?.hasFrontendHtml]);
+  }, [enabledHelperSig, cardRegexSignature, activeCard?.hasFrontendHtml, data?.panelPreview]);
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -1101,12 +1120,13 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
-  if (!data) {
+  if (!data || data.panelPreview) {
     return (
       <div className="app-shell">
         <div className="card-box">
-          <strong>TavernInAGY</strong>
+          <strong>{activeCard?.name || 'TavernInAGY'}</strong>
           <div className="muted">{statusMsg}</div>
+          {data?.panelPreview && <button className="btn" onClick={() => void callTool('story_app_bootstrap', {})}>刷新</button>}
         </div>
       </div>
     );

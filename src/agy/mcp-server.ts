@@ -505,7 +505,7 @@ server.registerTool(
           text: `TavernInAGY panel opened. Active card: ${activeCard?.name ?? 'None'}, Active preset: ${activePreset?.name ?? 'None'}, Lorebooks: ${payload.config.activeLorebookIds.length}.`,
         },
       ],
-      structuredContent: payload,
+      structuredContent: { ...payload, panelPreview: true },
     };
   },
 );
