@@ -234,7 +234,7 @@ export interface TavernConfig {
   statelessPerTurn?: boolean;
   /** When true, main window PreInvocation skips heavy injection and relays user input to a disposable writer subagent */
   directorMode?: boolean;
-  /** Which subagent type Director Mode dispatches per turn: built-in `self` (1x quota, default) or legacy plugin `story-writer` (4x quota on AGY 1.5.17+) */
+  /** Which subagent type Director Mode dispatches per turn: plugin `story-writer` (default) or built-in `self` */
   directorSubagentType?: 'self' | 'story-writer';
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
@@ -290,7 +290,7 @@ export function createDefaultConfig(): TavernConfig {
     enablePostHistoryInjection: true,
     statelessPerTurn: false,
     directorMode: true,
-    directorSubagentType: 'self',
+    directorSubagentType: 'story-writer',
     uiScale: 100,
     proseFontSize: 14,
     proseLineHeight: 1.7,

@@ -244,7 +244,7 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const writerType = config.directorSubagentType === 'story-writer' ? 'story-writer' : 'self';
+    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
     return {
       injectSteps: [
         {
