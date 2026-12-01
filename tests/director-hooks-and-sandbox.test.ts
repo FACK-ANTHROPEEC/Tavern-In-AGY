@@ -1,11 +1,45 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
 import { TavernStorage } from '../src/core/storage.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc, safeJsonForInlineScript } from '../src/ui/sandbox-shim.js';
+import { MvuZodRuntimeHost } from '../src/ui/MvuZodRuntimeHost.js';
+import { TavernFrontendHost } from '../src/ui/TavernFrontendHost.js';
+
+describe('card helper runtime and template preview', () => {
+  it('offers the shared helper controls independently of template availability', () => {
+    const frontend = {
+      cardId: 'sample', cardName: 'Sample', customExtensions: {},
+      helperScripts: [{ id: 'sample-widget', name: 'Widget', enabled: true, content: 'window.sampleWidgetLoaded = true;' }],
+      htmlTemplates: [{ name: 'Status', findRegex: '', html: '<section>Sample preview</section>' }],
+    };
+    const commonProps = { frontend, statData: {}, storyTurns: [], userName: '', onUpdateStatData: () => {} };
+    const runtime = renderToStaticMarkup(createElement(MvuZodRuntimeHost, commonProps));
+    expect(runtime.match(/<iframe\b/g)).toHaveLength(1);
+    expect(runtime).toContain('window.sampleWidgetLoaded = true;');
+
+    const renderSettings = (helperRuntimeReady: boolean, htmlTemplates = frontend.htmlTemplates) =>
+      renderToStaticMarkup(createElement(TavernFrontendHost, {
+        ...commonProps, frontend: { ...frontend, htmlTemplates }, helperRuntimeReady,
+        onRestartHelperRuntime: () => {}, onSendSlashOrMessage: () => {},
+      }));
+
+    const settings = renderSettings(false);
+    expect(settings).toContain('打开预览');
+    expect(settings).toContain('初始化中');
+    expect(settings).not.toContain('<iframe');
+    const scriptsOnly = renderSettings(true, []);
+    expect(scriptsOnly).toContain('运行中');
+    expect(scriptsOnly).toContain('重启后台脚本');
+    expect(scriptsOnly).not.toContain('打开预览');
+    expect(scriptsOnly).not.toContain('<iframe');
+  });
+});
 
 describe('Director Mode multi-agent hook lifecycle', () => {
   it('isolates story-writer from director prompts and prevents duplicate dispatch on reactive wakeup', () => {

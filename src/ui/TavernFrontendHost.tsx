@@ -68,11 +68,12 @@ export function TavernFrontendHost({
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const prevTurnCountRef = useRef<number>(storyTurns.length);
   const [selectedTemplateIdx, setSelectedTemplateIdx] = useState(0);
-  const [mountMode, setMountMode] = useState<'none' | 'html'>('none');
-  const [mountRevision, setMountRevision] = useState(0);
+  const [previewOpen, setPreviewOpen] = useState(false);
+  const [previewRevision, setPreviewRevision] = useState(0);
   const [sampleTemplate, setSampleTemplate] = useState<number | null>(null);
   const sampleFloor = storyTurns.length === 0 && sampleTemplate === selectedTemplateIdx;
   const previewFloor = storyTurns.at(-1)?.index ?? (sampleFloor ? 1 : 0);
+  const templateHtml = frontend.htmlTemplates[selectedTemplateIdx]?.html;
   const [frameHeight, setFrameHeight] = useState<number>(320);
   const [hostLog, setHostLog] = useState<string>('');
   const widgetId = useMemo(() => `stage-${Math.random().toString(36).slice(2, 9)}`, []);
@@ -138,23 +139,22 @@ export function TavernFrontendHost({
 
   // Push live stat updates to mounted iframe without remounting
   useEffect(() => {
-    if (mountMode === 'none') return;
+    if (!previewOpen) return;
     const turnCountChanged = storyTurns.length !== prevTurnCountRef.current;
     prevTurnCountRef.current = storyTurns.length;
     const latestTurn = storyTurns.length > 0 ? storyTurns[storyTurns.length - 1] : null;
-    const lastMessageId = previewFloor;
     try {
       iframeRef.current?.contentWindow?.postMessage(
-        { type: 'tavern:statSync', statData, turnCountChanged, lastMessageId, latestTurn },
+        { type: 'tavern:statSync', statData, turnCountChanged, lastMessageId: previewFloor, latestTurn },
         '*',
       );
     } catch {
       // ignore
     }
-  }, [statData, storyTurns, mountMode, previewFloor]);
+  }, [statData, storyTurns, previewOpen, previewFloor]);
 
   useEffect(() => {
-    if (mountMode === 'none' || !frontend.worldbooks) return;
+    if (!previewOpen || !frontend.worldbooks) return;
     try {
       iframeRef.current?.contentWindow?.postMessage(
         { type: 'tavern:worldbookSync', worldbooks: frontend.worldbooks },
@@ -163,13 +163,11 @@ export function TavernFrontendHost({
     } catch {
       // ignore
     }
-  }, [frontend.worldbooks, mountMode]);
+  }, [frontend.worldbooks, previewOpen]);
 
   const srcDoc = useMemo(() => {
-    if (mountMode !== 'html') return '';
-    const tpl = frontend.htmlTemplates[selectedTemplateIdx];
-    if (!tpl) return '';
-    return buildSandboxedSrcDoc(tpl.html, {
+    if (!previewOpen || !templateHtml) return '';
+    return buildSandboxedSrcDoc(templateHtml, {
       widgetId,
       currentMessageId: previewFloor,
       currentNarrative: sampleFloor ? '' : undefined,
@@ -187,7 +185,7 @@ export function TavernFrontendHost({
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [mountMode, mountRevision, selectedTemplateIdx, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, previewFloor, sampleFloor]);
+  }, [previewOpen, previewRevision, templateHtml, frontend.cardId, frontend.cardName, frontend.presetId, widgetId, userName, chatSlot, previewFloor, sampleFloor]);
 
   return (
     <div className="card-box">
@@ -205,6 +203,7 @@ export function TavernFrontendHost({
               value={selectedTemplateIdx}
               onChange={(e) => {
                 setSelectedTemplateIdx(Number(e.target.value));
+                setSampleTemplate(null);
                 setHostLog('');
               }}
             >
@@ -218,18 +217,18 @@ export function TavernFrontendHost({
               className="btn btn-primary"
               onClick={() => {
                 setSampleTemplate(null);
-                setMountMode('html');
-                setMountRevision((r) => r + 1);
+                setPreviewOpen(true);
+                setPreviewRevision((r) => r + 1);
                 setHostLog('');
               }}
             >
-              {mountMode === 'html' ? '刷新预览' : '打开预览'}
+              {previewOpen ? '刷新预览' : '打开预览'}
             </button>
-            {mountMode === 'html' && (
+            {previewOpen && (
               <button
                 className="btn"
                 onClick={() => {
-                  setMountMode('none');
+                  setPreviewOpen(false);
                   setHostLog('');
                 }}
               >
@@ -251,7 +250,7 @@ export function TavernFrontendHost({
               className="btn"
               onClick={() => {
                 onRestartHelperRuntime();
-                setHostLog('已重启后台脚本');
+                setHostLog('已请求重启后台脚本');
               }}
             >
               重启后台脚本
@@ -261,13 +260,13 @@ export function TavernFrontendHost({
       )}
 
       {hostLog && <div className="muted">{hostLog}</div>}
-      {mountMode === 'html' && sampleFloor && (
+      {previewOpen && sampleFloor && (
         <div className="muted">此模板在开场白隐藏。这里用当前变量预览第 1 楼。</div>
       )}
 
-      {mountMode !== 'none' && srcDoc && (
+      {previewOpen && srcDoc && (
         <iframe
-          key={`${mountMode}-${mountRevision}-${selectedTemplateIdx}`}
+          key={`${previewRevision}-${selectedTemplateIdx}`}
           ref={iframeRef}
           title="Tavern Card Frontend Sandbox"
           sandbox="allow-scripts allow-same-origin allow-downloads"
