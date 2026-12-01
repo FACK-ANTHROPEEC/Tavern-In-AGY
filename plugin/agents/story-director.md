@@ -1,6 +1,6 @@
 ---
 name: story-director
-description: "[Legacy · AGY 1.5.17+ 计 4x 费率，日常推荐使用默认 Agent + /rp（1x 标准费率）] 单窗口导演模式：主窗口零污染调度器，每轮自动派发一个全新干净的子智能体完成落笔并调用 story_commit_turn，写完立即销毁子智能体，彻底告别左侧多会话刷屏。"
+description: "单窗口导演模式：主窗口零污染调度器，每轮自动派发一个全新干净的子智能体完成落笔并调用 story_commit_turn，写完立即销毁子智能体，彻底告别左侧多会话刷屏。"
 mainAgent: true
 tools:
   - invoke_subagent

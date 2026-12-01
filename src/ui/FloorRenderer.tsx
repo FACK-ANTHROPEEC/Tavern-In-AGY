@@ -2,7 +2,12 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import type { RegexScript } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
 import type { SandboxExportHandler } from './export-bridge';
-import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../core/regex-engine';
+import {
+  applyRegexScripts,
+  closeDanglingCotTags,
+  foldUnknownCustomTags,
+  splitFloorSegments,
+} from '../core/regex-engine';
 import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-engine';
 import {
   buildProseBeautifierSrcDoc,
@@ -411,8 +416,12 @@ export function FloorRenderer({
   onSelectGreeting,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
-    const extracted = extractMemorySummary(narrative);
-    const cleaned = stripMemorySummaryTags((enableRegex && displayNarrative !== undefined) ? displayNarrative : narrative);
+    const healed = closeDanglingCotTags(narrative);
+    const extracted = extractMemorySummary(healed);
+    const displayText = enableRegex && displayNarrative !== undefined && displayNarrative !== narrative
+      ? closeDanglingCotTags(displayNarrative)
+      : healed;
+    const cleaned = stripMemorySummaryTags(displayText);
     return {
       cleanNarrative: cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',

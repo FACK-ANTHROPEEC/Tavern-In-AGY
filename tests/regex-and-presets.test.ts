@@ -4,7 +4,7 @@ import { describe, it, expect } from 'vitest';
 import { evaluateMacros } from '../src/core/macro-engine.js';
 import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
 import { applyRegexScripts, foldUnknownCustomTags, splitFloorSegments } from '../src/core/regex-engine.js';
-import { applyMvuUpdates } from '../src/core/mvu-engine.js';
+import { applyMvuUpdates, computeMvuBlockSignature, splitMvuNarrative } from '../src/core/mvu-engine.js';
 import { buildSandboxedSrcDoc, parseSlashCommandAction, parseSlashCommandToMessage } from '../src/ui/sandbox-shim.js';
 import { renderEjsTemplate } from '../src/core/ejs-engine.js';
 
@@ -247,6 +247,31 @@ describe('ST regex engine & 3-way floor splitter', () => {
     const update = '<UpdateVariable><JSONPatch>[]</JSONPatch></UpdateVariable>';
     const widget = '<script>const example = "' + update + '";</script>';
     expect(foldUnknownCustomTags('Story' + update + widget, 'fold', true)).toBe('Story' + widget);
+  });
+
+  it('uses the same executable update blocks for state, commands, signatures and floor display', () => {
+    const prose = [
+      '<think><update>_.set("note", 9)</update></think>',
+      'Example: `<update>_.set("inline", 8)</update>`.',
+      'Mismatched: <update>_.set("typo", 7)</UpdateVariable>.',
+    ].join('\n');
+    const patch = '[{"op":"add","path":"/bag/-","value":"key"}]';
+    const command = '_.add("score", 2)';
+    const update = `<UpdateVariable source="card">${patch}\n${command}</UpdateVariable>`;
+    const raw = prose + update;
+    const commands: string[] = [];
+    const result = applyMvuUpdates({ score: 1, bag: [] }, raw, {
+      onCommand: ({ full_match }) => commands.push(full_match),
+    });
+
+    expect(result.appliedCount).toBe(2);
+    expect(result.statData).toEqual({ score: 3, bag: ['key'] });
+    expect(commands).toEqual([JSON.stringify(JSON.parse(patch)[0]), command]);
+    expect(result).toMatchObject({ cleanedText: prose, displayText: raw });
+    expect(splitMvuNarrative(raw)).toEqual({ cleanedText: prose, displayText: raw });
+    expect(computeMvuBlockSignature(raw)).toBe(computeMvuBlockSignature(update));
+    expect(splitMvuNarrative('  ' + prose)).toEqual({ cleanedText: '  ' + prose });
+    expect(foldUnknownCustomTags(raw, 'fold', true)).toBe(foldUnknownCustomTags(prose, 'fold'));
   });
 
   it('parses ST slash commands cleanly for preset option buttons (send & setInput) and exposes getCurrentMessageId', () => {

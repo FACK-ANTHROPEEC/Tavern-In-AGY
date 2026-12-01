@@ -752,6 +752,30 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect(sharedParent.DSHStatic453).toBeUndefined();
   });
 
+  it('keeps update-only floors renderable without applying their commands again on the next invocation', async () => {
+    const card = await call('story_app_import_card', {
+      filename: 'counter.json', setActive: true, jsonText: JSON.stringify({ name: 'Counter', first_mes: 'Start' }),
+    });
+    const store = new TavernStorage(dataDir);
+    store.saveConfig({ enabled: true, directorMode: false, statelessPerTurn: false });
+    await call('story_app_set_stat_data', { statData: { counter: 0 } });
+    const conversationId = 'counter-reader';
+    handlePreInvocation({ conversationId, lastUserInput: '/rp' }, store);
+    const narrative = '<update>_.add("counter", 2);</update>';
+    const { committedTurn, statData } = await call('story_commit_turn', { narrative });
+    expect(statData.counter).toBe(2);
+    expect(committedTurn).toMatchObject({
+      narrative: '', displayNarrative: narrative, mvuCommands: [{ type: 'add' }],
+    });
+
+    const transcriptPath = path.join(dataDir, 'counter-transcript.jsonl');
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'MODEL_OUTPUT', step_index: 2, text: narrative }) + '\n');
+    handlePreInvocation({ conversationId, lastUserInput: 'Continue', transcriptPath, invocationNum: 1 }, store);
+    const reader = store.getSession(conversationId);
+    expect(reader.lastCommittedMvuSignature).toContain(card.config.activeCardId + '#default|');
+    expect(reader.statData.counter).toBe(2);
+  });
+
   it('saves exported JSON files safely via story_app_save_export and enables allow-downloads on sandbox iframes', async () => {
     const exportDir = path.join(dataDir, 'test-exports');
     const prevExportDir = process.env.TAVERN_EXPORT_DIR;

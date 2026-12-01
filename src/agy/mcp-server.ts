@@ -15,10 +15,12 @@ import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   applyMvuUpdates,
+  computeMvuBlockSignature,
   extractInitVarFromLorebooks,
   extractInitVarFromText,
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
+import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { createDefaultState, type CharacterCard, type Lorebook, type MvuCommand, type TavernConfig, type TavernHelperScript } from '../core/types.js';
 
@@ -273,10 +275,16 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const snapshots = opts?.slimForPanelOpen ? [] : storage.listSnapshots();
   const session = storage.getSession(DEFAULT_SESSION_ID);
   const cardId = config.activeCardId || 'default';
-  const activeChatSlot = config.activeChatSlots?.[cardId] || 'default';
+  const configuredSlot = config.activeChatSlots?.[cardId] || 'default';
+  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, configuredSlot) : [];
+  // Fall back to 'default' when the configured slot file is gone (manual delete / stale config),
+  // otherwise the UI <select> would point at a non-existent option and render blank.
+  const activeChatSlot =
+    configuredSlot === 'default' || chatSlots.some((s) => s.slotId === configuredSlot)
+      ? configuredSlot
+      : 'default';
   const storyKey = resolveStoryKey(cardId, activeChatSlot);
   const storyTurns = opts?.slimForPanelOpen ? [] : storyLog.readTurns(storyKey);
-  const chatSlots = config.activeCardId ? storyLog.listSlots(config.activeCardId, activeChatSlot) : [];
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
@@ -317,6 +325,20 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         activeGreetingIndex,
         tags: c.tags,
         avatar: c.avatar,
+        // Full card payload for the ACTIVE card only: in-floor sandbox widgets call
+        // `getCharData()`, which previously returned a bare name because FloorRenderer never
+        // received it. `customExtensions` intentionally stays out of bootstrap (it can embed
+        // base64 portraits) and is delivered through `story_app_get_card_frontend` instead.
+        charData: isActiveCard
+          ? {
+              name: c.name,
+              description: c.description,
+              personality: c.personality,
+              scenario: c.scenario,
+              first_mes: c.firstMessage,
+              tags: c.tags,
+            }
+          : undefined,
         avatarDataUrl,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
@@ -414,7 +436,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
 export const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.3',
+  version: '0.8.4',
 });
 
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
@@ -561,15 +583,23 @@ server.registerTool(
     }
     st.updatedAt = new Date().toISOString();
 
+    // Close any dangling CoT tags before MVU/memory extraction so mentions inside CoT never bridge across prose
+    const healedNarrativeInput = closeDanglingCotTags(args.narrative);
     // Apply generic MVU JSONPatch / _.set / _.add / _.insert / _.remove updates if present in narrative
     const activeCardForMvu = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const mvuCommands: MvuCommand[] = [];
-    const mvuRes = applyMvuUpdates(session.statData ?? {}, args.narrative, {
+    const mvuRes = applyMvuUpdates(session.statData ?? {}, healedNarrativeInput, {
       userName: config.userName || 'User',
       charName: activeCardForMvu?.name,
       onCommand: command => mvuCommands.push(command),
     });
     session.statData = mvuRes.statData;
+    // Record what was applied so PreInvocation never re-applies the same non-idempotent
+    // `_.add` / `_.insert` payload it later reads back out of the transcript.
+    // Scoped by `cardId#slotId`: two cards (or two playthroughs) may emit byte-identical payloads.
+    session.lastCommittedMvuSignature = `${activeCardForMvu?.id ?? 'none'}#${
+      config.activeChatSlots?.[config.activeCardId ?? ''] || 'default'
+    }|${computeMvuBlockSignature(healedNarrativeInput)}`;
 
     const normalizedOptions = (args.options ?? [])
       .map((o, idx) => {
@@ -595,6 +625,8 @@ server.registerTool(
       shared.directorTurnState = 'committed';
       shared.directorCommittedAt = session.directorCommittedAt;
       shared.lastUserInputForCommit = undefined;
+      shared.statData = session.statData;
+      shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
       storage.saveSession(shared);
     }
 
@@ -1791,15 +1823,28 @@ server.registerTool(
         structuredContent: buildBootstrapPayload(),
       };
     }
+    const target = slotId || 'default';
+    // Reject unknown slot ids instead of persisting them: a stale id in `activeChatSlots` would
+    // point every later read at a file that does not exist.
+    const knownSlots = storyLog.listSlots(
+      config.activeCardId,
+      config.activeChatSlots?.[config.activeCardId] || 'default',
+    );
+    if (!knownSlots.some((s) => s.slotId === target)) {
+      return {
+        content: [{ type: 'text', text: `slot not found: ${target}` }],
+        structuredContent: buildBootstrapPayload(),
+      };
+    }
     const next = storage.saveConfig({
       activeChatSlots: {
         ...(config.activeChatSlots ?? {}),
-        [config.activeCardId]: slotId || 'default',
+        [config.activeCardId]: target,
       },
     });
     syncSessionToStoryKey(next, getActiveStoryKey(next));
     return {
-      content: [{ type: 'text', text: `switched to slot ${slotId}` }],
+      content: [{ type: 'text', text: `switched to slot ${target}` }],
       structuredContent: buildBootstrapPayload(),
     };
   },

@@ -133,8 +133,12 @@ export function handleSessionStart(
     ...(preset?.regexScripts ?? []),
     ...(card.regexScripts ?? []),
   ];
-  const pendingFork = storage.consumePendingFork();
-  if (pendingFork && pendingFork.cardId === card.id) {
+  // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
+  // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
+  const pendingForkNow = storage.peekPendingFork();
+  const pendingFork =
+    pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+  if (pendingFork) {
     session.state = { ...session.state, ...pendingFork.state };
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
@@ -189,6 +193,11 @@ export function handleSessionStart(
   session.sessionStartPresetId = preset?.id ?? '';
   if (config.enablePostHistoryInjection) {
     session.lastPostHistoryTurn = session.turnCount + 1;
+  }
+  // Record injected lorebook entries so the next PreInvocation honors the cooldown instead of
+  // re-injecting the same keyword-triggered entries it already received from this bundle.
+  for (const key of bundle.triggeredLorebookKeys) {
+    session.injectedLorebookTurns[key] = session.turnCount + 1;
   }
   storage.saveSession(session);
   // Sync newly initialized MVU statData (e.g. from external active lorebook [initvar]) back to shared 'default' store

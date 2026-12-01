@@ -7,7 +7,7 @@ import {
   hashText,
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
-import { applyMvuUpdates } from '../core/mvu-engine.js';
+import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { extractWaveOptions, readLastUserInputStamp, readRecentTranscriptTexts } from './transcript-reader.js';
 import type { Lorebook } from '../core/types.js';
@@ -101,6 +101,11 @@ export function handlePreInvocation(
   if (convId !== 'default') {
     session.state = { ...session.state, ...shared.state };
     session.statData = { ...(shared.statData ?? {}) };
+    // The commit signature lives on the shared store: without it a non-default conversation would
+    // lose the "already applied" marker and re-apply the last turn's MVU blocks.
+    if (shared.lastCommittedMvuSignature) {
+      session.lastCommittedMvuSignature = shared.lastCommittedMvuSignature;
+    }
   }
 
   // In Director Mode, story-writer subagent sessions are unlocked by SessionStart and marked `isWriterSubagent`.
@@ -264,7 +269,7 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const writerType = config.directorSubagentType === 'story-writer' ? 'story-writer' : 'self';
+    const writerType = config.directorSubagentType === 'self' ? 'self' : 'story-writer';
     return {
       injectSteps: [
         {
@@ -296,12 +301,37 @@ export function handlePreInvocation(
     session.latestOptions = latestOptions;
   }
 
-  // If the previous assistant message emitted `<update>` / `<UpdateVariable>` in plain text, apply it to MVU statData
+  // Fallback ONLY: apply `<update>` blocks that `story_commit_turn` has not already applied.
+  // `story_commit_turn` is the primary delivery channel and remembers the signature of what it
+  // applied; re-applying here would double-count non-idempotent ops (`_.add` / `_.insert`) each turn.
+  //
+  // Three scope guards, because the transcript is conversation-scoped and keeps the PREVIOUS
+  // playthrough's assistant text after switching card OR chat slot:
+  //   1. `scopeSwitched` — never apply a tail that belongs to the card we just left.
+  //   2. `tailFromOtherScope` — covers the turn after the switch (e.g. user sends twice before the
+  //      model replies): the last COMMITTED payload names its card#slot, so a mismatch proves the
+  //      tail is still the old playthrough's text.
+  //   3. Signatures are scoped by card#slot, so an identical `<update>` payload from another
+  //      playthrough (common with template MVU cards) is not mistaken for "already applied".
+  const streamScope = `${card.id}#${config.activeChatSlots?.[card.id] || 'default'}`;
+  const scopeSwitched = session.sessionStartCardId !== card.id;
+  const committedSig = session.lastCommittedMvuSignature ?? '';
+  const sigSep = committedSig.indexOf('|');
+  const committedScope = sigSep > 0 ? committedSig.slice(0, sigSep) : '';
+  const tailFromOtherScope = Boolean(committedScope) && committedScope !== streamScope;
   const lastText = transcriptTexts[transcriptTexts.length - 1];
-  if (lastText && /<update(?:variable)?>/i.test(lastText)) {
-    const mvuRes = applyMvuUpdates(session.statData, lastText);
-    if (mvuRes.appliedCount > 0) {
-      session.statData = mvuRes.statData;
+  const lastMvuSig = lastText ? computeMvuBlockSignature(lastText) : '';
+  const lastMvuKey = lastMvuSig ? `${streamScope}|${lastMvuSig}` : '';
+  if (!scopeSwitched && !tailFromOtherScope && lastText && lastMvuKey) {
+    const alreadyApplied =
+      lastMvuKey === session.lastCommittedMvuSignature ||
+      lastMvuKey === session.lastFallbackMvuSignature;
+    if (!alreadyApplied) {
+      const mvuRes = applyMvuUpdates(session.statData, lastText);
+      if (mvuRes.appliedCount > 0) {
+        session.statData = mvuRes.statData;
+        session.lastFallbackMvuSignature = lastMvuKey;
+      }
     }
   }
 
@@ -324,8 +354,12 @@ export function handlePreInvocation(
       ...(preset?.regexScripts ?? []),
       ...(card.regexScripts ?? []),
     ];
-    const pendingFork = storage.consumePendingFork();
-    if (pendingFork && pendingFork.cardId === card.id) {
+    // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
+    // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
+    const pendingForkNow = storage.peekPendingFork();
+    const pendingFork =
+      pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
+    if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
       if (pendingFork.statData) {
         session.statData = { ...pendingFork.statData };
@@ -358,6 +392,9 @@ export function handlePreInvocation(
       lorebooks,
       session,
       resumedStoryBlock,
+      // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
+      // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
+      recentTurnTexts: scanMessages,
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
@@ -365,6 +402,11 @@ export function handlePreInvocation(
     session.sessionStartPresetId = currentPresetId;
     if (config.enablePostHistoryInjection) {
       session.lastPostHistoryTurn = session.turnCount + 1;
+    }
+    // Record what this bundle injected so the PreInvocation scan right below honors the cooldown
+    // instead of appending the same entries again as `[Triggered World Info]`.
+    for (const key of startBundle.triggeredLorebookKeys) {
+      session.injectedLorebookTurns[key] = session.turnCount + 1;
     }
     sessionStartPrefix = startBundle.systemMessage;
   }

@@ -1,9 +1,11 @@
 import type { RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
+import { findMvuBlocks } from './mvu-engine.js';
+import { findProtectedSpans, removeSpans } from './text-ranges.js';
 
 export interface RegexRunOptions {
-  /** 1 = User Input, 2 = AI Output */
-  placement: 1 | 2;
+  /** SillyTavern regex placement id (1 = User Input, 2 = AI Output, etc.) */
+  placement: number;
   /** 'display' = side-pane reader; 'prompt' = model context / fork resume compression */
   target: 'display' | 'prompt';
   /** 0 = latest message, 1 = previous message, etc. */
@@ -11,6 +13,37 @@ export interface RegexRunOptions {
   macroCtx?: MacroContext;
   /** Supply the conventional status anchor on a committed assistant floor when its renderer consumes it. */
   supplyMissingStatusPlaceholder?: boolean;
+}
+
+const DANGLING_COT_OPEN_RE =
+  /<((?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*)|cot|report_nya)(~?)(?:\s[^>]*)?>/i;
+const PROSE_BOUNDARY_RE =
+  /<\/?(?:game|content|story|narrative|prose|response|text|main_text|body_text)(?:\s[^>]*)?>/i;
+
+/**
+ * Closes a dangling top-level reasoning/CoT tag (e.g. unclosed `<think_nya>`) right before
+ * a prose container boundary (`<game>`, `<content>`, `<text>`, etc.) so downstream MVU and
+ * display-regex passes treat the reasoning section and narrative prose separately.
+ */
+export function closeDanglingCotTags(input: string): string {
+  if (!input) return input;
+  const open = DANGLING_COT_OPEN_RE.exec(input);
+  if (!open) return input;
+
+  const tagName = open[1];
+  const suffix = open[2] ?? '';
+  const bodyStart = open.index + open[0].length;
+  const tail = input.slice(bodyStart);
+
+  if (new RegExp(`<\\/${tagName}~?>`, 'i').test(tail)) {
+    return input;
+  }
+
+  const boundary = PROSE_BOUNDARY_RE.exec(tail);
+  if (!boundary) return input;
+
+  const splitPos = bodyStart + boundary.index;
+  return `${input.slice(0, splitPos)}\n</${tagName}${suffix}>\n${input.slice(splitPos)}`;
 }
 
 export type FloorSegment =
@@ -182,14 +215,16 @@ export function applyRegexScripts(
           },
         );
 
+        // Evaluate macros on rawReplace template markers BEFORE interpolating captured prose,
+        // or safely evaluate without dollar-sign re-interpretation on `<user>`/`<char>`.
         if (opts.macroCtx) {
           if (replaced.includes('{{')) {
             replaced = evaluateMacros(replaced, opts.macroCtx);
           }
           if (/<(?:user|char)>/i.test(replaced)) {
             replaced = replaced
-              .replace(/<user>/gi, opts.macroCtx.user)
-              .replace(/<char>/gi, opts.macroCtx.char);
+              .replace(/<user>/gi, () => opts.macroCtx!.user)
+              .replace(/<char>/gi, () => opts.macroCtx!.char);
           }
         }
 
@@ -256,22 +291,36 @@ export function foldUnknownCustomTags(
   mode: 'fold' | 'keep' | 'hide' = 'fold',
   hideUnmatchedUpdates = false,
 ): string {
-  if (!input) return input;
+  if (!input || mode === 'keep') return input;
 
-  // 1. Protect fenced blocks and full HTML documents so we never mangle card/preset HTML widgets
-  const placeholders: string[] = [];
-  const stash = (match: string): string => {
-    const idx = placeholders.length;
-    placeholders.push(match);
-    return `\u0000TAVERN_PROTECTED_${idx}\u0000`;
-  };
+  // 1. Freeze protected spans (fenced/inline code, full HTML docs, <style>/<script>, and <svg> so SVG <text> stays intact)
+  const protectedSpans = findProtectedSpans(input, {
+    fencedCode: true,
+    inlineCode: true,
+    htmlDocs: true,
+    svgBlocks: true,
+  });
 
-  let out = input.replace(
-    /```[\s\S]*?```|<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>|<style\b[\s\S]*?<\/style>|<script\b[\s\S]*?<\/script>/gi,
-    stash,
-  );
+  const savedFragments: string[] = [];
+  let out = '';
+  let cursor = 0;
+  for (const span of protectedSpans) {
+    if (span.start > cursor) {
+      out += input.slice(cursor, span.start);
+    }
+    const tokenIdx = savedFragments.length;
+    savedFragments.push(input.slice(span.start, span.end));
+    out += `\u0000TAVERN_PROTECTED_${tokenIdx}\u0000`;
+    cursor = span.end;
+  }
+  if (cursor < input.length) {
+    out += input.slice(cursor);
+  }
+
+  const restoreFragments = (str: string): string =>
+    str.replace(/\u0000TAVERN_PROTECTED_(\d+)\u0000/g, (_m, idxStr: string) => savedFragments[Number(idxStr)] ?? '');
   if (hideUnmatchedUpdates) {
-    out = out.replace(/<update(?:variable)?>[\s\S]*?<\/update(?:variable)?>/gi, '');
+    out = removeSpans(out, findMvuBlocks(out));
   }
 
   // 2. Strip leftover self-closing non-HTML placeholder tags (e.g. <StatusPlaceHolderImpl/>)
@@ -280,48 +329,35 @@ export function foldUnknownCustomTags(
     return STANDARD_HTML_TAGS.has(lower) ? full : '';
   });
 
-  // 3. Iteratively unwrap prose containers and handle any remaining paired custom XML tags
-  const pairedTagRe = /<([a-zA-Z][\w:-]*~?)(?:\s[^>]*)?>([\s\S]*?)<\/\1>/g;
-  for (let pass = 0; pass < 3; pass++) {
+  // 3. Iteratively unwrap prose containers and fold/hide innermost custom tag pairs (case-insensitive)
+  const pairedTagRe = /<([a-zA-Z][\w:-]*)(~?)(?:\s[^>]*)?>((?:(?!<\1~?(?:\s|>))[\s\S])*?)<\/\1~?>/gi;
+  for (let pass = 0; pass < 6; pass++) {
     let changed = false;
-    out = out.replace(pairedTagRe, (full, rawTag: string, inner: string) => {
-      const normalized = rawTag.replace(/~$/, '').toLowerCase();
-      if (STANDARD_HTML_TAGS.has(normalized)) {
+    out = out.replace(pairedTagRe, (full, rawTag: string, _suffix: string, inner: string) => {
+      const lower = rawTag.toLowerCase();
+      // Prose wrappers take precedence over STANDARD_HTML_TAGS so `<text>` unwraps outside protected `<svg>` blocks
+      if (PROSE_WRAPPER_TAGS.has(lower)) {
+        changed = true;
+        const body = inner.trim();
+        return body ? `\n${body}\n` : '';
+      }
+      if (STANDARD_HTML_TAGS.has(lower)) {
         return full;
       }
       const trimmedInner = inner.trim();
-      if (!trimmedInner) {
-        changed = true;
-        return '';
-      }
-      if (PROSE_WRAPPER_TAGS.has(normalized)) {
-        changed = true;
-        return `\n${trimmedInner}\n`;
-      }
-      if (mode === 'keep') {
-        return full;
-      }
       changed = true;
-      if (mode === 'hide') {
+      if (!trimmedInner || mode === 'hide') {
         return '';
       }
-      const icon = pickTagIcon(normalized);
-      const restoredInner = trimmedInner.replace(
-        /\u0000TAVERN_PROTECTED_(\d+)\u0000/g,
-        (_m, idxStr: string) => placeholders[Number(idxStr)] ?? '',
-      );
-      const safeBody = escapeHtmlText(restoredInner).replace(/\n/g, '<br/>');
-      return `\n<details><summary>${icon} ${escapeHtmlText(rawTag.replace(/~$/, ''))}</summary><div class="cot-body">${safeBody}</div></details>\n`;
+      const icon = pickTagIcon(lower);
+      const safeBody = escapeHtmlText(restoreFragments(trimmedInner)).replace(/\n/g, '<br/>');
+      return `\n<details><summary>${icon} ${escapeHtmlText(rawTag)}</summary><div class="cot-body">${safeBody}</div></details>\n`;
     });
     if (!changed) break;
   }
 
   // 4. Restore protected blocks
-  out = out.replace(/\u0000TAVERN_PROTECTED_(\d+)\u0000/g, (_m, idxStr: string) => {
-    return placeholders[Number(idxStr)] ?? '';
-  });
-
-  return out;
+  return restoreFragments(out);
 }
 
 /**

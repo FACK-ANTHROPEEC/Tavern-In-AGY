@@ -1,5 +1,6 @@
 import { load as parseYaml } from 'js-yaml';
 import type { Lorebook, MvuCommand } from './types.js';
+import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
@@ -475,6 +476,9 @@ function applyJsonPatchOp(
     const idx = Number(last);
     if (Number.isNaN(idx)) return { applied: false, rejectedPath: op.path };
     if (op.op === 'add') {
+      // RFC 6902 array "add": `-` appends, any other token must be a non-negative index.
+      // A negative index would make `splice(-1, 0, v)` insert at the wrong position silently.
+      if (idx < 0) return { applied: false, rejectedPath: op.path };
       cur.splice(idx, 0, op.value);
       return { applied: true };
     }
@@ -510,15 +514,63 @@ export interface MvuUpdateResult {
   displayText?: string;
 }
 
-const MVU_UPDATE_BLOCK = /<update(?:variable)?>([\s\S]*?)<\/update(?:variable)?>/gi;
+/** Locate executable update blocks without pairing literal tags across protected text. */
+export function findMvuBlocks(text: string): Array<TextSpan & { bodyStart: number; bodyEnd: number }> {
+  if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return [];
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const blocks = [];
+  for (const match of scannable.matchAll(blockRegex)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    blocks.push({
+      start,
+      end,
+      bodyStart: scannable.indexOf('>', start) + 1,
+      bodyEnd: end - `</${match[1]}>`.length,
+    });
+  }
+  return blocks;
+}
 
 /** Retain the source only when stripping MVU markup would lose display-regex input. */
-export function splitMvuNarrative(text: string): Pick<MvuUpdateResult, 'cleanedText' | 'displayText'> {
-  const stripped = text.replace(MVU_UPDATE_BLOCK, '');
-  return {
-    cleanedText: stripped.replace(/\n{3,}/g, '\n\n').trim(),
-    ...(stripped === text ? {} : { displayText: text }),
-  };
+export function splitMvuNarrative(
+  text: string,
+  blocks: TextSpan[] = findMvuBlocks(text),
+): Pick<MvuUpdateResult, 'cleanedText' | 'displayText'> {
+  if (!blocks.length) return { cleanedText: text };
+  return { cleanedText: removeSpans(text, blocks).replace(/\n{3,}/g, '\n\n').trim(), displayText: text };
+}
+
+/** FNV-1a (32-bit) — dependency-free so this module stays browser-bundleable (no `node:crypto`). */
+function fnv1aHex(input: string): string {
+  let h = 2166136261;
+  for (let i = 0; i < input.length; i++) {
+    h ^= input.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+/**
+ * Stable signature of every executable `<update>` / `<UpdateVariable>` block in `text`.
+ *
+ * `story_commit_turn` and the PreInvocation fallback both call `applyMvuUpdates` on text that may
+ * describe the SAME payload. Signing only the update blocks (ignoring surrounding prose) lets both
+ * paths agree on "this payload was already applied" even when the transcript copy has extra wrapper
+ * text. Returns `''` when the text contains no closed MVU block, so callers can fail open.
+ */
+export function computeMvuBlockSignature(text: string): string {
+  const blocks = findMvuBlocks(text);
+  if (blocks.length === 0) return '';
+  return fnv1aHex(blocks.map(({ start, end }) => text.slice(start, end)).join('\u0000'));
 }
 
 /**
@@ -677,13 +729,17 @@ export function applyMvuUpdates(
   let appliedCount = 0;
   const rejectedPaths: string[] = [];
 
-  for (const match of text.matchAll(MVU_UPDATE_BLOCK)) {
-    let body = match[1];
+  if (!text) return { statData: next, appliedCount, rejectedPaths, cleanedText: '' };
+  const blocks = findMvuBlocks(text);
+  for (const { bodyStart, bodyEnd } of blocks) {
+    let body = text.slice(bodyStart, bodyEnd);
     if (options?.userName) {
-      body = body.replace(/<user>|\{\{user\}\}/gi, options.userName);
+      const safeUser = options.userName;
+      body = body.replace(/<user>|\{\{user\}\}/gi, () => safeUser);
     }
     if (options?.charName) {
-      body = body.replace(/<char>|\{\{char\}\}/gi, options.charName);
+      const safeChar = options.charName;
+      body = body.replace(/<char>|\{\{char\}\}/gi, () => safeChar);
     }
 
     // 1. Try <JSONPatch> / <json_patch>, fenced json array, or balanced raw JSON array inside block
@@ -892,6 +948,6 @@ export function applyMvuUpdates(
     statData: next,
     appliedCount,
     rejectedPaths,
-    ...splitMvuNarrative(text),
+    ...splitMvuNarrative(text, blocks),
   };
 }

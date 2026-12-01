@@ -54,6 +54,8 @@ export interface TavernHelperScript {
 export interface CharacterCard {
   id: string;
   name: string;
+  creator?: string;
+  characterVersion?: string;
   description: string;
   personality: string;
   scenario: string;
@@ -222,6 +224,15 @@ export interface SessionRuntime {
   lastUserInputForCommit?: string;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
   memoryContractInjected?: boolean;
+  /**
+   * Stream-scoped MVU signature (`${cardId}#${slotId}|${computeMvuBlockSignature}`) of the blocks
+   * applied by the latest `story_commit_turn`. Scoping by card+slot prevents a byte-identical
+   * `<update>` payload from another card or another playthrough being mistaken for "already applied".
+   * PreInvocation uses it to avoid re-applying non-idempotent ops (`_.add` / `_.insert`) twice.
+   */
+  lastCommittedMvuSignature?: string;
+  /** Stream-scoped signature of MVU blocks the PreInvocation fallback already applied. */
+  lastFallbackMvuSignature?: string;
   /** Marks a subagent session unlocked by SessionStart as story-writer so PreInvocation never injects director prompts into it */
   isWriterSubagent?: boolean;
   /** Director Mode per-turn handshake state stored on the shared 'default' session to prevent duplicate dispatch on subagent wakeup */
@@ -271,7 +282,7 @@ export interface TavernConfig {
   statelessPerTurn?: boolean;
   /** When true, main window PreInvocation skips heavy injection and relays user input to a disposable writer subagent */
   directorMode?: boolean;
-  /** Which subagent type Director Mode dispatches per turn: built-in `self` (1x quota, default) or legacy plugin `story-writer` (4x quota on AGY 1.5.17+) */
+  /** Which subagent type Director Mode dispatches per turn: plugin `story-writer` (default) or built-in `self` */
   directorSubagentType?: 'self' | 'story-writer';
   /** UI visual scale percentage (80 - 130, default 100) */
   uiScale?: number;
@@ -328,7 +339,7 @@ export function createDefaultConfig(): TavernConfig {
     enablePostHistoryInjection: true,
     statelessPerTurn: false,
     directorMode: true,
-    directorSubagentType: 'self',
+    directorSubagentType: 'story-writer',
     uiScale: 100,
     proseFontSize: 14,
     proseLineHeight: 1.7,
