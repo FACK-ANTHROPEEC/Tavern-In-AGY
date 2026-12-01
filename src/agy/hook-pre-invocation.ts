@@ -298,11 +298,24 @@ export function handlePreInvocation(
   const committedSig = session.lastCommittedMvuSignature ?? '';
   const sigSep = committedSig.indexOf('|');
   const committedScope = sigSep > 0 ? committedSig.slice(0, sigSep) : '';
-  const tailFromOtherScope = Boolean(committedScope) && committedScope !== streamScope;
+  const committedHash = sigSep > 0 ? committedSig.slice(sigSep + 1) : '';
   const lastText = transcriptTexts[transcriptTexts.length - 1];
   const lastMvuSig = lastText ? computeMvuBlockSignature(lastText) : '';
   const lastMvuKey = lastMvuSig ? `${streamScope}|${lastMvuSig}` : '';
+  // Only suppress a cross-scope tail when it still carries the exact payload committed under that
+  // other scope; once a fresh distinct `<update>` appears in the new playthrough, clear the stale
+  // marker so non-director fallback never gets locked out permanently.
+  const tailFromOtherScope =
+    Boolean(committedScope) &&
+    committedScope !== streamScope &&
+    Boolean(committedHash) &&
+    lastMvuSig === committedHash;
+  let clearedStaleCommittedSig = false;
   if (!scopeSwitched && !tailFromOtherScope && lastText && lastMvuKey) {
+    if (committedScope && committedScope !== streamScope) {
+      session.lastCommittedMvuSignature = undefined;
+      clearedStaleCommittedSig = true;
+    }
     const alreadyApplied =
       lastMvuKey === session.lastCommittedMvuSignature ||
       lastMvuKey === session.lastFallbackMvuSignature;
@@ -418,6 +431,9 @@ export function handlePreInvocation(
   storage.saveSession(session);
   const sharedForCommit = storage.getSession('default');
   sharedForCommit.lastUserInputForCommit = lastUserInput;
+  if (clearedStaleCommittedSig && sharedForCommit.lastCommittedMvuSignature === committedSig) {
+    sharedForCommit.lastCommittedMvuSignature = undefined;
+  }
   storage.saveSession(sharedForCommit);
 
   const combinedMessage = [sessionStartPrefix, bundle.systemMessage]
