@@ -352,6 +352,83 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(() => new Function(shimJs)).not.toThrow();
   });
 
+  it('keeps reporting height while a nested iframe owns its resize cycle', async () => {
+    const vm = await import('node:vm');
+    const doc = buildSandboxedSrcDoc('<section></section>', {
+      widgetId: 'nested-frame', charName: '', userName: '', statData: {},
+    });
+    const shim = doc.slice(doc.indexOf('<script>') + '<script>'.length, doc.indexOf('</script>'));
+    let height = 100;
+    let nestedFrame: object | null = null;
+    const section = {
+      tagName: 'SECTION',
+      getBoundingClientRect: () => ({ height, bottom: height, width: 100 }),
+    };
+    const body = { children: [section], querySelector: (tag: string) => tag === 'iframe' ? nestedFrame : null };
+    const observed = new Set<object>();
+    const heights: number[] = [];
+    const frames: Array<() => void> = [];
+    const flushFrame = () => {
+      expect(frames).toHaveLength(1);
+      frames.shift()!();
+    };
+    let notifyResize!: () => void;
+    let notifyMutation!: (records: Array<{ type: string }>) => void;
+    let mutationSubscription: { target: object; options: MutationObserverInit } | undefined;
+    const window = Object.assign(new EventTarget(), {
+      parent: {
+        postMessage(msg: { type: string; height: number }) {
+          if (msg.type === 'tavern:resize') heights.push(msg.height);
+        },
+      },
+      getComputedStyle: () => ({}),
+    });
+    vm.runInNewContext(shim, {
+      window, document: Object.assign(new EventTarget(), { body }),
+      requestAnimationFrame: (callback: () => void) => frames.push(callback),
+      setTimeout: () => 0,
+      ResizeObserver: class {
+        constructor(callback: typeof notifyResize) { notifyResize = callback; }
+        observe(target: object) { observed.add(target); }
+        disconnect() { observed.clear(); }
+      },
+      MutationObserver: class {
+        constructor(callback: typeof notifyMutation) { notifyMutation = callback; }
+        observe(target: object, options: MutationObserverInit) {
+          mutationSubscription = { target, options };
+        }
+      },
+    });
+
+    window.dispatchEvent(new Event('DOMContentLoaded'));
+    expect(observed).toEqual(new Set([body, section]));
+    notifyResize();
+    notifyResize();
+    expect(heights).toEqual([]);
+    flushFrame();
+    expect(heights).toEqual([100]);
+    expect(mutationSubscription).toMatchObject({
+      target: body,
+      options: { subtree: true, childList: true, attributes: true, attributeFilter: expect.arrayContaining(['height']) },
+    });
+
+    nestedFrame = {};
+    height = 250;
+    notifyMutation([{ type: 'childList' }]);
+    expect(observed.size).toBe(0);
+    flushFrame();
+    height = 360;
+    notifyMutation([{ type: 'attributes' }]);
+    flushFrame();
+
+    nestedFrame = null;
+    height = 100;
+    notifyMutation([{ type: 'childList' }]);
+    expect(observed).toEqual(new Set([body, section]));
+    flushFrame();
+    expect(heights).toEqual([100, 250, 360, 100]);
+  });
+
   it('executes Tier-1 & Tier-2 JS-Slash-Runner APIs (variables, macros, slash, events, worldbooks)', async () => {
     const vm = await import('node:vm');
     const doc = buildSandboxedSrcDoc('<div id="ok"></div>', {
