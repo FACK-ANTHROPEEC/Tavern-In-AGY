@@ -2,7 +2,7 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.4-dev**（仅本地提交，未推送 GitHub），全量 14 套件 / 95 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.4**（已合并至 `main` 并打 `v0.8.4` 标签，同步 `dev` 分支），全量 14 套件 / 96 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
   - **v0.8.4 · 9 项审计 bug 修复 + 3 道状态作用域防护**：
     - **MVU 重复应用（P0）**：`mvu-engine.ts` 新增 `computeMvuBlockSignature()`（纯 JS FNV-1a，不引入 `node:crypto` 以保持浏览器可打包），只对 `<update>` 块签名；`mcp-server.ts` 在 `story_commit_turn` 记录 `${cardId}#${slotId}|${sig}`，`hook-pre-invocation.ts` 比对后跳过，根治每轮 `_.add` / `_.insert` 重复累加；
@@ -49,7 +49,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **14 套件 / 95 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **14 套件 / 96 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：

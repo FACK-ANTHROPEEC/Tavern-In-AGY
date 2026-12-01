@@ -581,6 +581,8 @@ server.registerTool(
       shared.directorTurnState = 'committed';
       shared.directorCommittedAt = session.directorCommittedAt;
       shared.lastUserInputForCommit = undefined;
+      shared.statData = session.statData;
+      shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
       storage.saveSession(shared);
     }
 

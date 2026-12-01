@@ -533,8 +533,21 @@ function fnv1aHex(input: string): string {
  */
 export function computeMvuBlockSignature(text: string): string {
   if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return '';
-  const blocks = text.match(/<(?:updatevariable|update)\b[^>]*>[\s\S]*?<\/(?:updatevariable|update)>/gi);
-  if (!blocks || blocks.length === 0) return '';
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const blocks: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = blockRegex.exec(scannable)) !== null) {
+    blocks.push(text.slice(m.index, m.index + m[0].length));
+  }
+  if (blocks.length === 0) return '';
   return fnv1aHex(blocks.join('\u0000'));
 }
 

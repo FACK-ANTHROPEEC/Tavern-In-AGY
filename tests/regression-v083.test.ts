@@ -424,4 +424,15 @@ describe('v0.8.3 regression · C batch (lorebook slots + dup + ghost slot)', () 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('#10 computeMvuBlockSignature ignores CoT/code mentions and enforces strict same-tag pairing', () => {
+    const bare = '正文。\n<UpdateVariable>_.add("hp", 5);</UpdateVariable>';
+    const withCotAndProseUpdate = [
+      '<think_nya>计划用 `<UpdateVariable>` 和 <UpdateVariable> 来更新属性</think_nya>',
+      '正文里提到了 <update> 这个词。',
+      '<UpdateVariable>_.add("hp", 5);</UpdateVariable>',
+    ].join('\n');
+    expect(computeMvuBlockSignature(withCotAndProseUpdate)).toBe(computeMvuBlockSignature(bare));
+    expect(computeMvuBlockSignature('<think_nya><UpdateVariable>_.add("hp", 1);</UpdateVariable></think_nya>')).toBe('');
+  });
 });
