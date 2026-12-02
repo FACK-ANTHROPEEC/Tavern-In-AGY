@@ -412,6 +412,7 @@ server.resource(
         prefersBorder: false,
         csp: {
           resourceDomains: collectDynamicResourceDomains(),
+          connectDomains: collectDynamicResourceDomains(),
         },
       },
     },
@@ -427,6 +428,7 @@ server.resource(
             prefersBorder: false,
             csp: {
               resourceDomains: collectDynamicResourceDomains(),
+              connectDomains: collectDynamicResourceDomains(),
             },
           },
         },

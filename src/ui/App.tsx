@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
+import * as jsYaml from 'js-yaml';
 import type { MemoryPluginConfig, RegexScript } from '../core/types';
 import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
@@ -15,6 +16,11 @@ if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
   w.__TAVERN_ZOD4__ = zod4;
   w.__TAVERN_LODASH__ = lodash;
+  w.__TAVERN_YAML__ = {
+    ...jsYaml,
+    parse: jsYaml.load,
+    stringify: jsYaml.dump,
+  };
 }
 
 interface EmbeddedLoreEntrySummary {
@@ -187,6 +193,7 @@ type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 
 export function AppView() {
   const appRef = useRef<App | null>(null);
+  const floorStatCacheRef = useRef<Map<string, Map<number, Record<string, unknown>>>>(new Map());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
@@ -835,6 +842,23 @@ export function AppView() {
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
   const turnsPerPage = Math.max(1, Math.ceil(visibleFloorLimit / 2));
   const allStoryTurns = data.storyTurns ?? [];
+  const floorScopeKey = `${data.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
+  const floorStatMap = (() => {
+    let bucket = floorStatCacheRef.current.get(floorScopeKey);
+    if (!bucket) {
+      bucket = new Map<number, Record<string, unknown>>();
+      floorStatCacheRef.current.set(floorScopeKey, bucket);
+    }
+    const latestFloorIdx = allStoryTurns.length > 0 ? allStoryTurns[allStoryTurns.length - 1].index : 0;
+    if (data.statData && Object.keys(data.statData).length > 0) {
+      bucket.set(latestFloorIdx, data.statData);
+    }
+    return bucket;
+  })();
+  const turnsWithCachedStat = allStoryTurns.map((t) => {
+    const cached = floorStatMap.get(t.index);
+    return cached ? { ...t, statData: cached } : t;
+  });
   const shownTurnsCount = turnsPerPage + extraLoadedTurns;
   const hiddenTurnsCount = Math.max(0, allStoryTurns.length - shownTurnsCount);
   const visibleStoryTurns = hiddenTurnsCount > 0 ? allStoryTurns.slice(-shownTurnsCount) : allStoryTurns;
@@ -860,7 +884,8 @@ export function AppView() {
         statData={data.statData ?? {}}
         userName={data.config.userName || 'User'}
         chatSlot={data.activeChatSlot}
-        storyTurns={data.storyTurns ?? []}
+        storyTurns={turnsWithCachedStat}
+        regexScripts={data.activeDisplayRegexScripts ?? []}
         onUpdateStatData={handleSilentStatUpdate}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
@@ -1053,7 +1078,7 @@ export function AppView() {
                       charName={activeCard.name}
                       userName={data.config.userName || 'User'}
                       statData={data.statData ?? {}}
-                      storyTurns={allStoryTurns}
+                      storyTurns={turnsWithCachedStat}
                       greetings={allGreetings}
                       activeGreetingIndex={gIdx}
                       worldbookNames={cardFrontend?.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
@@ -1243,8 +1268,8 @@ export function AppView() {
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
                         charName={activeCard?.name ?? '角色'}
                         userName={data.config.userName || 'User'}
-                        statData={data.statData ?? {}}
-                        storyTurns={data.storyTurns ?? []}
+                        statData={floorStatMap.get(turn.index) ?? data.statData ?? {}}
+                        storyTurns={turnsWithCachedStat}
                         worldbookNames={cardFrontend?.cardId === activeCard?.id ? cardFrontend.worldbookNames : undefined}
                         charWorldbookName={cardFrontend?.cardId === activeCard?.id ? cardFrontend.charWorldbookName : undefined}
                         charData={activeCard?.charData}
@@ -2315,7 +2340,8 @@ export function AppView() {
                     onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
                     userName={data.config.userName || 'User'}
-                    storyTurns={data.storyTurns ?? []}
+                    storyTurns={turnsWithCachedStat}
+                    regexScripts={data.activeDisplayRegexScripts ?? []}
                     onSendSlashOrMessage={(txt) => sendTextToChat(txt)}
                     onUpdateStatData={(nextStat) =>
                       callTool('story_app_set_stat_data', { statData: nextStat })

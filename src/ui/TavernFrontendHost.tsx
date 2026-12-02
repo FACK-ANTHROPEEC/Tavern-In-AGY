@@ -3,6 +3,7 @@ import {
   buildSandboxedSrcDoc,
   parseSlashCommandToMessage,
   type SandboxCharData,
+  type SandboxRegexScript,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
 } from './sandbox-shim';
@@ -37,7 +38,8 @@ interface TavernFrontendHostProps {
   userName: string;
   helperRuntimeReady: boolean;
   onRestartHelperRuntime: () => void;
-  storyTurns: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
+  regexScripts?: SandboxRegexScript[];
   onSendSlashOrMessage: (text: string) => void;
   onUpdateStatData: (nextStatData: Record<string, unknown>) => void;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
@@ -53,6 +55,7 @@ export function TavernFrontendHost({
   helperRuntimeReady,
   onRestartHelperRuntime,
   storyTurns,
+  regexScripts,
   onSendSlashOrMessage,
   onUpdateStatData,
   onGetWorldbook,
@@ -82,6 +85,10 @@ export function TavernFrontendHost({
       } else if (msg.type === 'tavern:slash' && typeof msg.cmd === 'string') {
         const parsed = parseSlashCommandToMessage(msg.cmd);
         if (parsed) onSendSlashOrMessage(parsed);
+        else {
+          console.warn('[TavernFrontendHost] Unsupported slash command:', msg.cmd);
+          setHostLog(`未支持的斜杠命令：${msg.cmd}`);
+        }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         onUpdateStatData(msg.statData as Record<string, unknown>);
       } else if (msg.type === 'tavern:worldbookGet' && typeof msg.requestId === 'string' && typeof msg.bookName === 'string') {
@@ -165,6 +172,7 @@ export function TavernFrontendHost({
       worldbookNames: frontend.worldbookNames,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
+      regexScripts,
     });
     // Intentionally depend on primitive cardId/cardName rather than the whole frontend object so
     // live worldbook updates flow via postMessage('tavern:worldbookSync') without reloading the iframe.

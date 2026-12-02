@@ -766,4 +766,133 @@ describe('sandbox-shim inline script escape safety', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('isolates variable scopes, preserves per-floor statData, aligns MVU mag_* events, injects YAML & P1 helpers', async () => {
+    const vm = await import('node:vm');
+    const jsYaml = await import('js-yaml');
+    const doc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-phase1',
+      charName: 'Shizi',
+      userName: 'Master',
+      statData: { hp: 80, gold: 200 },
+      currentMessageId: 2,
+      worldbookNames: ['MainLore', 'ExtraLore'],
+      charWorldbookName: 'MainLore',
+      storyTurns: [
+        { index: 1, narrative: 'Floor 1 prose', statData: { hp: 100, gold: 50 } },
+        { index: 2, narrative: 'Floor 2 prose', statData: { hp: 80, gold: 200 } },
+      ],
+    });
+    const firstOpen = doc.indexOf('<script>');
+    const firstClose = doc.indexOf('</script>');
+    const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
+
+    const posted: Array<Record<string, unknown>> = [];
+    const warns: unknown[][] = [];
+    const msgListeners: Array<(evt: { data: unknown }) => void> = [];
+    const fakeWindow: Record<string, unknown> = {
+      parent: {
+        postMessage: (msg: Record<string, unknown>) => posted.push(msg),
+        __TAVERN_YAML__: { ...jsYaml, parse: jsYaml.load, stringify: jsYaml.dump },
+      },
+      addEventListener: (type: string, fn: (evt: { data: unknown }) => void) => {
+        if (type === 'message') msgListeners.push(fn);
+      },
+      innerHeight: 600,
+      scrollY: 0,
+      getComputedStyle: () => ({ paddingBottom: '0', marginBottom: '0', position: 'static', display: 'block', getPropertyValue: () => '' }),
+    };
+    const fakeConsole = {
+      ...console,
+      warn: (...args: unknown[]) => warns.push(args),
+    };
+    const sandbox = vm.createContext({
+      window: fakeWindow,
+      document: { readyState: 'complete', body: { children: [], offsetHeight: 100 }, addEventListener: () => {}, dispatchEvent: () => {}, querySelectorAll: () => [] },
+      console: fakeConsole,
+      setTimeout, clearTimeout, Promise, Map, Set, Symbol, JSON, Object, Array, Number, String, Boolean, Math, Date, RegExp,
+      Element: class {}, NodeList: class {}, HTMLCollection: class {}, Event: class { constructor(public type: string) {} },
+    });
+    vm.runInContext(shimJs, sandbox);
+
+    const TH = fakeWindow.TavernHelper as Record<string, any>;
+    const Mvu = fakeWindow.Mvu as Record<string, any>;
+    const YAML = fakeWindow.YAML as Record<string, any>;
+
+    // P0-4: per-floor stat_data is preserved instead of flattened to global STAT
+    expect(TH.getChatMessages(1)[0].data.stat_data).toEqual({ hp: 100, gold: 50 });
+    expect(TH.getChatMessages(2)[0].data.stat_data).toEqual({ hp: 80, gold: 200 });
+    expect(TH.getChatMessages(1)[0].extra).toEqual({});
+    expect(TH.getChatMessages('1-2', { role: 'user' })).toEqual([]);
+    expect(TH.getChatMessages('1-2', { role: 'assistant', hide_state: 'unhidden', include_swipes: true })).toHaveLength(2);
+    expect(TH.getChatMessages('1-2', { include_swipes: true })[0].swipes).toEqual(['Floor 1 prose']);
+
+    // P0-2: scope isolation — chat/script scopes start empty and never overwrite STAT
+    expect(TH.getVariables({ type: 'chat' })).toEqual({});
+    expect(TH.getVariables({ type: 'script' })).toEqual({});
+    TH.replaceVariables({ theme: 'dark', initialized: true }, { type: 'script' });
+    TH.updateVariablesWith((v: Record<string, unknown>) => {
+      v.flag = 'ok';
+      return v;
+    }, { type: 'chat' });
+    expect(TH.getVariables({ type: 'script' })).toEqual({ theme: 'dark', initialized: true });
+    expect(TH.getVariables({ type: 'chat' })).toEqual({ flag: 'ok' });
+    expect(TH.getVariables()).toEqual({ stat_data: { hp: 80, gold: 200 }, hp: 80, gold: 200 });
+    expect(posted.some((m) => m.type === 'tavern:updateStat')).toBe(false);
+
+    // P0-2 + P0-4: message-scoped read/write on historical floor does not clobber live STAT
+    expect(TH.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 100, gold: 50 });
+    TH.replaceVariables({ hp: 95, gold: 60 }, { type: 'message', message_id: 1 });
+    expect(TH.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 95, gold: 60 });
+    expect(TH.getVariables().stat_data).toEqual({ hp: 80, gold: 200 });
+
+    // P0-3: MVU event names match official MagVarUpdate mag_* constants & argument signatures
+    expect(Mvu.events.VARIABLE_INITIALIZED).toBe('mag_variable_initiailized');
+    expect(Mvu.events.VARIABLE_UPDATE_STARTED).toBe('mag_variable_update_started');
+    expect(Mvu.events.BEFORE_MESSAGE_UPDATE).toBe('mag_before_message_update');
+    expect(Mvu.events.VARIABLE_UPDATE_ENDED).toBe('mag_variable_update_ended');
+
+    const startedArgs: unknown[][] = [];
+    const beforeMsgArgs: unknown[][] = [];
+    const endedArgs: unknown[][] = [];
+    TH.eventOn('mag_variable_update_started', (...args: unknown[]) => startedArgs.push(args));
+    TH.eventOn('mag_before_message_update', (...args: unknown[]) => beforeMsgArgs.push(args));
+    TH.eventOn('mag_variable_update_ended', (...args: unknown[]) => endedArgs.push(args));
+
+    // First statSync triggers initialization, second triggers update lifecycle
+    for (const l of msgListeners) {
+      l({ data: { type: 'tavern:statSync', statData: { hp: 75, gold: 200 }, turnCountChanged: false, lastMessageId: 2 } });
+    }
+    for (const l of msgListeners) {
+      l({
+        data: {
+          type: 'tavern:statSync',
+          statData: { hp: 60, gold: 250 },
+          turnCountChanged: true,
+          lastMessageId: 3,
+          latestTurn: { index: 3, narrative: 'Floor 3 battle' },
+        },
+      });
+    }
+    expect(startedArgs).toHaveLength(1);
+    expect(startedArgs[0]).toHaveLength(1);
+    expect((startedArgs[0][0] as any).stat_data).toEqual({ hp: 75, gold: 200 });
+    expect(beforeMsgArgs).toEqual([['Floor 3 battle']]);
+    expect(endedArgs.length).toBeGreaterThanOrEqual(1);
+    expect((endedArgs[endedArgs.length - 1][0] as any).stat_data).toEqual({ hp: 60, gold: 250 });
+
+    // P0-5: window.YAML parse & stringify
+    expect(YAML.parse('hp: 60\nname: Shizi')).toEqual({ hp: 60, name: 'Shizi' });
+    expect(YAML.stringify({ ok: true })).toContain('ok: true');
+
+    // P1 helpers: versions, lorebook metadata, registerVariableSchema, unsupported slash warning
+    expect(TH.getTavernHelperVersion()).toBe('4.12.2');
+    expect(TH.getTavernVersion()).toBe('1.12.14');
+    expect(TH.getCharLorebooks()).toEqual({ primary: 'MainLore', additional: ['ExtraLore'] });
+    expect(TH.getLorebookSettings().selected_global_lorebooks).toEqual(['MainLore', 'ExtraLore']);
+    expect(typeof fakeWindow.registerVariableSchema).toBe('function');
+
+    await TH.triggerSlash('/totally-unknown-cmd abc');
+    expect(warns.some((w) => String(w[0]).includes('Unsupported slash command'))).toBe(true);
+  });
 });

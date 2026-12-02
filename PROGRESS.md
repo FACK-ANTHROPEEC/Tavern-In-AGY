@@ -2,8 +2,21 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.4**（已合并至 `main` 并打 `v0.8.4` 标签，同步 `dev` 分支），全量 14 套件 / 96 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.4+（`dev` 分支，待切 v0.8.5）**，已合并社区 PR #3–#7，并完成酒馆助手兼容 Phase 1 与前端/美化渲染通用修复；全量 16 套件 / 113 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
+  - **前端/美化渲染通用修复（6 项）**：
+    - `card-parser.ts`：`extractTavernHelperScripts` 递归展开 4.x `{ type: 'folder', scripts: [...] }` 脚本树（继承父文件夹启用态、深度上限 10、同步提取外部域名进 CSP）；
+    - `regex-engine.ts`：`splitFloorSegments` 升级为 CommonMark 长度配对围栏扫描器（支持裸围栏 ` ```\n<!DOCTYPE html> `、4+ 反引号、3 反引号内嵌 ` ``` ` 不腰斩，且不误伤普通代码块）；`foldUnknownCustomTags` 对非 CoT 自定义标签内仅包完整 HTML 文档的情况安全剥壳，保持 `<custom_note><script>` 依然转义；
+    - `mcp-server.ts`：SEP-1865 MCP App `_meta.ui.csp` 补齐 `connectDomains: collectDynamicResourceDomains()`，放行前端合法 `fetch()`；
+    - `sandbox-shim.ts` / `FloorRenderer.tsx` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx` / `App.tsx`：放宽 `isProseBeautifierScript` 识别 jQuery/样式注入美化脚本；`measureContentHeight` 对纯 `position: fixed`/`100vh` 前端返回非视口依赖固定高度 `520`（防塌陷且免疫高度回环）；`formatAsTavernRegexedString` 透传激活显示正则并真实执行替换；
+    - 新增 `tests/frontend-beautifier-compat.test.ts`（6 用例）全覆盖。
+  - **酒馆助手（JS-Slash-Runner）兼容性 Phase 1（`sandbox-shim.ts` / `App.tsx` / `FloorRenderer.tsx` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx`）**：
+    - **变量作用域隔离（P0-2）**：`getVariables`/`replaceVariables`/`insertVariables`/`insertOrAssignVariables`/`deleteVariable`/`updateVariablesWith`/`getVariable` 全面支持 `{ type: 'message' | 'chat' | 'script' | 'character' | 'preset' | 'global', message_id?, script_id? }`，`chat`/`script` 等非 message 作用域独立存储且初始为 `{}`，彻底杜绝冲毁 MVU `stat_data`；
+    - **每楼 `statData` 透传（P0-4）**：`App.tsx` 在前端内存维护按 `cardId:slot` 分桶的 `floorStatCacheRef`（0 字节增加 MCP 载荷，严守 1 MiB 轨迹上限），`sandbox-shim.ts` 保留各楼层独立 `data.stat_data` 并补齐 `extra: {}` 与 `getChatMessages(range, { role, hide_state, include_swipes })`；
+    - **MVU 事件对齐（P0-3）**：`MVU_EVENTS` 对齐官方 `mag_*` 常量（含 `mag_variable_initiailized`），修正 `VARIABLE_UPDATE_STARTED`（单参 `prevSnap`）与 `BEFORE_MESSAGE_UPDATE`（正文字符串）签名；
+    - **`window.YAML` 与 P1 接口（P0-5 + P1）**：复用已装 `js-yaml` 暴露 `window.__TAVERN_YAML__` → `window.YAML`（兼容 `parse`/`stringify`/`load`/`dump`）；补齐 `getTavernHelperVersion`（`4.12.2`）、`getTavernVersion`（`1.12.14`）、`getCharLorebooks`、`getLorebookSettings`、`registerVariableSchema`；未识别斜杠命令输出显式 `console.warn`；
+    - `tests/director-hooks-and-sandbox.test.ts` 新增 Phase 1 全链路回归测试。
+  - **社区 PR #3–#7 合并同步（`999b14f`）**：嵌套 iframe `ResizeObserver` 防循环、单一后台 helper runtime 与浮动预览、正则多 CoT/代码段保护/`@keyframes` 校验、跨周目 MVU fallback 解锁、SillyTavern `.jsonl` 聊天记录导入（`st-chat-importer.ts` + `story_app_import_chat_history`）。
   - **v0.8.4 · 9 项审计 bug 修复 + 3 道状态作用域防护**：
     - **MVU 重复应用（P0）**：`mvu-engine.ts` 新增 `computeMvuBlockSignature()`（纯 JS FNV-1a，不引入 `node:crypto` 以保持浏览器可打包），只对 `<update>` 块签名；`mcp-server.ts` 在 `story_commit_turn` 记录 `${cardId}#${slotId}|${sig}`，`hook-pre-invocation.ts` 比对后跳过，根治每轮 `_.add` / `_.insert` 重复累加；
     - **跨卡/跨周目隔离**：新增 `scopeSwitched`（`sessionStartCardId` 不匹配即跳过）与 `tailFromOtherScope`（最后一次提交的作用域不是当前作用域即跳过），确保 transcript 尾部属于上一张卡/上一周目时绝不写入当前 statData；签名作用域含 slot，模板化 MVU 卡的相同 payload 不会互相误吞；
@@ -49,14 +62,14 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **14 套件 / 96 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **16 套件 / 113 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
   - `src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定不随宿主覆盖。
 - **核心契约**：
   - `mcp-server.ts`：外链图床 CSP 必须挂在 `resources/read` 的 `contents[0]._meta.ui.csp.resourceDomains`；`story_open_panel`/`story_commit_turn` 保持轻载荷遵守 1 MiB 轨迹限制；
-  - `sandbox-shim.ts` + `MvuZodRuntimeHost.tsx`：前端沙箱使用真实 `zod4` 与 `lodash-es`，iframe 高度按 `body` 实际可见子元素底部计算以支持折叠缩高；
+  - `sandbox-shim.ts` + `MvuZodRuntimeHost.tsx`：前端沙箱使用真实 `zod4`、`lodash-es` 与 `js-yaml`（`window.YAML`），iframe 高度按 `body` 实际可见子元素底部计算以支持折叠缩高；每楼 `statData` 走前端内存缓存，严禁塞回 MCP `storyTurns` 载荷；
   - 严禁提及不存在的 `/agents` 命令；严禁提交私人角色卡/预设文件。
 - **环境约束**：Windows PowerShell 5.1 不支持 `&&`（使用 `; if ($LASTEXITCODE -eq 0) { ... }`）。
 

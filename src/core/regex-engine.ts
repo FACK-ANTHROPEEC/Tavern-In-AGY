@@ -277,6 +277,18 @@ function pickTagIcon(tagLower: string): string {
   return '🏷️';
 }
 
+const COT_CUSTOM_TAG_RE =
+  /^(?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*|cot|report_nya)$/i;
+
+function isWrappedFullHtmlDocument(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  // Optional outer backtick fence (3+ ticks, optional `html` info string)
+  const fenceMatch = trimmed.match(/^(`{3,})(?:html)?[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/i);
+  const candidate = fenceMatch ? fenceMatch[2].trim() : trimmed;
+  return /^(?:<!doctype\s+html\b[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)$/i.test(candidate);
+}
+
 /**
  * Generic post-regex fallback for ANY unknown custom XML tags (from unseen presets or cards).
  * - Protects fenced code blocks and full HTML documents from modification.
@@ -344,8 +356,16 @@ export function foldUnknownCustomTags(
       if (!trimmedInner || mode === 'hide') {
         return '';
       }
+      const restoredInner = restoreFragments(trimmedInner);
+      // If a non-CoT custom wrapper encloses ONLY a full HTML document (e.g. regex replaced
+      // inner content with a status-bar HTML doc while keeping `<status_bar>...</status_bar>`),
+      // unwrap the outer tag so splitFloorSegments can mount it in a sandboxed iframe instead
+      // of escaping the entire HTML document into raw source text.
+      if (!COT_CUSTOM_TAG_RE.test(lower) && isWrappedFullHtmlDocument(restoredInner)) {
+        return `\n${trimmedInner}\n`;
+      }
       const icon = pickTagIcon(lower);
-      const safeBody = escapeHtmlText(restoreFragments(trimmedInner)).replace(/\n/g, '<br/>');
+      const safeBody = escapeHtmlText(restoredInner).replace(/\n/g, '<br/>');
       return `\n<details><summary>${icon} ${escapeHtmlText(rawTag)}</summary><div class="cot-body">${safeBody}</div></details>\n`;
     });
     if (!changed) break;
@@ -541,9 +561,94 @@ function hasUnclosedContainerTag(fragment: string): boolean {
   return false;
 }
 
+function looksLikeHtmlFenceBody(body: string): boolean {
+  const trimmed = body.trim();
+  if (!trimmed) return false;
+  if (/^(?:<!doctype\s+html|<html\b|<style\b|<script\b|<div\b|<section\b|<article\b|<table\b|<details\b|<svg\b)/i.test(trimmed)) {
+    return true;
+  }
+  return /<!doctype\s+html/i.test(trimmed) && /<\/html>/i.test(trimmed);
+}
+
+interface ScannedFencedHtml {
+  start: number;
+  end: number;
+  body: string;
+}
+
+/**
+ * Scans forward from `fromIndex` for the next fenced HTML block:
+ * - Supports 3+ backticks (CommonMark fence-length matching so inner ``` inside a ```` fence never truncates).
+ * - Supports both explicit ```html and bare ``` fences whose body is an HTML document/fragment.
+ * - For 3-backtick full HTML documents that accidentally contain an inner ``` line before `</html>`,
+ *   advances past `</html>` to the closing fence so the HTML is not truncated mid-document.
+ */
+function findNextFencedHtmlBlock(input: string, fromIndex: number): ScannedFencedHtml | null {
+  const openRe = /(?:^|\r?\n)[ \t]*(`{3,})([a-zA-Z0-9_-]*)[ \t]*\r?\n/g;
+  openRe.lastIndex = fromIndex;
+  let openMatch: RegExpExecArray | null;
+
+  while ((openMatch = openRe.exec(input)) !== null) {
+    const leadingNewlineLen = openMatch[0].startsWith('\r\n')
+      ? 2
+      : openMatch[0].startsWith('\n')
+        ? 1
+        : 0;
+    const start = openMatch.index + leadingNewlineLen;
+    const ticks = openMatch[1];
+    const lang = (openMatch[2] || '').toLowerCase();
+    const isHtmlLang = lang === 'html' || lang === 'htm';
+    const isBare = lang === '';
+
+    // Skip non-HTML language fences (e.g. ```js, ```python, ```json)
+    if (!isHtmlLang && !isBare) continue;
+
+    const bodyStart = openMatch.index + openMatch[0].length;
+    const closeRe = new RegExp(`(?:^|\\r?\\n)[ \\t]*\`{${ticks.length},}[ \\t]*(?=\\r?\\n|$)`, 'g');
+    closeRe.lastIndex = bodyStart;
+
+    let closeMatch = closeRe.exec(input);
+    if (!closeMatch) continue;
+
+    let body = input.slice(bodyStart, closeMatch.index);
+
+    // If a 3-backtick full HTML doc has an inner ``` before </html>, scan past </html>
+    if (
+      ticks.length === 3 &&
+      /(?:<!doctype\s+html|<html\b)/i.test(body) &&
+      !/<\/html>/i.test(body)
+    ) {
+      const htmlCloseIdx = input.slice(bodyStart).search(/<\/html>/i);
+      if (htmlCloseIdx !== -1) {
+        const afterHtmlClose = bodyStart + htmlCloseIdx + '</html>'.length;
+        closeRe.lastIndex = afterHtmlClose;
+        const realClose = closeRe.exec(input);
+        if (realClose) {
+          closeMatch = realClose;
+          body = input.slice(bodyStart, closeMatch.index);
+        }
+      }
+    }
+
+    if (isBare && !looksLikeHtmlFenceBody(body)) {
+      // Advance past this non-HTML bare fence so we don't match its closing ticks as an opening fence
+      openRe.lastIndex = closeMatch.index + closeMatch[0].length;
+      continue;
+    }
+
+    return {
+      start,
+      end: closeMatch.index + closeMatch[0].length,
+      body,
+    };
+  }
+
+  return null;
+}
+
 /**
  * Deterministic 3-way splitter for post-regex AI floor output:
- * 1. `widget`: Fenced ```html ...``` blocks, full HTML documents, or any HTML containing `<style>`/`<script>`/event handlers -> sandbox iframe host
+ * 1. `widget`: Fenced ```html / bare HTML ``` blocks, full HTML documents, or any HTML containing `<style>`/`<script>`/event handlers -> sandbox iframe host
  * 2. `html`: Static lightweight HTML blocks (e.g., `<details>...</details>`) without styles/scripts -> native inline HTML
  * 3. `text`: Plain narrative / Markdown paragraphs -> Warm Ink Serif reader
  */
@@ -551,66 +656,73 @@ export function splitFloorSegments(input: string): FloorSegment[] {
   if (!input || !input.trim()) return [];
 
   const segments: FloorSegment[] = [];
-  // Match in priority order:
-  // 1) Fenced ```html ... ``` blocks
-  // 2) Full <!DOCTYPE html>...</html> or <html>...</html> documents
-  // 3) <details>...</details> blocks (only when NOT nested inside an unclosed outer container like <div>)
-  const blockPattern =
-    /```html[ \t]*\r?\n([\s\S]*?)```|(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)|(<details\b[\s\S]*?<\/details>)/gi;
+  const docAndDetailsRe =
+    /(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)|(<details\b[\s\S]*?<\/details>)/gi;
 
   let lastIndex = 0;
-  let match: RegExpExecArray | null;
 
-  while ((match = blockPattern.exec(input)) !== null) {
-    const fencedHtml = match[1];
-    const fullDocHtml = match[2];
-    const detailsHtml = match[3];
+  while (lastIndex < input.length) {
+    const fenced = findNextFencedHtmlBlock(input, lastIndex);
 
-    // If this <details> sits inside an unclosed outer <div>/<section>/etc., skip splitting so the outer wrapper stays intact
-    if (detailsHtml !== undefined && hasUnclosedContainerTag(input.slice(lastIndex, match.index))) {
-      continue;
-    }
-
-    if (match.index > lastIndex) {
-      const before = input.slice(lastIndex, match.index).trim();
-      if (before) {
-        pushTextOrHtml(segments, before);
+    docAndDetailsRe.lastIndex = lastIndex;
+    let docMatch: RegExpExecArray | null = null;
+    while ((docMatch = docAndDetailsRe.exec(input)) !== null) {
+      // If this <details> sits inside an unclosed outer <div>/<section>/etc., skip splitting so the outer wrapper stays intact
+      if (docMatch[2] !== undefined && hasUnclosedContainerTag(input.slice(lastIndex, docMatch.index))) {
+        continue;
       }
+      break;
     }
 
-    if (fencedHtml !== undefined) {
-      const trimmed = fencedHtml.trim();
+    if (!fenced && !docMatch) break;
+
+    const useFenced = Boolean(fenced && (!docMatch || fenced.start <= docMatch.index));
+
+    if (useFenced && fenced) {
+      if (fenced.start > lastIndex) {
+        const before = input.slice(lastIndex, fenced.start).trim();
+        if (before) pushTextOrHtml(segments, before);
+      }
+      const trimmed = fenced.body.trim();
       if (needsSandboxWidget(trimmed)) {
         segments.push({ kind: 'widget', html: trimmed, title: extractHtmlTitle(trimmed) });
       } else {
         segments.push({ kind: 'html', html: sanitizeStaticHtml(trimmed) });
       }
-    } else if (fullDocHtml !== undefined) {
-      segments.push({
-        kind: 'widget',
-        html: fullDocHtml.trim(),
-        title: extractHtmlTitle(fullDocHtml),
-      });
-    } else if (detailsHtml !== undefined) {
-      if (needsSandboxWidget(detailsHtml)) {
-        // If a <details> wrapper encloses a full HTML document (optionally fenced with ```),
-        // unwrap the inner HTML document and preserve <summary> as the widget title.
-        // Keeping <details> closed inside an iframe srcDoc breaks HTML5 <!doctype>/<head>
-        // and causes Chromium's `element.innerText` to return "" on closed-details descendants.
-        const innerDocMatch = detailsHtml.match(/(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/i);
-        const summaryTitle = extractHtmlTitle(detailsHtml);
-        const widgetHtml = innerDocMatch ? innerDocMatch[1].trim() : detailsHtml.trim();
+      lastIndex = fenced.end;
+    } else if (docMatch) {
+      if (docMatch.index > lastIndex) {
+        const before = input.slice(lastIndex, docMatch.index).trim();
+        if (before) pushTextOrHtml(segments, before);
+      }
+      const fullDocHtml = docMatch[1];
+      const detailsHtml = docMatch[2];
+      if (fullDocHtml !== undefined) {
         segments.push({
           kind: 'widget',
-          html: widgetHtml,
-          title: summaryTitle || extractHtmlTitle(widgetHtml),
+          html: fullDocHtml.trim(),
+          title: extractHtmlTitle(fullDocHtml),
         });
-      } else {
-        segments.push({ kind: 'html', html: sanitizeStaticHtml(detailsHtml.trim()) });
+      } else if (detailsHtml !== undefined) {
+        if (needsSandboxWidget(detailsHtml)) {
+          // If a <details> wrapper encloses a full HTML document (optionally fenced with ```),
+          // unwrap the inner HTML document and preserve <summary> as the widget title.
+          // Keeping <details> closed inside an iframe srcDoc breaks HTML5 <!doctype>/<head>
+          // and causes Chromium's `element.innerText` to return "" on closed-details descendants.
+          const innerDocMatch = detailsHtml.match(/(<!doctype\s+html[\s\S]*?<\/html>|<html\b[\s\S]*?<\/html>)/i);
+          const summaryTitle = extractHtmlTitle(detailsHtml);
+          const widgetHtml = innerDocMatch ? innerDocMatch[1].trim() : detailsHtml.trim();
+          segments.push({
+            kind: 'widget',
+            html: widgetHtml,
+            title: summaryTitle || extractHtmlTitle(widgetHtml),
+          });
+        } else {
+          segments.push({ kind: 'html', html: sanitizeStaticHtml(detailsHtml.trim()) });
+        }
       }
+      lastIndex = docMatch.index + docMatch[0].length;
     }
-
-    lastIndex = match.index + match[0].length;
   }
 
   if (lastIndex < input.length) {

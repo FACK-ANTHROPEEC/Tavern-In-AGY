@@ -43,6 +43,18 @@ export interface SandboxCharData {
   tags?: string[];
 }
 
+export interface SandboxRegexScript {
+  findRegex: string;
+  replaceString: string;
+  disabled?: boolean;
+  placement?: number[];
+  trimStrings?: string[];
+  markdownOnly?: boolean;
+  promptOnly?: boolean;
+  minDepth?: number | null;
+  maxDepth?: number | null;
+}
+
 export interface SandboxShimOptions {
   widgetId: string;
   charName: string;
@@ -56,7 +68,12 @@ export interface SandboxShimOptions {
   greetings?: string[];
   /** Currently active opening greeting index (0-based) */
   activeGreetingIndex?: number;
-  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns?: Array<{
+    index: number;
+    userMessage?: string;
+    narrative: string;
+    statData?: Record<string, unknown>;
+  }>;
   customExtensions?: Record<string, unknown>;
   /** Active worldbooks (optional preloaded snapshots for tests/inline widgets) */
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -66,6 +83,8 @@ export interface SandboxShimOptions {
   charWorldbookName?: string | null;
   /** Active character metadata for getCharData() */
   charData?: SandboxCharData;
+  /** Active display regex scripts backing `formatAsTavernRegexedString()` inside the sandbox */
+  regexScripts?: SandboxRegexScript[];
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
 }
@@ -140,12 +159,12 @@ export function safeJsonForInlineScript(value: unknown): string {
  */
 export function isProseBeautifierScript(content: string): boolean {
   if (!content || content.length > 200_000) return false;
-  if (/\bregisterMvuSchema\b/.test(content)) return false;
+  if (/\b(?:registerMvuSchema|registerVariableSchema)\b/.test(content)) return false;
   const stylesMesText =
-    /#chat\b[\s\S]{0,80}\.mes_text\b/.test(content) ||
-    /\.mes_text(?:\.[a-zA-Z0-9_-]+|\s*\{|\s+[a-zA-Z.#[])/.test(content);
+    /#chat\b[\s\S]{0,80}\.mes(?:_text)?\b/.test(content) ||
+    /\.mes_text(?:\.[a-zA-Z0-9_-]+|\s*\{|\s+[a-zA-Z.#[]|['"`])/.test(content);
   const touchesDom =
-    /\bcreateElement\b|\bMutationObserver\b|\bquerySelector(?:All)?\b|\bgetElementById\b/.test(content);
+    /\bcreateElement\b|\bMutationObserver\b|\bquerySelector(?:All)?\b|\bgetElementById\b|\bappendChild\b|\binsertAdjacentHTML\b|\binnerHTML\b|\$\s*\(|\bjQuery\b|<style\b/i.test(content);
   return stylesMesText && touchesDom;
 }
 
@@ -278,7 +297,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         is_user: false,
         is_hidden: false,
         message: t.narrative,
-        data: { stat_data: opts.statData },
+        data: { stat_data: t.statData ?? opts.statData },
+        extra: {},
       }));
 
   const currentId =
@@ -303,6 +323,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // Ensure message #0 (opening) always exists with swipes[] & swipe_id for multi-greeting cards
   if (allGreetings.length > 0) {
     const existingZero = chatMessages.findIndex((m) => m.message_id === 0);
+    const zeroStatData = existingZero >= 0 ? chatMessages[existingZero].data.stat_data : opts.statData;
     const zeroObj = {
       message_id: 0,
       name: opts.charName,
@@ -312,7 +333,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       message: allGreetings[activeGreetingIdx] ?? allGreetings[0] ?? '',
       swipe_id: activeGreetingIdx,
       swipes: allGreetings,
-      data: { stat_data: opts.statData },
+      data: { stat_data: zeroStatData },
+      extra: {},
     };
     if (existingZero >= 0) {
       chatMessages[existingZero] = zeroObj;
@@ -324,6 +346,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // Ensure the current floor message is always present in CHAT with its raw narrative
   if (typeof opts.currentNarrative === 'string' && currentId !== 0) {
     const existingIdx = chatMessages.findIndex((m) => m.message_id === currentId);
+    const currentStatData = existingIdx >= 0 ? chatMessages[existingIdx].data.stat_data : opts.statData;
     const currentObj = {
       message_id: currentId,
       name: opts.charName,
@@ -331,7 +354,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       is_user: false,
       is_hidden: false,
       message: opts.currentNarrative,
-      data: { stat_data: opts.statData },
+      data: { stat_data: currentStatData },
+      extra: {},
     };
     if (existingIdx >= 0) {
       chatMessages[existingIdx] = currentObj;
@@ -362,6 +386,21 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   )};
   const CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
   const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
+  const REGEX_SCRIPTS = ${safeJsonForInlineScript(
+    opts.liteProseMode
+      ? []
+      : (opts.regexScripts ?? []).map((r) => ({
+          findRegex: r.findRegex,
+          replaceString: r.replaceString,
+          disabled: Boolean(r.disabled),
+          placement: Array.isArray(r.placement) ? r.placement : [],
+          trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
+          markdownOnly: Boolean(r.markdownOnly),
+          promptOnly: Boolean(r.promptOnly),
+          minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
+          maxDepth: typeof r.maxDepth === 'number' ? r.maxDepth : null,
+        })),
+  )};
   const WORLDBOOK_CACHE = new Map();
   const PENDING_WB_REQS = new Map();
   let wbReqSeq = 0;
@@ -450,13 +489,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return false;
   }
 
-  // Expose authentic full Lodash & Zod v4 from parent MCP App bundle (zero external CDN dependency)
+  // Expose authentic full Lodash, Zod v4 & js-yaml from parent MCP App bundle (zero external CDN dependency)
   try {
     if (!window._ && window.parent && window.parent.__TAVERN_LODASH__) {
       window._ = window.parent.__TAVERN_LODASH__;
     }
     if (!window.z && window.parent && window.parent.__TAVERN_ZOD4__) {
       window.z = window.parent.__TAVERN_ZOD4__;
+    }
+    if (!window.YAML && window.parent && window.parent.__TAVERN_YAML__) {
+      window.YAML = window.parent.__TAVERN_YAML__;
     }
   } catch(e){}
 
@@ -552,17 +594,119 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return target;
   }
 
-  function getVariables(){
-    const snap = cloneDeep(STAT);
-    return Object.assign({ stat_data: snap }, snap);
+  const SCOPED_VARS = {
+    global: {},
+    preset: {},
+    character: {},
+    chat: {},
+    script: Object.create(null),
+  };
+  function getScriptScopeBucket(scriptId){
+    const key = String(scriptId || getScriptId() || '__default__');
+    if (!Object.prototype.hasOwnProperty.call(SCOPED_VARS.script, key)) {
+      SCOPED_VARS.script[key] = {};
+    }
+    return SCOPED_VARS.script[key];
+  }
+  function setScriptScopeBucket(scriptId, nextObj){
+    const key = String(scriptId || getScriptId() || '__default__');
+    SCOPED_VARS.script[key] = nextObj;
+  }
+  function resolveMessageIndex(messageId){
+    if (messageId === undefined || messageId === null || messageId === '' || messageId === 'latest' || messageId === -1 || messageId === '-1') {
+      return CHAT.length > 0 ? CHAT.length - 1 : -1;
+    }
+    const num = Number(messageId);
+    if (Number.isNaN(num)) return CHAT.length > 0 ? CHAT.length - 1 : -1;
+    if (num < 0) {
+      const idx = CHAT.length + num;
+      return idx >= 0 && idx < CHAT.length ? idx : -1;
+    }
+    return CHAT.findIndex(function(m){ return m.message_id === num; });
+  }
+  function isScopeOption(val){
+    return Boolean(val && typeof val === 'object' && !Array.isArray(val) && typeof val.type === 'string');
+  }
+  function readScopeTarget(option){
+    if (!isScopeOption(option) || option.type === 'message') {
+      if (isScopeOption(option) && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
+        const idx = resolveMessageIndex(option.message_id);
+        if (idx >= 0 && CHAT[idx] && CHAT[idx].data && typeof CHAT[idx].data.stat_data === 'object') {
+          return {
+            kind: 'message',
+            chatIdx: idx,
+            isLive: CHAT[idx].message_id === LAST_MESSAGE_ID || CHAT[idx].message_id === CURRENT_ID,
+            data: CHAT[idx].data.stat_data,
+          };
+        }
+        return { kind: 'message', chatIdx: -1, isLive: false, data: {} };
+      }
+      const latestIdx = CHAT.length > 0 ? CHAT.length - 1 : -1;
+      return { kind: 'message', chatIdx: latestIdx, isLive: true, data: STAT };
+    }
+    const t = option.type;
+    if (t === 'script') {
+      return { kind: 'script', scriptId: option.script_id, data: getScriptScopeBucket(option.script_id) };
+    }
+    if (t === 'chat' || t === 'global' || t === 'character' || t === 'preset') {
+      return { kind: t, data: SCOPED_VARS[t] };
+    }
+    return { kind: 'chat', data: SCOPED_VARS.chat };
+  }
+  function writeScopeTarget(target, nextObj){
+    const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
+    if (target.kind === 'message') {
+      const unwrapped = (cleaned.stat_data && typeof cleaned.stat_data === 'object') ? cleaned.stat_data : cleaned;
+      if (Object.prototype.hasOwnProperty.call(unwrapped, 'stat_data')) {
+        delete unwrapped.stat_data;
+      }
+      if (target.chatIdx >= 0 && CHAT[target.chatIdx]) {
+        if (!CHAT[target.chatIdx].data || typeof CHAT[target.chatIdx].data !== 'object') {
+          CHAT[target.chatIdx].data = {};
+        }
+        CHAT[target.chatIdx].data.stat_data = cloneDeep(unwrapped);
+      }
+      if (target.isLive) {
+        pushStatUpdate(unwrapped);
+      }
+      const snap = cloneDeep(unwrapped);
+      return Object.assign({ stat_data: snap }, snap);
+    }
+    if (target.kind === 'script') {
+      setScriptScopeBucket(target.scriptId, cleaned);
+      return cloneDeep(cleaned);
+    }
+    SCOPED_VARS[target.kind] = cleaned;
+    return cloneDeep(cleaned);
+  }
+
+  function getVariables(option){
+    const target = readScopeTarget(option);
+    const snap = cloneDeep(target.data || {});
+    if (target.kind === 'message') {
+      return Object.assign({ stat_data: snap }, snap);
+    }
+    return snap;
   }
   function getAllVariables(){
-    return getVariables();
+    const statSnap = cloneDeep(STAT);
+    return Object.assign(
+      {},
+      cloneDeep(SCOPED_VARS.global),
+      cloneDeep(SCOPED_VARS.preset),
+      cloneDeep(SCOPED_VARS.character),
+      cloneDeep(SCOPED_VARS.chat),
+      statSnap,
+      { stat_data: statSnap },
+    );
   }
-  function getVariable(path, def){
-    const norm = normalizeVarPath(path);
-    if (!norm) return cloneDeep(STAT);
-    return getByPath(STAT, norm, def);
+  function getVariable(path, defOrOption, maybeDef){
+    const hasOpt = isScopeOption(defOrOption);
+    const target = hasOpt ? readScopeTarget(defOrOption) : readScopeTarget(undefined);
+    const def = hasOpt ? maybeDef : defOrOption;
+    const norm = target.kind === 'message' ? normalizeVarPath(path) : (Array.isArray(path) ? path : String(path || '').trim());
+    if (!norm || (Array.isArray(norm) && norm.length === 0)) return cloneDeep(target.data || {});
+    return getByPath(target.data || {}, norm, def);
   }
   function pushStatUpdate(nextStat){
     const cleaned = cloneDeep(nextStat || {});
@@ -570,67 +714,90 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       delete cleaned.stat_data;
     }
     STAT = cleaned;
+    if (CHAT.length > 0) {
+      const latest = CHAT[CHAT.length - 1];
+      if (latest && (!latest.data || typeof latest.data !== 'object')) latest.data = {};
+      if (latest) latest.data.stat_data = cloneDeep(STAT);
+    }
     LAST_PUSHED_STAT_JSON = JSON.stringify(STAT);
     try {
       window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
-    eventEmit('mvu_variable_update_ended', STAT);
+    eventEmit(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT));
   }
-  function replaceVariables(next){
-    const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
-    pushStatUpdate(unwrapped || {});
-    return getVariables();
+  function replaceVariables(next, option){
+    const target = readScopeTarget(option);
+    return writeScopeTarget(target, next || {});
   }
-  function insertVariables(patch){
-    const raw = (patch && typeof patch === 'object' && patch.stat_data && typeof patch.stat_data === 'object') ? patch.stat_data : (patch || {});
-    const merged = insertMissingDeep(cloneDeep(STAT), raw);
-    pushStatUpdate(merged);
-    return getVariables();
+  function insertVariables(patch, option){
+    const target = readScopeTarget(option);
+    const raw = (target.kind === 'message' && patch && typeof patch === 'object' && patch.stat_data && typeof patch.stat_data === 'object')
+      ? patch.stat_data
+      : (patch || {});
+    const merged = insertMissingDeep(cloneDeep(target.data || {}), raw);
+    return writeScopeTarget(target, merged);
   }
-  function insertOrAssignVariables(patchOrPath, maybeVal){
+  function insertOrAssignVariables(patchOrPath, maybeValOrOption, maybeOption){
     if (typeof patchOrPath === 'string') {
-      const norm = normalizeVarPath(patchOrPath);
-      const next = cloneDeep(STAT);
-      if (!norm && maybeVal && typeof maybeVal === 'object') {
-        pushStatUpdate(maybeVal);
+      const target = readScopeTarget(maybeOption);
+      const norm = target.kind === 'message' ? normalizeVarPath(patchOrPath) : patchOrPath.trim();
+      const next = cloneDeep(target.data || {});
+      if (!norm && maybeValOrOption && typeof maybeValOrOption === 'object') {
+        return writeScopeTarget(target, maybeValOrOption);
       } else if (norm) {
-        setByPath(next, norm, cloneDeep(maybeVal));
-        pushStatUpdate(next);
+        setByPath(next, norm, cloneDeep(maybeValOrOption));
+        return writeScopeTarget(target, next);
       }
-      return getVariables();
+      return getVariables(maybeOption);
     }
-    const raw = (patchOrPath && typeof patchOrPath === 'object' && patchOrPath.stat_data && typeof patchOrPath.stat_data === 'object') ? patchOrPath.stat_data : (patchOrPath || {});
-    const merged = mergeDeep(cloneDeep(STAT), raw);
-    pushStatUpdate(merged);
-    return getVariables();
+    const target = readScopeTarget(maybeValOrOption);
+    const raw = (target.kind === 'message' && patchOrPath && typeof patchOrPath === 'object' && patchOrPath.stat_data && typeof patchOrPath.stat_data === 'object')
+      ? patchOrPath.stat_data
+      : (patchOrPath || {});
+    const merged = mergeDeep(cloneDeep(target.data || {}), raw);
+    return writeScopeTarget(target, merged);
   }
-  function deleteVariable(path){
-    const norm = normalizeVarPath(path);
-    if (!norm) return { variables: getVariables(), delete_occurred: false };
-    const next = cloneDeep(STAT);
+  function deleteVariable(path, option){
+    const target = readScopeTarget(option);
+    const norm = target.kind === 'message' ? normalizeVarPath(path) : (Array.isArray(path) ? path : String(path || '').trim());
+    if (!norm || (Array.isArray(norm) && norm.length === 0)) {
+      return { variables: getVariables(option), delete_occurred: false };
+    }
+    const next = cloneDeep(target.data || {});
     const occurred = unsetByPath(next, norm);
-    if (occurred) pushStatUpdate(next);
-    return { variables: getVariables(), delete_occurred: occurred };
+    if (occurred) writeScopeTarget(target, next);
+    return { variables: getVariables(option), delete_occurred: occurred };
   }
-  function updateVariablesWith(updater){
-    const prevSnap = cloneDeep(STAT);
+  function updateVariablesWith(updater, option){
+    const target = readScopeTarget(option);
+    const prevSnap = cloneDeep(target.data || {});
     const prevJson = JSON.stringify(prevSnap);
+    if (target.kind !== 'message') {
+      const draft = cloneDeep(prevSnap);
+      try {
+        const res = typeof updater === 'function' ? updater(draft) : draft;
+        const nextObj = (res && typeof res === 'object') ? res : draft;
+        return writeScopeTarget(target, nextObj);
+      } catch(e){
+        reportScriptError('updateVariablesWith', e);
+        return getVariables(option);
+      }
+    }
     const draft = Object.assign({ stat_data: cloneDeep(prevSnap) }, cloneDeep(prevSnap));
     try {
       const res = typeof updater === 'function' ? updater(draft) : draft;
-      const target = (res && typeof res === 'object') ? res : draft;
-      const topClone = cloneDeep(target);
-      const sd = (target.stat_data && typeof target.stat_data === 'object') ? cloneDeep(target.stat_data) : null;
+      const targetObj = (res && typeof res === 'object') ? res : draft;
+      const topClone = cloneDeep(targetObj);
+      const sd = (targetObj.stat_data && typeof targetObj.stat_data === 'object') ? cloneDeep(targetObj.stat_data) : null;
       delete topClone.stat_data;
       // Prefer explicit stat_data edits when stat_data changed; otherwise honor top-level edits on draft
       const sdChanged = sd !== null && JSON.stringify(sd) !== prevJson;
       const nextStat = sdChanged ? sd : topClone;
-      pushStatUpdate(nextStat);
-      return getVariables();
+      return writeScopeTarget(target, nextStat);
     } catch(e){
       reportScriptError('updateVariablesWith', e);
-      return getVariables();
+      return getVariables(option);
     }
   }
 
@@ -640,34 +807,57 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function getLastMessageId(){
     return LAST_MESSAGE_ID;
   }
-  function getChatMessages(range){
+  function getChatMessages(range, option){
+    let result;
     if (range === undefined || range === null || range === '') {
-      return CHAT;
-    }
-    const raw = String(range).trim();
-    if (raw === '-1' || raw === '{{lastMessageId}}') {
-      return CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : [];
-    }
-    if (raw === '{{currentMessageId}}') {
-      const cur = CHAT.find(function(m){ return m.message_id === CURRENT_ID; });
-      return cur ? [cur] : (CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : []);
-    }
-    const rangeMatch = raw.match(/^(-?\\d+)\\s*-\\s*(-?\\d+)$/);
-    if (rangeMatch) {
-      const start = Number(rangeMatch[1]);
-      const end = Number(rangeMatch[2]);
-      return CHAT.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
-    }
-    const num = Number(raw);
-    if (!Number.isNaN(num)) {
-      if (num < 0) {
-        const idx = CHAT.length + num;
-        return idx >= 0 && idx < CHAT.length ? [CHAT[idx]] : [];
+      result = CHAT.slice();
+    } else {
+      const raw = String(range).trim();
+      if (raw === '-1' || raw === '{{lastMessageId}}') {
+        result = CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : [];
+      } else if (raw === '{{currentMessageId}}') {
+        const cur = CHAT.find(function(m){ return m.message_id === CURRENT_ID; });
+        result = cur ? [cur] : (CHAT.length > 0 ? [CHAT[CHAT.length - 1]] : []);
+      } else {
+        const rangeMatch = raw.match(/^(-?\\d+)\\s*-\\s*(-?\\d+)$/);
+        if (rangeMatch) {
+          const start = Number(rangeMatch[1]);
+          const end = Number(rangeMatch[2]);
+          result = CHAT.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
+        } else {
+          const num = Number(raw);
+          if (!Number.isNaN(num)) {
+            if (num < 0) {
+              const idx = CHAT.length + num;
+              result = idx >= 0 && idx < CHAT.length ? [CHAT[idx]] : [];
+            } else {
+              const found = CHAT.find(function(m){ return m.message_id === num; });
+              result = found ? [found] : [];
+            }
+          } else {
+            result = CHAT.slice();
+          }
+        }
       }
-      const found = CHAT.find(function(m){ return m.message_id === num; });
-      return found ? [found] : [];
     }
-    return CHAT;
+    if (option && typeof option === 'object') {
+      if (option.role && option.role !== 'all') {
+        result = result.filter(function(m){ return m.role === option.role; });
+      }
+      if (option.hide_state === 'hidden') {
+        result = result.filter(function(m){ return Boolean(m.is_hidden); });
+      } else if (option.hide_state === 'unhidden') {
+        result = result.filter(function(m){ return !m.is_hidden; });
+      }
+    }
+    return result.map(function(m){
+      const out = Object.assign({ extra: {} }, m);
+      if (option && option.include_swipes && !Array.isArray(out.swipes)) {
+        out.swipes = [out.message || ''];
+        out.swipe_id = typeof out.swipe_id === 'number' ? out.swipe_id : 0;
+      }
+      return out;
+    });
   }
 
   function setChatMessages(messages){
@@ -755,6 +945,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         lastResult = msgText;
         continue;
       }
+      if (part.startsWith('/') && !/^\\/(?:send|sendas|setinput|swipes-go|trigger)\\b/i.test(part)) {
+        console.warn('[TavernSlash] Unsupported slash command:', part);
+      }
       forwarded.push(part);
     }
     if (forwarded.length > 0) {
@@ -764,8 +957,56 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return Promise.resolve(lastResult);
   }
-  function formatAsTavernRegexedString(str){
-    return String(str || '');
+  function parseSandboxRegex(rawPattern){
+    if (!rawPattern) return null;
+    const trimmed = String(rawPattern).trim();
+    if (!trimmed) return null;
+    const m = trimmed.match(/^\\/([\\s\\S]+)\\/([gimsuyd]*)$/);
+    try {
+      return m ? new RegExp(m[1], m[2]) : new RegExp(trimmed, 'g');
+    } catch {
+      return null;
+    }
+  }
+  function formatAsTavernRegexedString(str, placement, option){
+    let out = String(str ?? '');
+    if (!out || !Array.isArray(REGEX_SCRIPTS) || REGEX_SCRIPTS.length === 0) return out;
+    const targetPlacement = typeof placement === 'number' ? placement : 2;
+    const isPrompt = Boolean(option && typeof option === 'object' && option.is_prompt);
+    const depth = (option && typeof option === 'object' && typeof option.depth === 'number') ? option.depth : 0;
+    for (let i = 0; i < REGEX_SCRIPTS.length; i++){
+      const sc = REGEX_SCRIPTS[i];
+      if (!sc || sc.disabled || !sc.findRegex) continue;
+      if (Array.isArray(sc.placement) && sc.placement.length > 0 && sc.placement.indexOf(targetPlacement) === -1) continue;
+      if (!isPrompt && sc.promptOnly && !sc.markdownOnly) continue;
+      if (isPrompt && sc.markdownOnly && !sc.promptOnly) continue;
+      if (typeof sc.minDepth === 'number' && depth < sc.minDepth) continue;
+      if (typeof sc.maxDepth === 'number' && depth > sc.maxDepth) continue;
+      const re = parseSandboxRegex(sc.findRegex);
+      if (!re) continue;
+      const rawReplace = String(sc.replaceString ?? '');
+      const trims = Array.isArray(sc.trimStrings) ? sc.trimStrings : [];
+      try {
+        out = out.replace(re, function(){
+          const args = Array.prototype.slice.call(arguments);
+          let matched = String(args[0] ?? '');
+          for (let t = 0; t < trims.length; t++){
+            if (trims[t]) matched = matched.split(trims[t]).join('');
+          }
+          let rep = rawReplace.split('{{match}}').join(matched);
+          rep = rep.replace(/\\$(\\d+)/g, function(full, gIdx){
+            const idx = Number(gIdx);
+            if (idx === 0) return matched;
+            const val = args[idx];
+            return typeof val === 'string' ? val : '';
+          });
+          return substitudeMacros(rep);
+        });
+      } catch(e){
+        reportScriptError('formatAsTavernRegexedString', e);
+      }
+    }
+    return out;
   }
 
   function resolveWorldbookName(name){
@@ -807,6 +1048,33 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const primary = CHAR_WORLDBOOK_NAME || null;
     const additional = WORLDBOOK_NAMES.filter(function(n){ return n !== primary; });
     return { primary: primary, additional: additional };
+  }
+  function getCharLorebooks(){
+    return getCharWorldbookNames();
+  }
+  function getLorebookSettings(){
+    return {
+      selected_global_lorebooks: WORLDBOOK_NAMES.slice(),
+      scan_depth: 4,
+      context_percentage: 25,
+      budget_cap: 0,
+      min_activations: 0,
+      max_depth: 0,
+      max_recursion_steps: 2,
+      insertion_strategy: 'character_first',
+      include_names: true,
+      recursive: true,
+      case_sensitive: false,
+      match_whole_words: false,
+      use_group_scoring: false,
+      overflow_alert: false,
+    };
+  }
+  function getTavernHelperVersion(){
+    return '4.12.2';
+  }
+  function getTavernVersion(){
+    return '1.12.14';
   }
   function getWorldbook(name){
     const target = resolveWorldbookName(name);
@@ -964,6 +1232,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     formatAsTavernRegexedString,
     getWorldbookNames,
     getCharWorldbookNames,
+    getCharLorebooks,
+    getLorebookSettings,
+    getTavernHelperVersion,
+    getTavernVersion,
     getWorldbook,
     replaceWorldbook,
     updateWorldbookWith,
@@ -973,6 +1245,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     setLorebookEntries: replaceWorldbook,
     createLorebookEntries: createWorldbookEntries,
     deleteLorebookEntries: deleteWorldbookEntries,
+    registerVariableSchema: function(schema){ return registerMvuSchema(schema); },
     getScriptId,
     getScriptName,
     getIframeName,
@@ -1038,12 +1311,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   const MVU_EVENTS = {
-    BEFORE_MESSAGE_UPDATE: 'mvu_before_message_update',
-    COMMAND_PARSED: 'mvu_command_parsed',
-    VARIABLE_INITIALIZED: 'mvu_variable_initialized',
-    VARIABLE_UPDATE_STARTED: 'mvu_variable_update_started',
-    SINGLE_VARIABLE_UPDATED: 'mvu_single_variable_updated',
-    VARIABLE_UPDATE_ENDED: 'mvu_variable_update_ended',
+    BEFORE_MESSAGE_UPDATE: 'mag_before_message_update',
+    COMMAND_PARSED: 'mag_command_parsed',
+    VARIABLE_INITIALIZED: 'mag_variable_initiailized',
+    VARIABLE_UPDATE_STARTED: 'mag_variable_update_started',
+    SINGLE_VARIABLE_UPDATED: 'mag_single_variable_updated',
+    VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
     MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
     MESSAGE_SENT: 'MESSAGE_SENT',
   };
@@ -1452,6 +1725,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.eventClearAll = eventClearAll;
   window.getWorldbookNames = getWorldbookNames;
   window.getCharWorldbookNames = getCharWorldbookNames;
+  window.getCharLorebooks = getCharLorebooks;
+  window.getLorebookSettings = getLorebookSettings;
+  window.getTavernHelperVersion = getTavernHelperVersion;
+  window.getTavernVersion = getTavernVersion;
   window.getWorldbook = getWorldbook;
   window.replaceWorldbook = replaceWorldbook;
   window.updateWorldbookWith = updateWorldbookWith;
@@ -1470,6 +1747,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.SillyTavern = SillyTavern;
   window.Mvu = Mvu;
   window.registerMvuSchema = registerMvuSchema;
+  window.registerVariableSchema = registerMvuSchema;
   window.waitGlobalInitialized = waitGlobalInitialized;
   window.errorCatched = errorCatched;
   window.tavern_events = tavern_events;
@@ -1520,6 +1798,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           is_hidden: false,
           message: typeof lt.narrative === 'string' ? lt.narrative : '',
           data: { stat_data: cloneDeep(msg.statData) },
+          extra: {},
         };
         const existingIdx = CHAT.findIndex(function(m){ return m.message_id === lt.index; });
         if (existingIdx >= 0) CHAT[existingIdx] = turnObj;
@@ -1551,8 +1830,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           runRegisteredSchemas(STAT, true);
           emitMvuEvent(MVU_EVENTS.VARIABLE_INITIALIZED, makeMvuSnapshot(STAT), CURRENT_ID);
         } else {
-          emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_STARTED, prevSnap, incomingSnap);
-          emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, { variables: incomingSnap, message_id: incomingLastId });
+          const latestMsgText =
+            (msg.latestTurn && typeof msg.latestTurn.narrative === 'string' ? msg.latestTurn.narrative : '') ||
+            (CHAT.length > 0 ? String(CHAT[CHAT.length - 1].message || '') : '');
+          emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_STARTED, prevSnap);
+          emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, latestMsgText);
           runRegisteredSchemas(STAT, true);
           const finalSnap = makeMvuSnapshot(STAT);
           emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, finalSnap, prevSnap);
@@ -1578,17 +1860,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const scrollY = window.scrollY || window.pageYOffset || 0;
     const vh = window.innerHeight || 0;
     let maxBottom = 0;
+    let hasViewportElement = false;
     for (let i = 0; i < body.children.length; i++){
       const el = body.children[i];
       const tag = el.tagName;
       if (tag === 'SCRIPT' || tag === 'STYLE' || tag === 'LINK') continue;
       const ecs = window.getComputedStyle(el);
       // Skip fixed overlays so they never cause viewport-height growth feedback loops
-      if (ecs.position === 'fixed') continue;
+      if (ecs.position === 'fixed') {
+        hasViewportElement = true;
+        continue;
+      }
       const rect = el.getBoundingClientRect();
       if (rect.height > 0 || rect.width > 0) {
         // Avoid feedback loop when an element stretches to 100vh of the iframe viewport
         if (vh > 0 && Math.abs(rect.height - vh) <= 2 && /100vh|100dvh/i.test(el.getAttribute('style') || '')) {
+          hasViewportElement = true;
           continue;
         }
         const mb = parseFloat(ecs.marginBottom) || 0;
@@ -1596,7 +1883,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     }
     if (maxBottom > 0) return Math.ceil(maxBottom + padBottom);
-    return Math.ceil(body.offsetHeight || 0);
+    const fallback = Math.ceil(body.offsetHeight || 0);
+    // Full-viewport (position: fixed or 100vh) frontends have no flow height; return a
+    // constant non-viewport-dependent height so they remain visible without causing feedback loops.
+    if (hasViewportElement && fallback < 120) return 520;
+    return fallback;
   }
   function postH(){
     try {

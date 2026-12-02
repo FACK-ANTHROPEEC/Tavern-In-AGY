@@ -43,20 +43,41 @@ export function extractTavernHelperScripts(
   }
 
   const out: TavernHelperScript[] = [];
-  for (const item of rawList) {
-    if (!item || typeof item !== 'object') continue;
-    const rec = item as Record<string, unknown>;
-    const payload =
-      rec.value && typeof rec.value === 'object' ? (rec.value as Record<string, unknown>) : rec;
-    const content = String(payload.content ?? '');
-    if (!content && !payload.name) continue;
-    if (origins) extractOriginsFromText(content, origins);
-    out.push({
-      name: String(payload.name ?? 'Unnamed Script'),
-      content,
-      enabled: payload.enabled !== false,
-    });
-  }
+  const collectScripts = (list: unknown[], parentEnabled: boolean, depth: number): void => {
+    if (depth > 10 || !Array.isArray(list)) return;
+    for (const item of list) {
+      if (!item || typeof item !== 'object') continue;
+      const rec = item as Record<string, unknown>;
+      const payload =
+        rec.value && typeof rec.value === 'object' ? (rec.value as Record<string, unknown>) : rec;
+      const itemEnabled = parentEnabled && payload.enabled !== false;
+
+      const isFolder =
+        rec.type === 'folder' ||
+        payload.type === 'folder' ||
+        Array.isArray(payload.scripts) ||
+        Array.isArray(payload.children);
+      if (isFolder) {
+        const nested = Array.isArray(payload.scripts)
+          ? payload.scripts
+          : Array.isArray(payload.children)
+            ? payload.children
+            : [];
+        collectScripts(nested, itemEnabled, depth + 1);
+        if (!payload.content) continue;
+      }
+
+      const content = String(payload.content ?? '');
+      if (!content && !payload.name) continue;
+      if (origins) extractOriginsFromText(content, origins);
+      out.push({
+        name: String(payload.name ?? 'Unnamed Script'),
+        content,
+        enabled: itemEnabled,
+      });
+    }
+  };
+  collectScripts(rawList, true, 0);
   return out;
 }
 

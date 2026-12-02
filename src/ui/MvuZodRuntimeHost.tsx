@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef } from 'react';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
+  type SandboxRegexScript,
   type SandboxWorldbookEntry,
 } from './sandbox-shim';
 import type { CardFrontendPayload } from './TavernFrontendHost';
@@ -13,7 +14,8 @@ interface MvuZodRuntimeHostProps {
   statData: Record<string, unknown>;
   userName: string;
   chatSlot?: string;
-  storyTurns: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
+  regexScripts?: SandboxRegexScript[];
   onUpdateStatData: (nextStatData: Record<string, unknown>) => void;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
@@ -34,6 +36,7 @@ export function MvuZodRuntimeHost({
   userName,
   chatSlot,
   storyTurns,
+  regexScripts,
   onUpdateStatData,
   onGetWorldbook,
   onReplaceWorldbook,
@@ -176,6 +179,7 @@ export function MvuZodRuntimeHost({
       worldbookNames: frontend.worldbookNames,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
+      regexScripts,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scriptsSignature, widgetId, userName]);

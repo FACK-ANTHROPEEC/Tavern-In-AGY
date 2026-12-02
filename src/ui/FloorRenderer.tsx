@@ -31,7 +31,7 @@ interface FloorRendererProps {
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
-  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -98,6 +98,7 @@ function InlineRegexWidget({
   charWorldbookName,
   charData,
   customExtensions,
+  regexScripts,
   onSendMessage,
   onSetInput,
   onUpdateStatData,
@@ -112,7 +113,7 @@ function InlineRegexWidget({
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
-  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
   worldbooks?: SandboxWorldbookSnapshot[];
@@ -122,6 +123,7 @@ function InlineRegexWidget({
   charData?: SandboxCharData;
   /** Card extension payload (backs `getExtension()` inside the sandbox). */
   customExtensions?: Record<string, unknown>;
+  regexScripts?: RegexScript[];
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
   onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
@@ -150,6 +152,8 @@ function InlineRegexWidget({
           onSetInput?.(parsed.text);
         } else if (parsed?.action === 'send') {
           onSendMessage(parsed.text);
+        } else {
+          console.warn('[FloorRenderer] Unsupported slash command:', msg.cmd);
         }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         onUpdateStatData?.(msg.statData as Record<string, unknown>);
@@ -232,6 +236,7 @@ function InlineRegexWidget({
         charWorldbookName,
         charData,
         customExtensions,
+        regexScripts,
       }),
     // Intentionally keep statData out of srcDoc deps so live updates flow via postMessage without flickering
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -281,7 +286,7 @@ function SandboxedProseBlock({
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
-  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string }>;
+  storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
   onSendMessage: (text: string) => void;
@@ -310,6 +315,8 @@ function SandboxedProseBlock({
           onSetInput?.(parsed.text);
         } else if (parsed?.action === 'send') {
           onSendMessage(parsed.text);
+        } else {
+          console.warn('[FloorRenderer] Unsupported slash command:', msg.cmd);
         }
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         onUpdateStatData?.(msg.statData as Record<string, unknown>);
@@ -428,6 +435,12 @@ export function FloorRenderer({
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
     //    unseen custom XML tag not matched by preset/card regexes according to unknownTagMode.
     const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode);
+    if (unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
+      const stripped = afterRegex.match(/<[A-Z][\w:-]*\s*\/>/g);
+      if (stripped && stripped.length > 0) {
+        console.debug('[FloorRenderer] Unconsumed custom placeholder stripped:', stripped.join(', '));
+      }
+    }
 
     // 3. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
     return splitFloorSegments(afterGenericFallback);
@@ -494,6 +507,7 @@ export function FloorRenderer({
             charWorldbookName={charWorldbookName}
             charData={charData}
             customExtensions={customExtensions}
+            regexScripts={regexScripts}
             onSendMessage={onSendMessage}
             onSetInput={onSetInput}
             onUpdateStatData={onUpdateStatData}
