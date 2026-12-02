@@ -3,6 +3,7 @@ import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
   type SandboxRegexScript,
+  type SandboxScopedVariables,
   type SandboxWorldbookEntry,
 } from './sandbox-shim';
 import type { CardFrontendPayload } from './TavernFrontendHost';
@@ -12,6 +13,7 @@ interface MvuZodRuntimeHostProps {
   runtimeRevision?: number;
   onReadyChange?: (ready: boolean) => void;
   statData: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   userName: string;
   chatSlot?: string;
   storyTurns: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
@@ -33,6 +35,7 @@ export function MvuZodRuntimeHost({
   runtimeRevision = 0,
   onReadyChange,
   statData,
+  scopedVariables,
   userName,
   chatSlot,
   storyTurns,
@@ -173,6 +176,7 @@ export function MvuZodRuntimeHost({
       charName: frontend.cardName,
       userName,
       statData,
+      scopedVariables,
       storyTurns,
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,

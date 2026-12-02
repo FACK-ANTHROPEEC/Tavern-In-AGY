@@ -9,7 +9,11 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
-import { isProseBeautifierScript, type SandboxWorldbookEntry } from './sandbox-shim';
+import {
+  isProseBeautifierScript,
+  type SandboxScopedVariables,
+  type SandboxWorldbookEntry,
+} from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
 if (typeof window !== 'undefined') {
@@ -181,6 +185,7 @@ interface BootstrapData {
   lorebooks: LorebookSummary[];
   sessionState: LiveState;
   statData?: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   latestOptions: WaveOption[];
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
@@ -194,6 +199,28 @@ type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 export function AppView() {
   const appRef = useRef<App | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<number, Record<string, unknown>>>>(new Map());
+  const scopedVarsRef = useRef<SandboxScopedVariables>({
+    chat: {},
+    character: {},
+    preset: {},
+    global: {},
+    script: {},
+  });
+  const scopedVarsRevRef = useRef<number>(0);
+  const scopedContextKeyRef = useRef<string>('');
+  const scopedPersistedJsonRef = useRef<Map<string, string>>(new Map());
+  const scopedPendingRef = useRef<
+    Map<
+      string,
+      {
+        scope: 'chat' | 'character' | 'preset' | 'global' | 'script';
+        scriptId?: string;
+        data: Record<string, unknown>;
+        json: string;
+      }
+    >
+  >(new Map());
+  const scopedPersistTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
@@ -750,6 +777,168 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  const broadcastScopedVars = useCallback(
+    (payload: Record<string, unknown>) => {
+      const frames = document.querySelectorAll('iframe');
+      frames.forEach((frame) => {
+        try {
+          frame.contentWindow?.postMessage(payload, '*');
+        } catch {
+          // ignore cross-origin or detached frames
+        }
+      });
+    },
+    [],
+  );
+
+  const persistScopedBucket = useCallback(
+    (
+      bucketKey: string,
+      entry: {
+        scope: 'chat' | 'character' | 'preset' | 'global' | 'script';
+        scriptId?: string;
+        data: Record<string, unknown>;
+        json: string;
+      },
+    ) => {
+      const app = appRef.current;
+      if (!app) return;
+      scopedPersistedJsonRef.current.set(bucketKey, entry.json);
+      app
+        .callServerTool({
+          name: 'story_app_set_scoped_vars',
+          arguments: {
+            scope: entry.scope,
+            ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
+            data: entry.data,
+          },
+        })
+        .catch(() => {
+          // Allow retry on next mutation if transient IPC failure occurred
+          if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) {
+            scopedPersistedJsonRef.current.delete(bucketKey);
+          }
+        });
+    },
+    [],
+  );
+
+  const flushPendingScopedVars = useCallback(() => {
+    scopedPersistTimersRef.current.forEach((timer) => clearTimeout(timer));
+    scopedPersistTimersRef.current.clear();
+    const pendingEntries = Array.from(scopedPendingRef.current.entries());
+    scopedPendingRef.current.clear();
+    for (const [bucketKey, entry] of pendingEntries) {
+      if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) continue;
+      persistScopedBucket(bucketKey, entry);
+    }
+  }, [persistScopedBucket]);
+
+  // Sync initial / slot-switched scopedVariables from backend into memory & live iframes
+  const activeScopedContextKey = data
+    ? `${data.config.activeCardId || 'default'}|${data.activeChatSlot || 'default'}|${data.config.activePresetId || 'default'}`
+    : '';
+  useEffect(() => {
+    if (!data || !data.scopedVariables) return;
+    const contextChanged = scopedContextKeyRef.current !== activeScopedContextKey;
+    if (contextChanged) {
+      if (scopedContextKeyRef.current) {
+        flushPendingScopedVars();
+      }
+      scopedContextKeyRef.current = activeScopedContextKey;
+      scopedPersistedJsonRef.current.clear();
+      const nextScoped: SandboxScopedVariables = {
+        chat: data.scopedVariables.chat ?? {},
+        character: data.scopedVariables.character ?? {},
+        preset: data.scopedVariables.preset ?? {},
+        global: data.scopedVariables.global ?? {},
+        script: data.scopedVariables.script ?? {},
+      };
+      scopedVarsRef.current = nextScoped;
+      const rev = ++scopedVarsRevRef.current;
+      broadcastScopedVars({
+        type: 'tavern:scopedVarsSync',
+        rev,
+        scopedVariables: nextScoped,
+      });
+    }
+  }, [activeScopedContextKey, data, broadcastScopedVars, flushPendingScopedVars]);
+
+  // Global hub: listen to sandbox scoped variable writes, hot-broadcast with origin+rev, and debounce persist
+  useEffect(() => {
+    const validScopes = new Set(['chat', 'character', 'preset', 'global', 'script']);
+    const onMessage = (evt: MessageEvent) => {
+      const msg = evt.data;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'tavern:updateScopedVars') return;
+      if (typeof msg.scope !== 'string' || !validScopes.has(msg.scope)) return;
+      if (!msg.data || typeof msg.data !== 'object' || Array.isArray(msg.data)) return;
+
+      const scope = msg.scope as 'chat' | 'character' | 'preset' | 'global' | 'script';
+      const scriptId = scope === 'script' ? String(msg.scriptId || '__default__') : undefined;
+      const nextData = msg.data as Record<string, unknown>;
+      const originWidgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
+
+      // 1. Update in-memory truth immediately
+      const cur = scopedVarsRef.current;
+      if (scope === 'script') {
+        cur.script = { ...(cur.script ?? {}), [scriptId!]: nextData };
+      } else {
+        cur[scope] = nextData;
+      }
+
+      // 2. Hot-broadcast to all mounted iframes with monotonic rev & originWidgetId to prevent loops
+      const rev = ++scopedVarsRevRef.current;
+      broadcastScopedVars({
+        type: 'tavern:scopedVarsSync',
+        originWidgetId,
+        rev,
+        scope,
+        scriptId,
+        data: nextData,
+      });
+
+      // 3. Content deduplication + 1500ms trailing debounce before disk persistence
+      let serialized = '';
+      try {
+        serialized = JSON.stringify(nextData);
+      } catch {
+        return;
+      }
+      const bucketKey = scope === 'script' ? `script:${scriptId}` : scope;
+      if (scopedPersistedJsonRef.current.get(bucketKey) === serialized) {
+        const existingTimer = scopedPersistTimersRef.current.get(bucketKey);
+        if (existingTimer) {
+          clearTimeout(existingTimer);
+          scopedPersistTimersRef.current.delete(bucketKey);
+        }
+        scopedPendingRef.current.delete(bucketKey);
+        return;
+      }
+
+      scopedPendingRef.current.set(bucketKey, { scope, scriptId, data: nextData, json: serialized });
+      const prevTimer = scopedPersistTimersRef.current.get(bucketKey);
+      if (prevTimer) clearTimeout(prevTimer);
+      const timer = setTimeout(() => {
+        scopedPersistTimersRef.current.delete(bucketKey);
+        const pending = scopedPendingRef.current.get(bucketKey);
+        if (!pending) return;
+        scopedPendingRef.current.delete(bucketKey);
+        if (scopedPersistedJsonRef.current.get(bucketKey) === pending.json) return;
+        persistScopedBucket(bucketKey, pending);
+      }, 1500);
+      scopedPersistTimersRef.current.set(bucketKey, timer);
+    };
+
+    const onPageHide = () => flushPendingScopedVars();
+    window.addEventListener('message', onMessage);
+    window.addEventListener('pagehide', onPageHide);
+    return () => {
+      window.removeEventListener('message', onMessage);
+      window.removeEventListener('pagehide', onPageHide);
+      flushPendingScopedVars();
+    };
+  }, [broadcastScopedVars, flushPendingScopedVars, persistScopedBucket]);
+
   const handleGetWorldbook = useCallback(
     async (bookName: string): Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }> => {
       const app = appRef.current;
@@ -875,6 +1064,11 @@ export function AppView() {
     '--reading-max-width': maxReadingWidth > 0 ? `${maxReadingWidth}px` : '100%',
   } as React.CSSProperties;
 
+  const activeScopedVars: SandboxScopedVariables =
+    scopedContextKeyRef.current === activeScopedContextKey
+      ? scopedVarsRef.current
+      : (data.scopedVariables ?? scopedVarsRef.current);
+
   return (
     <div className="app-shell" style={shellStyle}>
       <MvuZodRuntimeHost
@@ -882,6 +1076,7 @@ export function AppView() {
         onReadyChange={setRuntimeReady}
         frontend={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend : null}
         statData={data.statData ?? {}}
+        scopedVariables={activeScopedVars}
         userName={data.config.userName || 'User'}
         chatSlot={data.activeChatSlot}
         storyTurns={turnsWithCachedStat}
@@ -1078,6 +1273,7 @@ export function AppView() {
                       charName={activeCard.name}
                       userName={data.config.userName || 'User'}
                       statData={data.statData ?? {}}
+                      scopedVariables={activeScopedVars}
                       storyTurns={turnsWithCachedStat}
                       greetings={allGreetings}
                       activeGreetingIndex={gIdx}
@@ -1269,6 +1465,7 @@ export function AppView() {
                         charName={activeCard?.name ?? '角色'}
                         userName={data.config.userName || 'User'}
                         statData={floorStatMap.get(t.index) ?? data.statData ?? {}}
+                        scopedVariables={activeScopedVars}
                         storyTurns={turnsWithCachedStat}
                         worldbookNames={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
                         charWorldbookName={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend.charWorldbookName : undefined}
@@ -2339,6 +2536,7 @@ export function AppView() {
                     helperRuntimeReady={runtimeReady}
                     onRestartHelperRuntime={() => setRuntimeRevision((revision) => revision + 1)}
                     statData={data.statData ?? {}}
+                    scopedVariables={activeScopedVars}
                     userName={data.config.userName || 'User'}
                     storyTurns={turnsWithCachedStat}
                     regexScripts={data.activeDisplayRegexScripts ?? []}

@@ -159,6 +159,22 @@ export interface PendingForkContext {
   createdAt: string;
 }
 
+export interface ScopedVariablesSnapshot {
+  chat: Record<string, unknown>;
+  character: Record<string, unknown>;
+  preset: Record<string, unknown>;
+  global: Record<string, unknown>;
+  script: Record<string, Record<string, unknown>>;
+}
+
+export interface ScopedVariablesBuckets {
+  chatByStoryKey?: Record<string, Record<string, unknown>>;
+  scriptByStoryKey?: Record<string, Record<string, Record<string, unknown>>>;
+  characterByCardId?: Record<string, Record<string, unknown>>;
+  presetById?: Record<string, Record<string, unknown>>;
+  global?: Record<string, unknown>;
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -174,6 +190,8 @@ export interface SessionRuntime {
   variables: Record<string, string>;
   /** True MVU stat_data tree (initialized from [initvar] & updated via RFC 6902 JSON Patch) */
   statData: Record<string, unknown>;
+  /** Isolated non-message TavernHelper variable scopes (chat/script/character/preset/global), kept cleanly separate from MVU statData */
+  scopedVariables?: ScopedVariablesBuckets;
   state: LiveCharacterState;
   latestOptions: Array<{ label: string; category: string; text: string }>;
   /** Latest user input cached by PreInvocation in directorMode for the spawned subagent's SessionStart lorebook scan */

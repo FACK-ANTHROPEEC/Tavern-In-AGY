@@ -12,6 +12,7 @@ import {
   buildSandboxedSrcDoc,
   parseSlashCommandAction,
   type SandboxCharData,
+  type SandboxScopedVariables,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
 } from './sandbox-shim';
@@ -31,6 +32,7 @@ interface FloorRendererProps {
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
@@ -90,6 +92,7 @@ function InlineRegexWidget({
   charName,
   userName,
   statData,
+  scopedVariables,
   storyTurns,
   greetings,
   activeGreetingIndex,
@@ -113,6 +116,7 @@ function InlineRegexWidget({
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
@@ -226,6 +230,7 @@ function InlineRegexWidget({
         charName,
         userName,
         statData,
+        scopedVariables,
         currentMessageId: messageId,
         currentNarrative: rawNarrative,
         greetings,
@@ -271,6 +276,7 @@ function SandboxedProseBlock({
   charName,
   userName,
   statData,
+  scopedVariables,
   storyTurns,
   greetings,
   activeGreetingIndex,
@@ -286,6 +292,7 @@ function SandboxedProseBlock({
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
@@ -346,6 +353,7 @@ function SandboxedProseBlock({
         charName,
         userName,
         statData,
+        scopedVariables,
         currentMessageId: messageId,
         currentNarrative: rawNarrative,
         greetings,
@@ -384,6 +392,7 @@ export function FloorRenderer({
   charName,
   userName,
   statData,
+  scopedVariables,
   storyTurns,
   greetings,
   activeGreetingIndex,
@@ -461,6 +470,7 @@ export function FloorRenderer({
                 charName={charName}
                 userName={userName}
                 statData={statData}
+                scopedVariables={scopedVariables}
                 storyTurns={storyTurns}
                 greetings={greetings}
                 activeGreetingIndex={activeGreetingIndex}
@@ -499,6 +509,7 @@ export function FloorRenderer({
             charName={charName}
             userName={userName}
             statData={statData}
+            scopedVariables={scopedVariables}
             storyTurns={storyTurns}
             greetings={greetings}
             activeGreetingIndex={activeGreetingIndex}

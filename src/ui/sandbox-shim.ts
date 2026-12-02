@@ -55,11 +55,21 @@ export interface SandboxRegexScript {
   maxDepth?: number | null;
 }
 
+export interface SandboxScopedVariables {
+  chat?: Record<string, unknown>;
+  character?: Record<string, unknown>;
+  preset?: Record<string, unknown>;
+  global?: Record<string, unknown>;
+  script?: Record<string, Record<string, unknown>>;
+}
+
 export interface SandboxShimOptions {
   widgetId: string;
   charName: string;
   userName: string;
   statData: Record<string, unknown>;
+  /** Initial non-message scoped variables (chat/script/character/preset/global) synced from parent & backend */
+  scopedVariables?: SandboxScopedVariables;
   /** Current floor message_id (e.g. 0 for opening, 1..N for turns) */
   currentMessageId?: number;
   /** Raw narrative of the current floor so preset widgets reading current message get original tags */
@@ -224,12 +234,13 @@ export function buildProseBeautifierSrcDoc(
   const safeChar = escapeHtmlBasic(opts.charName || 'Character');
   const mesHtml = proseTextToStMesHtml(proseText);
   const scriptTags = scripts
-    .map((sc) => {
+    .map((sc, idx) => {
       const sanitized = sc.content
         .replace(/^\s*import\s+(?:[^'"]+\s+from\s+)?['"]https?:\/\/[^'"]+['"]\s*;?\s*$/gm, '// [local Mvu/Zod runtime active]')
         .replace(/<\/script>/gi, '<\\/script>');
       const safeName = sc.name.replace(/-->/g, '').replace(/\r?\n/g, ' ');
-      return `<script>\n// ${safeName}\n(function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(safeName)};\ntry {\n${sanitized}\n} catch (e) { console.error('[ProseBeautifier:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
+      const stableScriptId = `${safeName}#${idx}`;
+      return `<script>\n// ${safeName}\n(function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(stableScriptId)};\ntry {\n${sanitized}\n} catch (e) { console.error('[ProseBeautifier:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
     })
     .join('\n');
 
@@ -270,12 +281,13 @@ export function buildHelperScriptsStageHtml(
   scripts: Array<{ name: string; content: string }>,
 ): string {
   const scriptTags = scripts
-    .map((sc) => {
+    .map((sc, idx) => {
       const sanitized = sc.content
         .replace(/^\s*import\s+(?:[^'"]+\s+from\s+)?['"]https?:\/\/[^'"]+['"]\s*;?\s*$/gm, '// [local Mvu/Zod runtime active]')
         .replace(/<\/script>/gi, '<\\/script>');
       const safeName = sc.name.replace(/-->/g, '').replace(/\r?\n/g, ' ');
-      return `<script>\n// ${safeName}\n(async function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(safeName)};\ntry {\n${sanitized}\n} catch (e) { console.error('[HelperScript:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
+      const stableScriptId = `${safeName}#${idx}`;
+      return `<script>\n// ${safeName}\n(async function(){\nwindow.__TAVERN_CURRENT_SCRIPT__ = ${safeJsonForInlineScript(stableScriptId)};\ntry {\n${sanitized}\n} catch (e) { console.error('[HelperScript:' + ${safeJsonForInlineScript(safeName)} + ']', e); if (typeof window.__tavernReportScriptError === 'function') window.__tavernReportScriptError(${safeJsonForInlineScript(safeName)}, e); }\n})();\n</script>`;
     })
     .join('\n');
   return `<div id="tavern-helper-stage" style="min-height:1px;position:relative;"></div>\n${scriptTags}`;
@@ -369,6 +381,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 (function(){
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
+  const INITIAL_SCOPED_VARS = ${safeJsonForInlineScript(opts.scopedVariables ?? {})};
   const CHAR = ${safeJsonForInlineScript(opts.charName || 'Character')};
   const USER = ${safeJsonForInlineScript(opts.userName || 'User')};
   const CHAT = ${safeJsonForInlineScript(chatMessages)};
@@ -594,12 +607,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return target;
   }
 
+  let LAST_SCOPED_REV = 0;
   const SCOPED_VARS = {
-    global: {},
-    preset: {},
-    character: {},
-    chat: {},
-    script: Object.create(null),
+    global: cloneDeep(INITIAL_SCOPED_VARS.global || {}),
+    preset: cloneDeep(INITIAL_SCOPED_VARS.preset || {}),
+    character: cloneDeep(INITIAL_SCOPED_VARS.character || {}),
+    chat: cloneDeep(INITIAL_SCOPED_VARS.chat || {}),
+    script: Object.assign(Object.create(null), cloneDeep(INITIAL_SCOPED_VARS.script || {})),
   };
   function getScriptScopeBucket(scriptId){
     const key = String(scriptId || getScriptId() || '__default__');
@@ -611,6 +625,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function setScriptScopeBucket(scriptId, nextObj){
     const key = String(scriptId || getScriptId() || '__default__');
     SCOPED_VARS.script[key] = nextObj;
+    return key;
+  }
+  function pushScopedVarUpdate(scope, data, scriptId){
+    try {
+      window.parent.postMessage({
+        widgetId: WID,
+        type: 'tavern:updateScopedVars',
+        scope: scope,
+        scriptId: scriptId,
+        data: cloneDeep(data || {}),
+      }, '*');
+    } catch(e){}
+    eventEmit('VARIABLES_UPDATED', STAT);
   }
   function resolveMessageIndex(messageId){
     if (messageId === undefined || messageId === null || messageId === '' || messageId === 'latest' || messageId === -1 || messageId === '-1') {
@@ -673,10 +700,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return Object.assign({ stat_data: snap }, snap);
     }
     if (target.kind === 'script') {
-      setScriptScopeBucket(target.scriptId, cleaned);
+      const resolvedKey = setScriptScopeBucket(target.scriptId, cleaned);
+      pushScopedVarUpdate('script', cleaned, resolvedKey);
       return cloneDeep(cleaned);
     }
     SCOPED_VARS[target.kind] = cleaned;
+    pushScopedVarUpdate(target.kind, cleaned, undefined);
     return cloneDeep(cleaned);
   }
 
@@ -1783,6 +1812,32 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (msg.type === 'tavern:chatChanged') {
       eventEmit(tavern_events.CHAT_CHANGED, msg.chatId || 'default');
+      return;
+    }
+    if (msg.type === 'tavern:scopedVarsSync') {
+      if (typeof msg.rev === 'number') {
+        if (msg.rev <= LAST_SCOPED_REV) return;
+        LAST_SCOPED_REV = msg.rev;
+      }
+      const isSelfOrigin = typeof msg.originWidgetId === 'string' && msg.originWidgetId === WID;
+      if (msg.scopedVariables && typeof msg.scopedVariables === 'object') {
+        if (msg.scopedVariables.global && typeof msg.scopedVariables.global === 'object') SCOPED_VARS.global = cloneDeep(msg.scopedVariables.global);
+        if (msg.scopedVariables.preset && typeof msg.scopedVariables.preset === 'object') SCOPED_VARS.preset = cloneDeep(msg.scopedVariables.preset);
+        if (msg.scopedVariables.character && typeof msg.scopedVariables.character === 'object') SCOPED_VARS.character = cloneDeep(msg.scopedVariables.character);
+        if (msg.scopedVariables.chat && typeof msg.scopedVariables.chat === 'object') SCOPED_VARS.chat = cloneDeep(msg.scopedVariables.chat);
+        if (msg.scopedVariables.script && typeof msg.scopedVariables.script === 'object') {
+          SCOPED_VARS.script = Object.assign(Object.create(null), cloneDeep(msg.scopedVariables.script));
+        }
+        if (!isSelfOrigin) eventEmit('VARIABLES_UPDATED', STAT);
+      } else if (typeof msg.scope === 'string' && msg.data && typeof msg.data === 'object') {
+        if (msg.scope === 'script') {
+          const key = String(msg.scriptId || '__default__');
+          SCOPED_VARS.script[key] = cloneDeep(msg.data);
+        } else if (msg.scope === 'chat' || msg.scope === 'global' || msg.scope === 'character' || msg.scope === 'preset') {
+          SCOPED_VARS[msg.scope] = cloneDeep(msg.data);
+        }
+        if (!isSelfOrigin) eventEmit('VARIABLES_UPDATED', STAT);
+      }
       return;
     }
     if (msg.type === 'tavern:statSync' && msg.statData && typeof msg.statData === 'object') {

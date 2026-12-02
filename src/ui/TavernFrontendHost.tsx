@@ -4,6 +4,7 @@ import {
   parseSlashCommandToMessage,
   type SandboxCharData,
   type SandboxRegexScript,
+  type SandboxScopedVariables,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
 } from './sandbox-shim';
@@ -35,6 +36,7 @@ export interface CardFrontendPayload {
 interface TavernFrontendHostProps {
   frontend: CardFrontendPayload;
   statData: Record<string, unknown>;
+  scopedVariables?: SandboxScopedVariables;
   userName: string;
   helperRuntimeReady: boolean;
   onRestartHelperRuntime: () => void;
@@ -51,6 +53,7 @@ interface TavernFrontendHostProps {
 export function TavernFrontendHost({
   frontend,
   statData,
+  scopedVariables,
   userName,
   helperRuntimeReady,
   onRestartHelperRuntime,
@@ -166,6 +169,7 @@ export function TavernFrontendHost({
       charName: frontend.cardName,
       userName,
       statData,
+      scopedVariables,
       storyTurns,
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,

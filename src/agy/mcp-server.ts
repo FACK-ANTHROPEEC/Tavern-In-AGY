@@ -19,7 +19,14 @@ import {
 } from '../core/mvu-engine.js';
 import { extractMemorySummary, resolveMemoryPluginConfig } from '../core/memory-engine.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
-import { createDefaultState, type CharacterCard, type Lorebook, type TavernConfig } from '../core/types.js';
+import {
+  createDefaultState,
+  type CharacterCard,
+  type Lorebook,
+  type ScopedVariablesSnapshot,
+  type SessionRuntime,
+  type TavernConfig,
+} from '../core/types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -225,6 +232,22 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
   storage.saveSession(session);
 }
 
+function extractActiveScopedVariables(
+  session: SessionRuntime,
+  storyKey: string,
+  cardId: string,
+  presetId: string,
+): ScopedVariablesSnapshot {
+  const buckets = session.scopedVariables;
+  return {
+    chat: buckets?.chatByStoryKey?.[storyKey] ?? {},
+    character: buckets?.characterByCardId?.[cardId] ?? {},
+    preset: buckets?.presetById?.[presetId] ?? {},
+    global: buckets?.global ?? {},
+    script: buckets?.scriptByStoryKey?.[storyKey] ?? {},
+  };
+}
+
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   const config = storage.getConfig();
   const cards = storage.listCards();
@@ -387,6 +410,9 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     snapshots,
     sessionState: session.state,
     statData: session.statData ?? {},
+    scopedVariables: opts?.slimForPanelOpen
+      ? undefined
+      : extractActiveScopedVariables(session, storyKey, cardId, config.activePresetId || 'default'),
     latestOptions: session.latestOptions,
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, ...slimTurn }) => slimTurn),
     chatSlots,
@@ -1851,6 +1877,46 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: 'stat_data saved' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_set_scoped_vars',
+  {
+    title: 'Update Isolated Scoped Variables from Side-Pane Shim',
+    description:
+      'Persist non-message TavernHelper variable scopes (chat/script/character/preset/global) cleanly separate from MVU stat_data.',
+    inputSchema: {
+      scope: z.enum(['chat', 'character', 'preset', 'global', 'script']),
+      scriptId: z.string().optional(),
+      data: z.record(z.unknown()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, scriptId, data }) => {
+    const config = storage.getConfig();
+    const cardId = config.activeCardId || 'default';
+    const presetId = config.activePresetId || 'default';
+    const storyKey = getActiveStoryKey(config);
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const buckets = (session.scopedVariables ??= {});
+    if (scope === 'chat') {
+      (buckets.chatByStoryKey ??= {})[storyKey] = data;
+    } else if (scope === 'character') {
+      (buckets.characterByCardId ??= {})[cardId] = data;
+    } else if (scope === 'preset') {
+      (buckets.presetById ??= {})[presetId] = data;
+    } else if (scope === 'global') {
+      buckets.global = data;
+    } else if (scope === 'script') {
+      const key = (scriptId && scriptId.trim()) || '__default__';
+      const byStory = (buckets.scriptByStoryKey ??= {});
+      (byStory[storyKey] ??= {})[key] = data;
+    }
+    storage.saveSession(session);
+    return {
+      content: [{ type: 'text', text: `scoped_vars(${scope}) saved` }],
     };
   },
 );

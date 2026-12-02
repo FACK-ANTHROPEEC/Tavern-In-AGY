@@ -2,8 +2,12 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.4+（`dev` 分支，待切 v0.8.5）**，已合并社区 PR #3–#7，并完成酒馆助手兼容 Phase 1 与前端/美化渲染通用修复；全量 16 套件 / 113 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.4+（`dev` 分支，待切 v0.8.5）**，已合并社区 PR #3–#7，并完成酒馆助手兼容 Phase 1、跨楼层作用域变量热同步与持久化（C-lite）、前端/美化渲染通用修复；全量 16 套件 / 114 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
+  - **跨楼层作用域变量热同步与持久化（C-lite，`types.ts` / `mcp-server.ts` / `sandbox-shim.ts` / `App.tsx` / `FloorRenderer.tsx` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx`）**：
+    - `SessionRuntime.scopedVariables` 在现有 `session.json` 中按 `storyKey`/`cardId`/`presetId` 分桶持久化 `chat`/`script`/`character`/`preset`/`global`，零新增文件、不污染 `stat_data`；`buildBootstrapPayload` 仅下发当前激活槽位快照，新增 `story_app_set_scoped_vars` 工具；
+    - `App.tsx` 拦截 `tavern:updateScopedVars` 后 0 延迟向所有已挂载 iframe 广播 `tavern:scopedVarsSync`（带 `originWidgetId` + 单调递增 `rev` 防回环），落盘走 JSON 内容去重 + 1500ms 尾触发 debounce + 卸载/切档 flush；`sandbox-shim.ts` 使用稳定 `name#index` 脚本 key 避免同名脚本冲突；
+    - 顺带加固 `App.tsx` + `main.tsx` `UiErrorBoundary`，消除空屏回归风险。
   - **前端/美化渲染通用修复（6 项）**：
     - `card-parser.ts`：`extractTavernHelperScripts` 递归展开 4.x `{ type: 'folder', scripts: [...] }` 脚本树（继承父文件夹启用态、深度上限 10、同步提取外部域名进 CSP）；
     - `regex-engine.ts`：`splitFloorSegments` 升级为 CommonMark 长度配对围栏扫描器（支持裸围栏 ` ```\n<!DOCTYPE html> `、4+ 反引号、3 反引号内嵌 ` ``` ` 不腰斩，且不误伤普通代码块）；`foldUnknownCustomTags` 对非 CoT 自定义标签内仅包完整 HTML 文档的情况安全剥壳，保持 `<custom_note><script>` 依然转义；
@@ -62,7 +66,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **16 套件 / 113 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` + 严格 UI `tsc --strict` 通过；`npm test` **16 套件 / 114 用例全绿（0 skipped）**；`npm run build` & `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：

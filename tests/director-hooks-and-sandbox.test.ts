@@ -895,4 +895,119 @@ describe('sandbox-shim inline script escape safety', () => {
     await TH.triggerSlash('/totally-unknown-cmd abc');
     expect(warns.some((w) => String(w[0]).includes('Unsupported slash command'))).toBe(true);
   });
+
+  it('syncs scopedVariables across iframes with originWidgetId/rev loop-guard and stable script keys without polluting stat_data', async () => {
+    const vm = await import('node:vm');
+    const { buildHelperScriptsStageHtml } = await import('../src/ui/sandbox-shim.js');
+
+    // Verify stable name#index script IDs prevent duplicate-name collisions
+    const stageHtml = buildHelperScriptsStageHtml([
+      { name: 'dup', content: 'console.log(1);' },
+      { name: 'dup', content: 'console.log(2);' },
+    ]);
+    expect(stageHtml).toContain('"dup#0"');
+    expect(stageHtml).toContain('"dup#1"');
+
+    const mountSandbox = (widgetId: string, initialScoped: Record<string, unknown>) => {
+      const doc = buildSandboxedSrcDoc('<div id="box"></div>', {
+        widgetId,
+        charName: 'Shizi',
+        userName: 'Master',
+        statData: { hp: 100 },
+        scopedVariables: initialScoped as any,
+      });
+      const shim = doc.slice(doc.indexOf('<script>') + '<script>'.length, doc.indexOf('</script>'));
+      const posted: Array<Record<string, unknown>> = [];
+      const listeners: Array<(e: { data: unknown }) => void> = [];
+      const win: Record<string, unknown> = {
+        parent: { postMessage: (m: Record<string, unknown>) => posted.push(m) },
+        addEventListener: (ev: string, fn: (e: { data: unknown }) => void) => {
+          if (ev === 'message') listeners.push(fn);
+        },
+        removeEventListener: () => {},
+        dispatchEvent: () => true,
+        getComputedStyle: () => ({}),
+        location: { href: 'about:srcdoc' },
+      };
+      const ctx = {
+        window: win,
+        self: win,
+        globalThis: win,
+        document: {
+          readyState: 'complete',
+          body: { children: [], querySelector: () => null },
+          addEventListener: () => {},
+          dispatchEvent: () => true,
+          querySelector: () => null,
+          querySelectorAll: () => [],
+        },
+        console,
+        setTimeout,
+        clearTimeout,
+        requestAnimationFrame: (cb: () => void) => cb(),
+        Event: class { constructor(public type: string) {} },
+        CustomEvent: class { constructor(public type: string, public detail?: unknown) {} },
+      };
+      vm.runInNewContext(shim, ctx);
+      return {
+        TH: win.TavernHelper as any,
+        posted,
+        deliver: (data: Record<string, unknown>) => listeners.forEach((l) => l({ data })),
+      };
+    };
+
+    const frameA = mountSandbox('w-a', { chat: { battle_attr_cache: { atk: 42 } } });
+    const frameB = mountSandbox('w-b', { chat: { battle_attr_cache: { atk: 42 } } });
+
+    // Initial scopedVariables hydrated cleanly without touching stat_data
+    expect(frameA.TH.getVariables({ type: 'chat' })).toEqual({ battle_attr_cache: { atk: 42 } });
+    expect(frameA.TH.getVariables().stat_data).toEqual({ hp: 100 });
+
+    let aEvents = 0;
+    let bEvents = 0;
+    frameA.TH.eventOn('VARIABLES_UPDATED', () => { aEvents += 1; });
+    frameB.TH.eventOn('VARIABLES_UPDATED', () => { bEvents += 1; });
+
+    // Frame A writes chat scope -> emits tavern:updateScopedVars (never tavern:updateStat)
+    frameA.TH.insertOrAssignVariables({ battle_attr_cache: { atk: 99 }, dex_seen: ['dragon'] }, { type: 'chat' });
+    const scopedMsg = frameA.posted.find((m) => m.type === 'tavern:updateScopedVars');
+    expect(scopedMsg).toBeDefined();
+    expect(scopedMsg?.scope).toBe('chat');
+    expect(scopedMsg?.widgetId).toBe('w-a');
+    expect(frameA.posted.some((m) => m.type === 'tavern:updateStat')).toBe(false);
+    expect(aEvents).toBe(1); // local write emits once
+
+    // Parent broadcasts rev=1 with originWidgetId='w-a' to both A and B
+    const broadcastRev1 = {
+      type: 'tavern:scopedVarsSync',
+      originWidgetId: 'w-a',
+      rev: 1,
+      scope: 'chat',
+      data: scopedMsg!.data,
+    };
+    frameA.deliver(broadcastRev1);
+    frameB.deliver(broadcastRev1);
+
+    // Frame B receives update & fires VARIABLES_UPDATED; Frame A suppresses duplicate event (loop-guard)
+    expect(frameB.TH.getVariables({ type: 'chat' })).toEqual({
+      battle_attr_cache: { atk: 99 },
+      dex_seen: ['dragon'],
+    });
+    expect(bEvents).toBe(1);
+    expect(aEvents).toBe(1);
+
+    // Stale broadcast (rev=1 <= lastRev=1) is ignored by Frame B
+    frameB.deliver({
+      type: 'tavern:scopedVarsSync',
+      originWidgetId: 'w-a',
+      rev: 1,
+      scope: 'chat',
+      data: { battle_attr_cache: { atk: 1 } },
+    });
+    expect(frameB.TH.getVariables({ type: 'chat' })).toEqual({
+      battle_attr_cache: { atk: 99 },
+      dex_seen: ['dragon'],
+    });
+    expect(bEvents).toBe(1);
+  });
 });
