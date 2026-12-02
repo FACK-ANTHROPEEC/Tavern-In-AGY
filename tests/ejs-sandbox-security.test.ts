@@ -1,6 +1,10 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { renderEjsTemplate, hasEjsInAssets } from '../src/core/ejs-engine.js';
 import { buildAppResourceMetadata, TRUSTED_CONNECT_DOMAINS } from '../src/agy/mcp-server.js';
+import { readLastUserInputStamp, readRecentTranscriptTexts } from '../src/agy/transcript-reader.js';
 
 describe('EJS QuickJS WASM sandbox security & compatibility', () => {
   it('blocks access to Node host globals (process, require, Function escape)', () => {
@@ -133,5 +137,51 @@ describe('EJS QuickJS WASM sandbox security & compatibility', () => {
     expect(meta._meta.ui.csp.connectDomains).not.toContain('https://files.catbox.moe');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://cdn.jsdelivr.net');
     expect(meta._meta.ui.csp.connectDomains).toContain('https://esm.sh');
+  });
+
+  it('skips serializing huge lorebooks when template does not call getwi()', () => {
+    // 2 MB lorebook payload would blow up QuickJS memory/perf if serialized unconditionally
+    const hugeChunk = 'x'.repeat(200_000);
+    const hugeBook = {
+      id: 'huge-lb',
+      name: 'HugeBook',
+      entries: Array.from({ length: 10 }, (_, idx) => ({
+        uid: idx + 1,
+        keys: [`k${idx}`],
+        secondaryKeys: [],
+        comment: `entry_${idx}`,
+        content: hugeChunk,
+        constant: true,
+        selective: false,
+        enabled: true,
+        insertionOrder: idx,
+      })),
+      createdAt: 0,
+    };
+    const out = renderEjsTemplate('HP=<%= stat_data.hp %>', {
+      statData: { hp: 99 },
+      vars: {},
+      lorebooks: [hugeBook],
+    });
+    expect(out).toBe('HP=99');
+  });
+
+  it('reads recent texts and USER_INPUT stamp from the tail of multi-MB transcript.jsonl files', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-tail-'));
+    const filePath = path.join(tmpDir, 'transcript.jsonl');
+    try {
+      const padding = JSON.stringify({ type: 'ASSISTANT', text: 'A'.repeat(4096) }) + '\n';
+      // > 1.5 MiB prefix
+      const lines = [padding.repeat(400)];
+      lines.push(JSON.stringify({ type: 'USER_INPUT', step_index: 42, created_at: '2026-12-02T12:00:00Z', text: '推开大门' }) + '\n');
+      lines.push(JSON.stringify({ type: 'ASSISTANT', text: '门后传来微光。' }) + '\n');
+      fs.writeFileSync(filePath, lines.join(''), 'utf8');
+
+      expect(readLastUserInputStamp(filePath)).toBe('42|2026-12-02T12:00:00Z');
+      const recent = readRecentTranscriptTexts(filePath, 2);
+      expect(recent).toEqual(['推开大门', '门后传来微光。']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

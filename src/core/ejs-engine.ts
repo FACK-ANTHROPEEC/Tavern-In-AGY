@@ -488,7 +488,7 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
     template: cleaned,
     statData: ctx.statData ?? {},
     vars: ctx.vars ?? {},
-    wiMap: buildLorebookLookup(ctx.lorebooks),
+    wiMap: cleaned.includes('getwi') ? buildLorebookLookup(ctx.lorebooks) : {},
     charObj: {
       name: ctx.card?.name ?? '',
       description: ctx.card?.description ?? '',
