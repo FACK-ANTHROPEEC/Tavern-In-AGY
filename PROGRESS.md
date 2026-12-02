@@ -2,7 +2,7 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.6+**（`dev` 在 `v0.8.6` 基础上完成 **酒馆助手 JS-Slash-Runner P0 兼容全量清零**：官方事件常量逐字对齐 + 跨 iframe 事件广播 + 缺失生命周期触发源 + `triggerSlash` 世界书五指令与 `|` 管道 + `Mvu.getMvuData` 历史楼层入参加固）；全量 **23 套件 / 194 用例全绿**，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.6+**（`dev` 在 `v0.8.6` 基础上完成 **酒馆助手 JS-Slash-Runner P0 兼容全量清零与 7 项深度审计修复**：官方事件常量与 `Mvu.events` 对齐 + 兼容别名 + 严格整数 ID + `eventMakeLast` 保序 + 跨 iframe 事件广播与高度重算 + 全端 0-based `messageId` 统一 + `iframe_events` 渲染派发 + `triggerSlash` 世界书五指令与 `|` 管道 + `Mvu.getMvuData` 历史楼层入参加固）；全量 **23 套件 / 195 用例全绿**，本地插件已同步最新构建。
 - **最近完成**：
   - **酒馆助手（JS-Slash-Runner）P0 兼容适配清零（`st-context.ts` / `sandbox-shim.ts` / `App.tsx` / `MvuZodRuntimeHost.tsx` / `tests/director-hooks-and-sandbox.test.ts`）**：
     - **事件系统逐字对齐**：对照 `N0VI028/JS-Slash-Runner` 源码将 `ST_EVENT_TYPES`/`tavern_events` 扩齐至 82 个官方常量（修正 `CHAT_CHANGED: 'chat_id_changed'`，保留 `GENERATION_AFTER_COMMANDS`/`characterDeleted`/`charManagementDropdown` 等原版特例），`IFRAME_EVENT_TYPES`/`iframe_events` 对齐 9 个官方常量；消息 ID 类事件自动 `parseInt` 归一化并清理双发；补齐 `eventClearListener`/`eventOnButton` 与 `eventSource.makeFirst/makeLast/emitAndWait`；
@@ -78,7 +78,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **23 套件 / 194 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,416.05 kB / gzip 389.90 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **23 套件 / 195 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,418.82 kB / gzip 390.47 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：

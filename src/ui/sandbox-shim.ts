@@ -739,8 +739,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   ]);
   function normalizeEventArgs(evt, args){
     if (!MESSAGE_ID_EVENTS.has(evt)) return args;
-    const parsed = parseInt(args[0], 10);
-    if (Number.isNaN(parsed)) return null;
+    const raw = args[0];
+    let parsed = NaN;
+    if (typeof raw === 'number' && Number.isInteger(raw)) {
+      parsed = raw;
+    } else if (typeof raw === 'string' && /^-?\\d+$/.test(raw.trim())) {
+      parsed = Number(raw.trim());
+    }
+    if (!Number.isFinite(parsed)) {
+      try { console.warn('[TavernEvents] Ignored "' + evt + '" with invalid message_id:', raw); } catch {}
+      return null;
+    }
     const next = args.slice();
     next[0] = parsed;
     return next;
@@ -881,9 +890,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (typeof fn !== 'function') return { stop };
     if (mode === 'first' || mode === 'last') stop();
     const list = LISTENERS.get(evt) || [];
-    const entry = { fn, invoke: ownedCallback(fn, owner, id), once: mode === 'once' };
+    const priority = mode === 'first' ? -1 : mode === 'last' ? 1 : 0;
+    const entry = { fn, invoke: ownedCallback(fn, owner, id), once: mode === 'once', priority };
     if (!list.some(item => item.fn === fn)) {
-      if (mode === 'first') list.unshift(entry); else list.push(entry);
+      if (mode === 'first') {
+        list.unshift(entry);
+      } else if (mode === 'last') {
+        list.push(entry);
+      } else {
+        const firstLastIdx = list.findIndex(item => item.priority > 0);
+        if (firstLastIdx >= 0) list.splice(firstLastIdx, 0, entry);
+        else list.push(entry);
+      }
       LISTENERS.set(evt, list);
       const scriptId = id || getScriptId();
       const registry = window.__TAVERN_SCRIPT_REGISTRY__?.get(scriptId);
@@ -1182,6 +1200,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   function getCurrentMessageId(){
+    const host = helperHostChat();
+    if (host) {
+      const idx = host.findIndex(r => !r.is_user && r.tavernTurnIndex === CURRENT_ID);
+      if (idx >= 0) return idx;
+    }
     return CURRENT_ID;
   }
   function getLastMessageId(){
@@ -1192,9 +1215,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     try { return window.parent !== window ? window.parent.SillyTavern?.getContext?.() : null; } catch { return null; }
   }
   // The host chat includes the greeting and both sides of each story turn.
-  // Range reads and message event IDs must use the same sequence.
+  // Share the same 0-based sequence across both helper and floor same-origin iframes.
   function helperHostChat(){
-    const hostMessages = ${opts.helperRuntime ? 'true' : 'false'} ? parentContext()?.chat : null;
+    const hostMessages = parentContext()?.chat;
     return Array.isArray(hostMessages) ? hostMessages : null;
   }
   function messageVariables(row, fromHost){
@@ -2075,8 +2098,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     VARIABLE_UPDATE_STARTED: 'mag_variable_update_started',
     SINGLE_VARIABLE_UPDATED: 'mag_variable_updated',
     VARIABLE_UPDATE_ENDED: 'mag_variable_update_ended',
-    MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
-    MESSAGE_SENT: 'MESSAGE_SENT',
+    MESSAGE_RECEIVED: eventTypes.MESSAGE_RECEIVED,
+    MESSAGE_SENT: eventTypes.MESSAGE_SENT,
   };
 
   const MVU_ALIASES = new Map([
@@ -2086,6 +2109,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     [MVU_EVENTS.VARIABLE_UPDATE_STARTED, ['mvu_variable_update_started']],
     [MVU_EVENTS.SINGLE_VARIABLE_UPDATED, ['mvu_single_variable_updated']],
     [MVU_EVENTS.VARIABLE_UPDATE_ENDED, ['mvu_variable_update_ended']],
+    // Backward-compatible aliases for scripts written against pre-v0.8.6 uppercase/legacy event names
+    [eventTypes.CHAT_CHANGED, ['chat_changed', 'CHAT_CHANGED']],
+    [eventTypes.MESSAGE_RECEIVED, ['MESSAGE_RECEIVED']],
+    [eventTypes.MESSAGE_SENT, ['MESSAGE_SENT']],
+    [eventTypes.MESSAGE_UPDATED, ['MESSAGE_UPDATED']],
+    [eventTypes.MESSAGE_EDITED, ['MESSAGE_EDITED']],
+    [eventTypes.MESSAGE_SWIPED, ['MESSAGE_SWIPED']],
+    [eventTypes.MESSAGE_DELETED, ['MESSAGE_DELETED']],
+    [eventTypes.GENERATION_STARTED, ['GENERATION_STARTED']],
+    [eventTypes.GENERATION_ENDED, ['GENERATION_ENDED']],
+    [eventTypes.GENERATION_STOPPED, ['GENERATION_STOPPED']],
+    [eventTypes.USER_MESSAGE_RENDERED, ['USER_MESSAGE_RENDERED']],
+    [eventTypes.CHARACTER_MESSAGE_RENDERED, ['CHARACTER_MESSAGE_RENDERED']],
   ]);
 
   function makeMvuSnapshot(statObj){
@@ -2697,7 +2733,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (msg.type === 'tavern:hostEvent' && typeof msg.event === 'string' && msg.event) {
       if (evt.source !== window.parent && evt.source !== window) return;
       if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
-      emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
+      const done = emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
+      postH();
+      if (done && typeof done.then === 'function') done.then(postH, postH);
       return;
     }
     if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {
@@ -3001,13 +3039,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (typeof requestAnimationFrame === 'function') requestAnimationFrame(measure);
     else setTimeout(measure, 0);
   }
-  window.addEventListener('load', schedulePostH);
+  window.addEventListener('load', function(){
+    if (!${Boolean(opts.helperRuntime)}) {
+      emitLocal(iframe_events.MESSAGE_IFRAME_RENDER_ENDED, [WID]);
+      relayEventToHost(iframe_events.MESSAGE_IFRAME_RENDER_ENDED, [WID]);
+    }
+    schedulePostH();
+  });
   window.addEventListener('resize', schedulePostH);
   document.addEventListener('load', schedulePostH, true);
   document.addEventListener('click', schedulePostH, true);
   document.addEventListener('transitionend', schedulePostH, true);
   document.addEventListener('animationend', schedulePostH, true);
   window.addEventListener('DOMContentLoaded', function(){
+    if (!${Boolean(opts.helperRuntime)}) {
+      emitLocal(iframe_events.MESSAGE_IFRAME_RENDER_STARTED, [WID]);
+      relayEventToHost(iframe_events.MESSAGE_IFRAME_RENDER_STARTED, [WID]);
+    }
     if (document.body) {
       const ro = typeof ResizeObserver === 'function' ? new ResizeObserver(schedulePostH) : null;
       let observing = false;

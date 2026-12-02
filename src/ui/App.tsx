@@ -1984,7 +1984,7 @@ export function AppView() {
                                   const msgIdx = storedChat.findIndex(
                                     (row) => !row.is_user && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
                                   );
-                                  const messageId = msgIdx >= 0 ? msgIdx : t.index;
+                                  const messageId = msgIdx >= 0 ? msgIdx : Math.max(0, storedChat.length - 1);
                                   emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [messageId]);
                                   emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [messageId]);
                                 }

@@ -1236,4 +1236,118 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(histMvu.stat_data.hp).toBe(100);
     expect(Mvu.getMvuData().stat_data.hp).toBe(50);
   });
+
+  it('fixes all 7 event-system audit findings (Mvu.events, legacy aliases, strict int ID, eventMakeLast, postH, 0-based host chat, iframe render events)', () => {
+    const srcDoc = buildSandboxedSrcDoc('<div>audit</div>', {
+      widgetId: 'w-audit-7',
+      charName: 'Alice',
+      userName: 'Master',
+      currentMessageId: 1,
+      statData: { hp: 80 },
+      storyTurns: [{ index: 1, narrative: 'Turn 1' }],
+    });
+    const scriptMatch = srcDoc.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+
+    const posted: Array<Record<string, unknown>> = [];
+    const winListeners = new Map<string, Array<(e?: any) => void>>();
+    const hostChat = [
+      { is_user: false, is_system: false, mes: 'Opening', tavernTurnIndex: 0, variables: [{}] },
+      { is_user: true, is_system: false, mes: 'Hi', variables: [{}] },
+      { is_user: false, is_system: false, mes: 'Turn 1', tavernTurnIndex: 1, variables: [{ stat_data: { hp: 80 } }] },
+    ];
+    const fakeParent = {
+      postMessage: (msg: Record<string, unknown>) => posted.push(msg),
+      SillyTavern: { getContext: () => ({ chat: hostChat }) },
+    };
+    let mockHeight = 120;
+    const fakeWindow: Record<string, any> = {
+      parent: fakeParent,
+      innerHeight: 0,
+      scrollY: 0,
+      getComputedStyle: () => ({ paddingBottom: '0', display: 'block', position: 'static', marginBottom: '0' }),
+      addEventListener: (ev: string, fn: (e?: any) => void) => {
+        const list = winListeners.get(ev) ?? [];
+        list.push(fn);
+        winListeners.set(ev, list);
+      },
+    };
+    const fakeChild = {
+      tagName: 'DIV',
+      getBoundingClientRect: () => ({ top: 0, bottom: mockHeight, height: mockHeight }),
+    };
+    const fakeDocument = {
+      body: {
+        get scrollHeight() { return mockHeight; },
+        children: [fakeChild],
+        querySelector: () => null,
+      },
+      documentElement: { get scrollHeight() { return mockHeight; } },
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const runner = new Function('window', 'document', 'MutationObserver', scriptMatch![1]);
+    runner(fakeWindow, fakeDocument, class { observe() {} });
+
+    const TH = fakeWindow.TavernHelper;
+    const Mvu = fakeWindow.Mvu;
+    const deliver = (data: Record<string, unknown>) => {
+      for (const l of winListeners.get('message') ?? []) l({ data, source: fakeParent });
+    };
+
+    // #1: Mvu.events.MESSAGE_RECEIVED / MESSAGE_SENT align with tavern_events and fire on statSync
+    expect(Mvu.events.MESSAGE_RECEIVED).toBe('message_received');
+    expect(Mvu.events.MESSAGE_SENT).toBe('message_sent');
+    let mvuRecv = 0;
+    TH.eventOn(Mvu.events.MESSAGE_RECEIVED, () => { mvuRecv += 1; });
+    deliver({ type: 'tavern:statSync', statData: { hp: 75 }, turnCountChanged: true, lastMessageId: 2 });
+    expect(mvuRecv).toBe(1);
+
+    // #2: Legacy event aliases ('CHAT_CHANGED' & 'chat_changed') still receive chat_id_changed without double-firing
+    const chatHits: string[] = [];
+    TH.eventOn('chat_id_changed', (id: string) => chatHits.push(`std:${id}`));
+    TH.eventOn('chat_changed', (id: string) => chatHits.push(`old1:${id}`));
+    TH.eventOn('CHAT_CHANGED', (id: string) => chatHits.push(`old2:${id}`));
+    deliver({ type: 'tavern:chatChanged', chatId: 'slot-9' });
+    expect(chatHits).toEqual(['std:slot-9', 'old1:slot-9', 'old2:slot-9']);
+
+    // #3: Strict integer message_id rejects '7abc', {}, []
+    const parsedIds: number[] = [];
+    TH.eventOn(TH.tavern_events.MESSAGE_UPDATED, (id: number) => parsedIds.push(id));
+    deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: ['7abc'] });
+    deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: [{}] });
+    deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: [[]] });
+    deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: ['7'] });
+    expect(parsedIds).toEqual([7]);
+
+    // P1-1: eventMakeLast always runs after eventOn even when registered before eventOn
+    const priOrder: string[] = [];
+    TH.eventMakeLast('pri_evt', () => priOrder.push('last'));
+    TH.eventOn('pri_evt', () => priOrder.push('on'));
+    TH.eventMakeFirst('pri_evt', () => priOrder.push('first'));
+    TH.eventEmit('pri_evt');
+    expect(priOrder).toEqual(['first', 'on', 'last']);
+
+    // P1-2: tavern:hostEvent invokes postH() so DOM height changes post tavern:resize
+    mockHeight = 260;
+    const beforeResize = posted.filter((m) => m.type === 'tavern:resize').length;
+    deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: [2] });
+    const afterResize = posted.filter((m) => m.type === 'tavern:resize');
+    expect(afterResize.length).toBeGreaterThan(beforeResize);
+    expect(afterResize.at(-1)?.height).toBe(260);
+
+    // P1-3: Non-helper floor iframe shares 0-based host chat messageId sequence
+    expect(TH.getLastMessageId()).toBe(2);
+    expect(TH.getCurrentMessageId()).toBe(2);
+
+    // P1-4: Floor iframe dispatches MESSAGE_IFRAME_RENDER_STARTED and MESSAGE_IFRAME_RENDER_ENDED
+    const renderEvents: string[] = [];
+    TH.eventOn(TH.iframe_events.MESSAGE_IFRAME_RENDER_STARTED, (w: string) => renderEvents.push(`start:${w}`));
+    TH.eventOn(TH.iframe_events.MESSAGE_IFRAME_RENDER_ENDED, (w: string) => renderEvents.push(`end:${w}`));
+    for (const l of winListeners.get('DOMContentLoaded') ?? []) l();
+    for (const l of winListeners.get('load') ?? []) l();
+    expect(renderEvents).toEqual(['start:w-audit-7', 'end:w-audit-7']);
+  });
 });
