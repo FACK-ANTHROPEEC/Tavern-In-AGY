@@ -171,14 +171,18 @@ export function buildFallbackSummary(turn: StoryTurn, maxChars = 220): string {
   return `${userSnippet}${aiSnippet}`.trim() || '(本楼暂无摘要)';
 }
 
-export interface FloorWindowSplit {
+export interface FloorWindowSplit<T = StoryTurn> {
   /** Older turns whose full prose is replaced by concise summaries */
-  summarizedTurns: StoryTurn[];
+  summarizedTurns: T[];
   /** Recent turns kept in full prose (boundary turn may keep AI prose only when recentFullFloors is odd) */
-  fullEntries: Array<{ turn: StoryTurn; includeUserFull: boolean }>;
+  fullEntries: Array<{ turn: T; includeUserFull: boolean }>;
   totalFloors: number;
   fullFloorCount: number;
   summarizedFloorCount: number;
+}
+
+export function countStoryFloors(turns: ReadonlyArray<{ userMessage?: string }>): number {
+  return turns.reduce((count, turn) => count + (turn.userMessage ? 2 : 1), 0);
 }
 
 /**
@@ -186,16 +190,16 @@ export interface FloorWindowSplit {
  * For example, `recentFullFloors = 10` keeps the latest 5 complete turns (5 user + 5 assistant floors);
  * `recentFullFloors = 7` keeps the latest 3 complete turns (6 floors) + the 4th-from-last assistant floor (1 floor).
  */
-export function splitTurnsByRecentFloors(
-  turns: StoryTurn[],
+export function splitTurnsByRecentFloors<T extends { userMessage?: string }>(
+  turns: T[],
   recentFullFloors: number,
-): FloorWindowSplit {
+): FloorWindowSplit<T> {
   const limit = Math.max(1, Math.floor(recentFullFloors));
-  const totalFloors = turns.reduce((acc, t) => acc + (t.userMessage ? 2 : 1), 0);
+  const totalFloors = countStoryFloors(turns);
 
   let remaining = limit;
-  const fullEntriesRev: Array<{ turn: StoryTurn; includeUserFull: boolean }> = [];
-  const summarizedRev: StoryTurn[] = [];
+  const fullEntriesRev: Array<{ turn: T; includeUserFull: boolean }> = [];
+  const summarizedRev: T[] = [];
   let fullFloorCount = 0;
 
   for (let i = turns.length - 1; i >= 0; i--) {

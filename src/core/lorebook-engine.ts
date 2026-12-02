@@ -63,17 +63,18 @@ export function parseLorebookJson(
   const obj = raw as Record<string, unknown>;
   const rawEntries = obj.entries;
 
-  const entryList: Array<Record<string, unknown>> = Array.isArray(rawEntries)
-    ? (rawEntries as Array<Record<string, unknown>>)
+  const entryList: [string, Record<string, unknown>][] = Array.isArray(rawEntries)
+    ? rawEntries.map((row, index) => [String(row.uid ?? row.id ?? index), row])
     : rawEntries && typeof rawEntries === 'object'
-      ? Object.values(rawEntries as Record<string, Record<string, unknown>>)
+      ? Object.entries(rawEntries as Record<string, Record<string, unknown>>)
       : [];
 
-  const entries: LorebookEntry[] = entryList.map((e, idx) => {
+  const entries: LorebookEntry[] = entryList.map(([nativeKey, e], idx) => {
+    const { content: _content, ...nativeFields } = e;
     const ext = (e.extensions && typeof e.extensions === 'object'
       ? e.extensions
       : {}) as Record<string, unknown>;
-    const uid = String(e.uid ?? e.id ?? idx);
+    const uid = String(e.uid ?? e.id ?? nativeKey ?? idx);
     const disabled = 'disable' in e ? Boolean(e.disable) : 'enabled' in e ? !Boolean(e.enabled) : false;
     const logicRaw = Number(
       e.selectiveLogic ?? e.selective_logic ?? ext.selectiveLogic ?? ext.selective_logic ?? 0,
@@ -82,18 +83,19 @@ export function parseLorebookJson(
       logicRaw === 1 || logicRaw === 2 || logicRaw === 3 ? logicRaw : 0;
 
     // ST V2/V3 character_book stores numeric position/depth/recursion flags inside `entry.extensions`
-    const rawPos =
-      ext.position !== undefined && ext.position !== null ? ext.position : e.position;
+    const rawPos = Array.isArray(rawEntries) ? ext.position ?? e.position : e.position ?? ext.position;
     const depth =
       typeof e.depth === 'number'
         ? e.depth
         : typeof ext.depth === 'number'
           ? ext.depth
           : undefined;
-    const rawRole = ext.role !== undefined && ext.role !== null ? ext.role : e.role;
+    const rawRole = Array.isArray(rawEntries) ? ext.role ?? e.role : e.role ?? ext.role;
 
     return {
       uid,
+      nativeFields,
+      nativeKey,
       keys: toStringArray(e.key ?? e.keys),
       secondaryKeys: toStringArray(e.keysecondary ?? e.secondary_keys),
       selective: Boolean(e.selective),
@@ -136,8 +138,10 @@ export function parseLorebookJson(
 
   const name = String(obj.name ?? fallbackName).trim() || fallbackName;
 
+  const { entries: _entries, ...nativeFields } = obj;
   return {
     id: id ?? slugifyId(name),
+    nativeFields,
     name,
     description: typeof obj.description === 'string' ? obj.description : undefined,
     scanDepth: Number(obj.scan_depth ?? obj.scanDepth ?? 4),

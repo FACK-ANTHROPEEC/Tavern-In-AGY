@@ -1,5 +1,6 @@
 import { load as parseYaml } from 'js-yaml';
-import type { Lorebook } from './types.js';
+import { readableMvuData } from './mvu-data.js';
+import type { Lorebook, MvuCommand } from './types.js';
 import { blankSpans, findProtectedSpans, removeSpans, type TextSpan } from './text-ranges.js';
 
 const UNSAFE_MERGE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -350,7 +351,7 @@ export function extractInitVarFromLorebooks(
       }
     }
   }
-  return foundAny ? merged : null;
+  return foundAny ? readableMvuData(merged) : null;
 }
 
 /**
@@ -394,7 +395,7 @@ export function extractInitVarFromText(
       foundAny = true;
     }
   }
-  return foundAny ? merged : null;
+  return foundAny ? readableMvuData(merged) : null;
 }
 
 /**
@@ -511,6 +512,42 @@ export interface MvuUpdateResult {
   appliedCount: number;
   rejectedPaths: string[];
   cleanedText: string;
+  displayText?: string;
+}
+
+/** Locate executable update blocks without pairing literal tags across protected text. */
+export function findMvuBlocks(text: string): Array<TextSpan & { bodyStart: number; bodyEnd: number }> {
+  if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return [];
+  const protectedSpans = findProtectedSpans(text, {
+    cotBlocks: true,
+    fencedCode: true,
+    inlineCode: true,
+    allowFencedIf: (block) =>
+      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
+  });
+  const scannable = blankSpans(text, protectedSpans);
+  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
+  const blocks = [];
+  for (const match of scannable.matchAll(blockRegex)) {
+    const start = match.index;
+    const end = start + match[0].length;
+    blocks.push({
+      start,
+      end,
+      bodyStart: scannable.indexOf('>', start) + 1,
+      bodyEnd: end - `</${match[1]}>`.length,
+    });
+  }
+  return blocks;
+}
+
+/** Retain the source only when stripping MVU markup would lose display-regex input. */
+export function splitMvuNarrative(
+  text: string,
+  blocks: TextSpan[] = findMvuBlocks(text),
+): Pick<MvuUpdateResult, 'cleanedText' | 'displayText'> {
+  if (!blocks.length) return { cleanedText: text };
+  return { cleanedText: removeSpans(text, blocks).replace(/\n{3,}/g, '\n\n').trim(), displayText: text };
 }
 
 /** FNV-1a (32-bit) — dependency-free so this module stays browser-bundleable (no `node:crypto`). */
@@ -532,23 +569,9 @@ function fnv1aHex(input: string): string {
  * text. Returns `''` when the text contains no closed MVU block, so callers can fail open.
  */
 export function computeMvuBlockSignature(text: string): string {
-  if (!text || !/<(?:update|updatevariable)\b/i.test(text)) return '';
-  const protectedSpans = findProtectedSpans(text, {
-    cotBlocks: true,
-    fencedCode: true,
-    inlineCode: true,
-    allowFencedIf: (block) =>
-      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
-  });
-  const scannable = blankSpans(text, protectedSpans);
-  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
-  const blocks: string[] = [];
-  let m: RegExpExecArray | null;
-  while ((m = blockRegex.exec(scannable)) !== null) {
-    blocks.push(text.slice(m.index, m.index + m[0].length));
-  }
+  const blocks = findMvuBlocks(text);
   if (blocks.length === 0) return '';
-  return fnv1aHex(blocks.join('\u0000'));
+  return fnv1aHex(blocks.map(({ start, end }) => text.slice(start, end)).join('\u0000'));
 }
 
 /**
@@ -604,8 +627,8 @@ type LodashMethodName = 'set' | 'add' | 'unset' | 'assign' | 'insert' | 'remove'
 
 function extractOrderedLodashCalls(
   body: string,
-): Array<{ fn: LodashMethodName; args: string[] }> {
-  const results: Array<{ fn: LodashMethodName; args: string[] }> = [];
+): Array<{ fn: LodashMethodName; args: string[]; fullMatch: string }> {
+  const results: Array<{ fn: LodashMethodName; args: string[]; fullMatch: string }> = [];
   const prefixRe = /_\.(set|add|unset|assign|insert|remove)\s*\(/g;
   let m: RegExpExecArray | null;
 
@@ -672,7 +695,7 @@ function extractOrderedLodashCalls(
     }
 
     if (closed && args.length > 0) {
-      results.push({ fn, args });
+      results.push({ fn, args, fullMatch: body.slice(m.index, prefixRe.lastIndex) });
     }
   }
 
@@ -690,6 +713,7 @@ function unquoteStringArg(raw: string): string | null {
 export interface MvuUpdateOptions {
   userName?: string;
   charName?: string;
+  onCommand?: (command: MvuCommand) => void;
 }
 
 /**
@@ -706,34 +730,10 @@ export function applyMvuUpdates(
   let appliedCount = 0;
   const rejectedPaths: string[] = [];
 
-  if (!text) {
-    return { statData: next, appliedCount: 0, rejectedPaths: [], cleanedText: '' };
-  }
-
-  // Blank out CoT blocks, inline code, and non-MVU fenced code blocks with equal-length spaces
-  // so character offsets remain 1:1 with `text` and literal tag mentions never pair with real blocks.
-  const protectedSpans = findProtectedSpans(text, {
-    cotBlocks: true,
-    fencedCode: true,
-    inlineCode: true,
-    allowFencedIf: (block) =>
-      /<(?:update|updatevariable)\b/i.test(block) && /<\/(?:update|updatevariable)>/i.test(block),
-  });
-  const scannable = blankSpans(text, protectedSpans);
-
-  // Match strict same-tag innermost blocks so `<update>` cannot be closed by `</UpdateVariable>`.
-  const blockRegex = /<(updatevariable|update)\b[^>]*>((?:(?!<\1\b)[\s\S])*?)<\/\1>/gi;
-  const removableSpans: TextSpan[] = [];
-  let match: RegExpExecArray | null;
-
-  while ((match = blockRegex.exec(scannable)) !== null) {
-    const matchStart = match.index;
-    const matchEnd = matchStart + match[0].length;
-    removableSpans.push({ start: matchStart, end: matchEnd });
-
-    const openTagEnd = scannable.indexOf('>', matchStart) + 1;
-    const closeTagStart = matchEnd - (`</${match[1]}>`).length;
-    let body = text.slice(openTagEnd, closeTagStart);
+  if (!text) return { statData: next, appliedCount, rejectedPaths, cleanedText: '' };
+  const blocks = findMvuBlocks(text);
+  for (const { bodyStart, bodyEnd } of blocks) {
+    let body = text.slice(bodyStart, bodyEnd);
     if (options?.userName) {
       const safeUser = options.userName;
       body = body.replace(/<user>|\{\{user\}\}/gi, () => safeUser);
@@ -761,6 +761,16 @@ export function applyMvuUpdates(
               typeof rawOp.path === 'string'
             ) {
               const res = applyJsonPatchOp(next, rawOp as JsonPatchOp);
+              if (options?.onCommand) {
+                const parts = parseJsonPointer(rawOp.path);
+                const path = parts.join('.');
+                const append = rawOp.op === 'add' && parts.at(-1) === '-';
+                options.onCommand({
+                  type: rawOp.op === 'remove' ? 'delete' : append ? 'insert' : 'set',
+                  args: rawOp.op === 'remove' ? [path] : [append ? parts.slice(0, -1).join('.') : path, JSON.stringify(rawOp.value)],
+                  full_match: JSON.stringify(rawOp), reason: '',
+                });
+              }
               if (res.applied) appliedCount += 1;
               else if (res.rejectedPath) rejectedPaths.push(res.rejectedPath);
             }
@@ -772,7 +782,12 @@ export function applyMvuUpdates(
     }
 
     // 2. Execute MVU lodash calls (`_.set`/`_.add`/`_.unset`/`_.assign`/`_.insert`/`_.remove`) in exact source order
-    for (const { fn, args } of extractOrderedLodashCalls(body)) {
+    for (const { fn, args, fullMatch } of extractOrderedLodashCalls(body)) {
+      options?.onCommand?.({
+        type: fn === 'unset' || fn === 'remove' ? 'delete' : fn === 'assign' ? 'insert' : fn,
+        args: [unquoteStringArg(args[0]) ?? args[0], ...args.slice(1)],
+        full_match: fullMatch, reason: '',
+      });
       if (fn === 'set') {
         if (args.length < 2) continue;
         const dotPath = unquoteStringArg(args[0])?.trim();
@@ -930,16 +945,10 @@ export function applyMvuUpdates(
     }
   }
 
-  // Remove only the exact executable MVU block spans; leave untouched text intact when none matched.
-  const cleanedText =
-    removableSpans.length > 0
-      ? removeSpans(text, removableSpans).replace(/\n{3,}/g, '\n\n').trim()
-      : text;
-
   return {
     statData: next,
     appliedCount,
     rejectedPaths,
-    cleanedText,
+    ...splitMvuNarrative(text, blocks),
   };
 }

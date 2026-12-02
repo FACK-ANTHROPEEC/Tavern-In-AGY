@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { Preset, PresetPromptItem, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
-import { extractTavernHelperScripts } from './card-parser.js';
+import { extractOriginsFromText, extractTavernHelperScripts } from './card-parser.js';
 
 const SAMPLING_KEYS = [
   'temperature',
@@ -141,14 +141,17 @@ export function parsePresetJson(
 
   // Extract extensions.regex_scripts (including minDepth / maxDepth / substituteRegex)
   const regexScripts: RegexScript[] = [];
+  const origins = new Set<string>();
   const ext = obj.extensions as Record<string, unknown> | undefined;
   if (ext && Array.isArray(ext.regex_scripts)) {
     for (const rs of ext.regex_scripts as Array<Record<string, unknown>>) {
+      const replaceString = String(rs.replaceString ?? '');
+      extractOriginsFromText(replaceString, origins);
       regexScripts.push({
         id: typeof rs.id === 'string' ? rs.id : undefined,
         scriptName: String(rs.scriptName ?? 'Unnamed Regex'),
         findRegex: String(rs.findRegex ?? ''),
-        replaceString: String(rs.replaceString ?? ''),
+        replaceString,
         disabled: Boolean(rs.disabled),
         placement: Array.isArray(rs.placement) ? rs.placement.map(Number) : [],
         trimStrings: Array.isArray(rs.trimStrings) ? rs.trimStrings.map(String) : undefined,
@@ -163,6 +166,7 @@ export function parsePresetJson(
 
   const tavernHelperScripts = extractTavernHelperScripts(
     ext?.tavern_helper ?? ext?.TavernHelper,
+    origins,
   );
 
   const samplingMeta: Record<string, unknown> = {};
@@ -177,6 +181,7 @@ export function parsePresetJson(
     name,
     prompts: ordered,
     regexScripts,
+    resourceOrigins: origins.size ? [...origins] : undefined,
     tavernHelperScripts: tavernHelperScripts.length > 0 ? tavernHelperScripts : undefined,
     samplingMeta,
     importedAt: new Date().toISOString(),

@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import { TavernStorage } from '../src/core/storage.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
-import { buildSandboxedSrcDoc, safeJsonForInlineScript } from '../src/ui/sandbox-shim.js';
+import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc, safeJsonForInlineScript } from '../src/ui/sandbox-shim.js';
 import { MvuZodRuntimeHost } from '../src/ui/MvuZodRuntimeHost.js';
 import { TavernFrontendHost } from '../src/ui/TavernFrontendHost.js';
 
@@ -15,7 +15,7 @@ describe('card helper runtime and template preview', () => {
   it('offers the shared helper controls independently of template availability', () => {
     const frontend = {
       cardId: 'sample', cardName: 'Sample', customExtensions: {},
-      helperScripts: [{ name: 'Widget', enabled: true, content: 'window.sampleWidgetLoaded = true;' }],
+      helperScripts: [{ id: 'sample-widget', name: 'Widget', enabled: true, content: 'window.sampleWidgetLoaded = true;' }],
       htmlTemplates: [{ name: 'Status', findRegex: '', html: '<section>Sample preview</section>' }],
     };
     const commonProps = { frontend, statData: {}, storyTurns: [], userName: '', onUpdateStatData: () => {} };
@@ -328,6 +328,28 @@ describe('Director Mode multi-agent hook lifecycle', () => {
 });
 
 describe('sandbox-shim inline script escape safety', () => {
+  it('loads the shim before helper scripts containing literal document tags', () => {
+    const options = { widgetId: 'helpers', charName: 'Alice', userName: 'User', statData: {} };
+    const stage = buildHelperScriptsStageHtml([{
+      name: 'example',
+      content: '// Styling the <html> element.\nconst template = "<head></head>";',
+    }]);
+    const doc = buildSandboxedSrcDoc(stage, options);
+    expect(doc).toContain('</head><body>' + stage + '</body>');
+    expect(doc.indexOf('window.TavernHelper =')).toBeLessThan(doc.indexOf(stage));
+
+    const prefix = '<!DOCTYPE html><!-- <head> --><HTML lang="zh"><HEAD data-label="a > b">';
+    const body = '<title>Hello</title></HEAD><body>Text</body></HTML>';
+    const fullDoc = buildSandboxedSrcDoc(prefix + body, options);
+    expect(fullDoc.startsWith(prefix + '<meta name="referrer"')).toBe(true);
+    expect(fullDoc.endsWith(body)).toBe(true);
+
+    const headless = '<html lang="zh"><body><script>const template = "<head>";</script></body></html>';
+    const withHead = buildSandboxedSrcDoc(headless, options);
+    expect(withHead.startsWith('<html lang="zh"><head>')).toBe(true);
+    expect(withHead.endsWith('</head>' + headless.slice(headless.indexOf('<body>')))).toBe(true);
+  });
+
   it('escapes </script>, </SCRIPT>, and <!-- in all serialized payloads so HTML5 never truncates the shim', () => {
     const evil = '</script><script>window.__ESCAPED__=1;</script></SCRIPT><!-- comment -->';
     expect(safeJsonForInlineScript(evil)).not.toContain('</script>');
@@ -519,6 +541,23 @@ describe('sandbox-shim inline script escape safety', () => {
     vm.runInContext(shimJs, sandbox);
 
     const TH = fakeWindow.TavernHelper as Record<string, any>;
+    expect(fakeWindow.initializeGlobal).toBe(TH.initializeGlobal);
+    expect(fakeWindow.waitGlobalInitialized).toBe(TH.waitGlobalInitialized);
+    const received: unknown[] = [];
+    const first = TH.waitGlobalInitialized('calendar').then((value: unknown) => received.push(value));
+    const second = TH.waitGlobalInitialized('calendar').then((value: unknown) => received.push(value));
+    TH.initializeGlobal('anotherService', false);
+    await Promise.resolve();
+    expect(received).toEqual([]);
+    const calendar = { day: () => 1 };
+    TH.initializeGlobal('calendar', calendar);
+    await Promise.all([first, second]);
+    expect(received).toEqual([calendar, calendar]);
+    expect(fakeWindow.calendar).toBe(calendar);
+    expect(await TH.waitGlobalInitialized('calendar')).toBe(calendar);
+    expect(await TH.waitGlobalInitialized('Mvu')).toBe(fakeWindow.Mvu);
+    TH.initializeGlobal('calendar', 0);
+    expect(await TH.waitGlobalInitialized('calendar')).toBe(0);
     expect(TH.tavern_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
     expect(TH.iframe_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
     expect(TH.getScriptId()).toBe('w-test-api');
@@ -840,14 +879,16 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(TH.getVariables()).toEqual({ stat_data: { hp: 80, gold: 200 }, hp: 80, gold: 200 });
     expect(posted.some((m) => m.type === 'tavern:updateStat')).toBe(false);
 
-    // P0-2 + P0-4: message-scoped read/write on historical floor does not clobber live STAT
+    // P0-2 + P0-4: message-scoped read on historical floor succeeds; writing historical floor throws and never clobbers live STAT
     expect(TH.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 100, gold: 50 });
-    TH.replaceVariables({ hp: 95, gold: 60 }, { type: 'message', message_id: 1 });
-    expect(TH.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 95, gold: 60 });
+    expect(() => TH.replaceVariables({ hp: 95, gold: 60 }, { type: 'message', message_id: 1 })).toThrow(
+      /active assistant message/i,
+    );
+    expect(TH.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 100, gold: 50 });
     expect(TH.getVariables().stat_data).toEqual({ hp: 80, gold: 200 });
 
     // P0-3: MVU event names match official MagVarUpdate mag_* constants & argument signatures
-    expect(Mvu.events.VARIABLE_INITIALIZED).toBe('mag_variable_initiailized');
+    expect(Mvu.events.VARIABLE_INITIALIZED).toBe('mag_variable_initialized');
     expect(Mvu.events.VARIABLE_UPDATE_STARTED).toBe('mag_variable_update_started');
     expect(Mvu.events.BEFORE_MESSAGE_UPDATE).toBe('mag_before_message_update');
     expect(Mvu.events.VARIABLE_UPDATE_ENDED).toBe('mag_variable_update_ended');
@@ -875,9 +916,8 @@ describe('sandbox-shim inline script escape safety', () => {
       });
     }
     expect(startedArgs).toHaveLength(1);
-    expect(startedArgs[0]).toHaveLength(1);
     expect((startedArgs[0][0] as any).stat_data).toEqual({ hp: 75, gold: 200 });
-    expect(beforeMsgArgs).toEqual([['Floor 3 battle']]);
+    expect((beforeMsgArgs[0][0] as any).message_content).toBe('Floor 3 battle');
     expect(endedArgs.length).toBeGreaterThanOrEqual(1);
     expect((endedArgs[endedArgs.length - 1][0] as any).stat_data).toEqual({ hp: 60, gold: 250 });
 
@@ -900,13 +940,13 @@ describe('sandbox-shim inline script escape safety', () => {
     const vm = await import('node:vm');
     const { buildHelperScriptsStageHtml } = await import('../src/ui/sandbox-shim.js');
 
-    // Verify stable name#index script IDs prevent duplicate-name collisions
+    // Verify stable per-index script IDs prevent duplicate-name collisions
     const stageHtml = buildHelperScriptsStageHtml([
       { name: 'dup', content: 'console.log(1);' },
       { name: 'dup', content: 'console.log(2);' },
     ]);
-    expect(stageHtml).toContain('"dup#0"');
-    expect(stageHtml).toContain('"dup#1"');
+    expect(stageHtml).toContain('"script-0"');
+    expect(stageHtml).toContain('"script-1"');
 
     const mountSandbox = (widgetId: string, initialScoped: Record<string, unknown>) => {
       const doc = buildSandboxedSrcDoc('<div id="box"></div>', {

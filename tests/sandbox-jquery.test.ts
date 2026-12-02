@@ -1,0 +1,56 @@
+import { readFileSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { runInNewContext } from 'node:vm';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, proseTextToStMesHtml } from '../src/ui/sandbox-shim';
+
+const require = createRequire(import.meta.url);
+const distribution = readFileSync(require.resolve('jquery/dist/jquery.min.js'), 'utf8');
+const opts = { widgetId: 'fixture', charName: 'Fixture', userName: 'User', statData: {} };
+
+function firstScript(srcDoc: string) {
+  const script = /<script>([\s\S]*?)<\/script>/.exec(srcDoc);
+  expect(script).toBeTruthy();
+  return script![1];
+}
+
+describe('offline jQuery installation', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('executes the shared library in each normal widget document before card code', () => {
+    const host = {};
+    vi.stubGlobal('window', host);
+    const markup = '<html><head><script>window.fixtureVersion = jQuery.fn.jquery;</script></head></html>';
+    const srcDoc = buildSandboxedSrcDoc(markup, opts);
+    const bootstrap = firstScript(srcDoc);
+    expect(srcDoc).not.toContain(distribution);
+    expect(srcDoc.indexOf(bootstrap)).toBeLessThan(srcDoc.indexOf('window.fixtureVersion'));
+
+    for (let i = 0; i < 2; i++) {
+      let installed = '';
+      const script = { textContent: '', remove: vi.fn() };
+      const document = {
+        createElement: () => script,
+        head: { appendChild: (element: typeof script) => { installed = element.textContent; } },
+      };
+      runInNewContext(bootstrap, { window: { parent: host }, document });
+      expect(installed).toContain(distribution);
+      expect(script.remove).toHaveBeenCalledOnce();
+    }
+    expect(host).not.toHaveProperty('jQuery');
+  });
+
+  it('includes the distribution locally in opaque prose frames', () => {
+    vi.stubGlobal('window', {});
+    const srcDoc = buildProseBeautifierSrcDoc('Some prose', [], opts);
+    expect(firstScript(srcDoc)).toContain(distribution);
+    expect(srcDoc.indexOf(distribution)).toBeLessThan(srcDoc.indexOf('id="chat"'));
+  });
+
+  it('shows quoted speech and the formatted clock without printing its private HTML comment', () => {
+    const html = proseTextToStMesHtml('> **起：亥时** <!--wave-clock:1-->\n“到此。”\n<ordinary> & text', true);
+    expect(html).toBe('<blockquote class="story-quote"><strong>起：亥时</strong></blockquote>\n<p><q>“到此。”</q></p>\n<p>&lt;ordinary&gt; &amp; text</p>');
+    expect(proseTextToStMesHtml('``a`b\n<!--keep-->`` · <!--hide-->').trim())
+      .toBe('<p><code>a`b &lt;!--keep--&gt;</code> ·</p>');
+  });
+});

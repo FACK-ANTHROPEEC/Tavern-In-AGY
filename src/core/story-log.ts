@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
 import { applyRegexScripts } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
+import { splitMvuNarrative } from './mvu-engine.js';
 import {
   buildFallbackSummary,
   extractMemorySummary,
@@ -13,6 +14,17 @@ import {
 
 function safeKey(key: string): string {
   return key.replace(/[^a-zA-Z0-9_\-\u4e00-\u9fa5]/g, '_');
+}
+
+export function storyTurnText(cleanedText: string, displayText?: string) {
+  const memory = extractMemorySummary(cleanedText);
+  return {
+    narrative: memory.strippedText,
+    displayNarrative: displayText === undefined || memory.matchedTag !== 'memory_summary'
+      ? displayText
+      : stripMemorySummaryTags(displayText),
+    memorySummary: memory.summary || undefined,
+  };
 }
 
 export function resolveStoryKey(cardId: string, slotId?: string): string {
@@ -183,16 +195,40 @@ export class StoryLogStore {
     return turn;
   }
 
+  /** Verify the version of the active floor before applying an iframe's queued write. */
+  checkLatestSnapshot(storyKey: string, expectedTurnId: string | null, next?: Record<string, unknown>): boolean {
+    const file = this.filePath(storyKey);
+    if (!fs.existsSync(file)) return expectedTurnId === null;
+    const bytes = fs.readFileSync(file);
+    let end = bytes.length;
+    // Preserve everything outside the final JSON object, including corrupt older lines,
+    // CRLFs, and any trailing whitespace. Only the final record needs parsing.
+    while (end && [0x0a, 0x0d, 0x20, 0x09].includes(bytes[end - 1])) end--;
+    if (!end) return expectedTurnId === null;
+    const start = bytes.lastIndexOf(0x0a, end - 1) + 1;
+    let latest: StoryTurn;
+    try {
+      latest = JSON.parse(bytes.toString('utf8', start, end));
+    } catch {
+      return false;
+    }
+    if (typeof latest?.turnId !== 'string' || latest.turnId !== expectedTurnId) return false;
+    if (next !== undefined) {
+      const updated = Buffer.from(JSON.stringify({ ...latest, statData: next, statDataReplaced: true }));
+      this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+    }
+    return true;
+  }
+
   editTurn(storyKey: string, turnId: string, narrative: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const target = turns.find((t) => t.turnId === turnId);
     if (target) {
-      const extracted = extractMemorySummary(narrative);
-      // Only strip our own <memory_summary> tag so editing prose never overwrites a manually edited summary later
-      target.narrative = extracted.matchedTag === 'memory_summary' ? extracted.strippedText : narrative;
-      if (extracted.summary) {
-        target.memorySummary = extracted.summary;
-      }
+      const { cleanedText, displayText } = splitMvuNarrative(narrative);
+      const text = storyTurnText(displayText === undefined ? narrative : cleanedText, displayText);
+      target.narrative = text.narrative;
+      target.displayNarrative = text.displayNarrative;
+      if (text.memorySummary) target.memorySummary = text.memorySummary;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -457,11 +493,14 @@ export class StoryLogStore {
   }
 
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
-    const p = this.filePath(storyKey);
+    const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
+    this.replaceLogFile(this.filePath(storyKey), body);
+  }
+
+  private replaceLogFile(p: string, body: string | Buffer): void {
     const nonce = `${process.pid}.${Date.now()}.${Math.random().toString(36).slice(2, 7)}`;
     const tmp = `${p}.${nonce}.tmp`;
-    const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    fs.writeFileSync(tmp, body, 'utf8');
+    fs.writeFileSync(tmp, body);
     renameWithRetry(tmp, p);
   }
 }

@@ -1,5 +1,8 @@
 export interface LorebookEntry {
   uid: string;
+  /** Original World Info metadata, without duplicating large entry texts. */
+  nativeFields?: Record<string, unknown>;
+  nativeKey?: string;
   keys: string[];
   secondaryKeys: string[];
   selective: boolean;
@@ -24,6 +27,7 @@ export interface LorebookEntry {
 
 export interface Lorebook {
   id: string;
+  nativeFields?: Record<string, unknown>;
   name: string;
   description?: string;
   scanDepth: number;
@@ -34,10 +38,17 @@ export interface Lorebook {
   importedAt: string;
 }
 
+export interface TavernHelperScriptButton {
+  name: string;
+  visible: boolean;
+}
+
 export interface TavernHelperScript {
+  id?: string;
   name: string;
   content: string;
   enabled: boolean;
+  button?: { enabled: boolean; buttons: TavernHelperScriptButton[] };
 }
 
 export interface CharacterCard {
@@ -55,6 +66,7 @@ export interface CharacterCard {
   postHistoryInstructions: string;
   creatorNotes: string;
   tags: string[];
+  avatar?: string;
   avatarDataUrl?: string;
   embeddedLorebook?: Lorebook;
   regexScripts?: RegexScript[];
@@ -100,6 +112,7 @@ export interface Preset {
   prompts: PresetPromptItem[];
   regexScripts: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  resourceOrigins?: string[];
   samplingMeta: Record<string, unknown>;
   importedAt: string;
 }
@@ -122,6 +135,10 @@ export interface StoryTurn {
   index: number;
   userMessage?: string;
   narrative: string;
+  /** Original floor text for display regexes that consume MVU markup. */
+  displayNarrative?: string;
+  /** Parsed commands for the live MVU event. Older turns predate this field. */
+  mvuCommands?: MvuCommand[];
   thought?: string;
   /** Per-turn concise plot summary (~200 chars) used when this floor falls outside the full-prose window */
   memorySummary?: string;
@@ -134,8 +151,17 @@ export interface StoryTurn {
   };
   /** Per-floor MVU stat_data snapshot for exact rollback on Swipe/Re-roll */
   statData?: Record<string, unknown>;
+  /** Explicit message-variable replacement, including intentionally removed or empty data. */
+  statDataReplaced?: boolean;
   options?: Array<{ label: string; category: string; text: string }>;
   createdAt: string;
+}
+
+export interface MvuCommand {
+  type: 'set' | 'insert' | 'delete' | 'add';
+  args: string[];
+  full_match: string;
+  reason: string;
 }
 
 export interface MemoryPluginConfig {
@@ -175,6 +201,15 @@ export interface ScopedVariablesBuckets {
   global?: Record<string, unknown>;
 }
 
+export interface ScriptInjectedPrompt {
+  id: string;
+  content: string;
+  position?: 'in_chat' | 'before_char' | 'after_char' | 'none' | string;
+  depth?: number;
+  role?: 'system' | 'user' | 'assistant';
+  should_scan?: boolean;
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -200,6 +235,11 @@ export interface SessionRuntime {
   /** Real user input staged by the side-pane reader so the main chat only receives a minimal floor-trigger signal */
   stagedSidePaneInput?: string;
   stagedSidePaneInputAt?: number;
+  /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
+  stagedScriptPrompts?: ScriptInjectedPrompt[];
+  stagedScriptPromptsAt?: number;
+  /** Script-injected prompt blocks promoted by PreInvocation for the spawned writer subagent's SessionStart */
+  pendingDirectorScriptPrompts?: ScriptInjectedPrompt[];
   /** Fallback user message captured by PreInvocation in case story_commit_turn omits userMessage */
   lastUserInputForCommit?: string;
   /** Tracks whether [Memory Summary Contract] has already been injected in this session */
@@ -248,6 +288,7 @@ export interface ChatSlotSummary {
 
 export interface TavernConfig {
   enabled: boolean;
+  allowExternalApiProxy?: boolean;
   userName: string;
   userPersona: string;
   activeCardId: string | null;
@@ -306,6 +347,7 @@ export function createDefaultState(): LiveCharacterState {
 export function createDefaultConfig(): TavernConfig {
   return {
     enabled: true,
+    allowExternalApiProxy: false,
     userName: 'User',
     userPersona: '',
     activeCardId: null,

@@ -1,6 +1,7 @@
 import type { RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
-import { blankSpans, findProtectedSpans } from './text-ranges.js';
+import { findMvuBlocks } from './mvu-engine.js';
+import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
 
 export interface RegexRunOptions {
   /** SillyTavern regex placement id (1 = User Input, 2 = AI Output, etc.) */
@@ -10,6 +11,8 @@ export interface RegexRunOptions {
   /** 0 = latest message, 1 = previous message, etc. */
   depth: number;
   macroCtx?: MacroContext;
+  /** Supply the conventional status anchor on a committed assistant floor when its renderer consumes it. */
+  supplyMissingStatusPlaceholder?: boolean;
 }
 
 const COT_TAG_TOKEN_RE =
@@ -144,6 +147,9 @@ export function applyRegexScripts(
   if (!input || !scripts || scripts.length === 0) return input;
 
   let text = input;
+  const statusAnchor = '<StatusPlaceHolderImpl/>';
+  let needsAnchor = opts.supplyMissingStatusPlaceholder && opts.target === 'display' &&
+    opts.placement === 2 && !/<StatusPlaceHolderImpl\b/i.test(input);
 
   for (const script of scripts) {
     if (!shouldRunScript(script, opts)) continue;
@@ -165,6 +171,23 @@ export function applyRegexScripts(
 
     const rawReplace = script.replaceString ?? '';
     const trimStrings = script.trimStrings;
+
+    if (needsAnchor && /StatusPlaceHolderImpl/i.test(patternStr) &&
+        /<(?:!doctype|html|div|details|section|script|style|iframe)\b/i.test(rawReplace)) {
+      // Some saved turns lack the anchor. Let the card's own pattern decide whether
+      // it can consume it here, after the preceding display rules have run.
+      const candidate = text + '\n' + statusAnchor;
+      const existing = regex.test(text);
+      regex.lastIndex = 0;
+      if (!existing) {
+        const match = regex.exec(candidate);
+        if (match?.[0].endsWith(statusAnchor)) {
+          text = candidate;
+          needsAnchor = false;
+        }
+        regex.lastIndex = 0;
+      }
+    }
 
     try {
       text = text.replace(regex, (...args: unknown[]) => {
@@ -300,6 +323,7 @@ function isWrappedFullHtmlDocument(text: string): boolean {
 export function foldUnknownCustomTags(
   input: string,
   mode: 'fold' | 'keep' | 'hide' = 'fold',
+  hideUnmatchedUpdates = false,
 ): string {
   if (!input || mode === 'keep') return input;
 
@@ -329,6 +353,9 @@ export function foldUnknownCustomTags(
 
   const restoreFragments = (str: string): string =>
     str.replace(/\u0000TAVERN_PROTECTED_(\d+)\u0000/g, (_m, idxStr: string) => savedFragments[Number(idxStr)] ?? '');
+  if (hideUnmatchedUpdates) {
+    out = removeSpans(out, findMvuBlocks(out));
+  }
 
   // 2. Strip leftover self-closing non-HTML placeholder tags (e.g. <StatusPlaceHolderImpl/>)
   out = out.replace(/<([a-zA-Z][\w:-]*)(?:\s[^>]*)?\s*\/>/g, (full, rawTag: string) => {
