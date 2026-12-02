@@ -360,7 +360,8 @@ export function sanitizeHelperScriptForInlineStage(content: string): string {
   let cursor = 0;
   if (/^[\t ]*(?:import|export)\b/m.test(content)) {
     const code = stripLiteral(content, { fillChar: '_' });
-    // Must also catch `...;import{...}from'...'` inside minified single-line scripts:/n    // anchoring on line start silently skipped every import after the first one.
+    // Must also catch `...;import{...}from'...'` inside minified single-line scripts:
+    // anchoring on line start silently skipped every import after the first one.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
     const staticImport = /import\s*(?:(?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?\s*from\s*)?(['"])[^'"\r\n]*\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
     const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
