@@ -842,7 +842,7 @@ export function AppView() {
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
   const turnsPerPage = Math.max(1, Math.ceil(visibleFloorLimit / 2));
   const allStoryTurns = data.storyTurns ?? [];
-  const floorScopeKey = `${data.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
+  const floorScopeKey = `${data.config.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
   const floorStatMap = (() => {
     let bucket = floorStatCacheRef.current.get(floorScopeKey);
     if (!bucket) {
@@ -1268,13 +1268,13 @@ export function AppView() {
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
                         charName={activeCard?.name ?? '角色'}
                         userName={data.config.userName || 'User'}
-                        statData={floorStatMap.get(turn.index) ?? data.statData ?? {}}
+                        statData={floorStatMap.get(t.index) ?? data.statData ?? {}}
                         storyTurns={turnsWithCachedStat}
-                        worldbookNames={cardFrontend?.cardId === activeCard?.id ? cardFrontend.worldbookNames : undefined}
-                        charWorldbookName={cardFrontend?.cardId === activeCard?.id ? cardFrontend.charWorldbookName : undefined}
+                        worldbookNames={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend.worldbookNames : undefined}
+                        charWorldbookName={cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend.charWorldbookName : undefined}
                         charData={activeCard?.charData}
                         customExtensions={
-                          cardFrontend?.cardId === activeCard?.id ? cardFrontend.customExtensions : undefined
+                          cardFrontend && activeCard && cardFrontend.cardId === activeCard.id ? cardFrontend.customExtensions : undefined
                         }
                         onSendMessage={sendTextToChat}
                         onSetInput={(txt) => {
