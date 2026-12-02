@@ -235,6 +235,18 @@ export class TavernStorage {
   }
 
   // --- Session Runtime ---
+  getChatVariables(storyKey: string): Record<string, unknown> {
+    return readJsonSafe<Record<string, unknown>>(this.subPath('chat-variables', safeId(storyKey) + '.json')) ?? {};
+  }
+
+  saveChatVariables(storyKey: string, variables: Record<string, unknown>): void {
+    writeJsonAtomic(this.subPath('chat-variables', safeId(storyKey) + '.json'), variables);
+  }
+
+  deleteChatVariables(storyKey: string): void {
+    fs.rmSync(this.subPath('chat-variables', safeId(storyKey) + '.json'), { force: true });
+  }
+
   getSession(conversationId: string): SessionRuntime {
     const p = this.subPath('sessions', `${safeId(conversationId)}.json`);
     const existing = readJsonSafe<SessionRuntime>(p);

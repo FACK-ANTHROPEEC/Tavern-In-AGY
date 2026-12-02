@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -23,7 +24,7 @@ import {
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
-import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
+import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine.js';
 import { createDefaultState, type CharacterCard, type Lorebook, type MvuCommand, type TavernConfig, type TavernHelperScript } from '../core/types.js';
 
 export { validateExternalProxyTargetUrl } from './external-api-proxy.js';
@@ -428,10 +429,12 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     sessionState: session.state,
     statData: readableMvuData(session.statData ?? {}),
     latestOptions: session.latestOptions,
+    earlierFloorCount: countStoryFloors(storyTurns.slice(0, -200)),
     storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, ...slimTurn }) =>
       mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
     chatSlots,
     activeChatSlot,
+    chatVariables: opts?.slimForPanelOpen ? undefined : storage.getChatVariables(storyKey),
     dataDir: storage.rootDir,
   };
 }
@@ -1168,6 +1171,28 @@ function findBoundWorldbook(name: string, expectedCardId?: string) {
   return book ? { book, save(next: Lorebook) { storage.saveLorebook(next); } } : null;
 }
 
+type WorldbookFormat = 'helper' | 'native';
+const worldbookPageCache = new WeakMap<
+  Lorebook['entries'],
+  Partial<Record<WorldbookFormat, { json: string; revision: string }>>
+>();
+
+function getSerializedWorldbook(book: Lorebook, format: WorldbookFormat) {
+  let perFormat = worldbookPageCache.get(book.entries);
+  const cached = perFormat?.[format];
+  if (cached) return cached;
+  const value = format === 'native' ? nativeWorldInfo(book) : book.entries.map(serializeWorldbookEntryForSandbox);
+  const json = JSON.stringify(value);
+  const revision = worldInfoRevision(json);
+  const entry = { json, revision };
+  if (!perFormat) {
+    perFormat = {};
+    worldbookPageCache.set(book.entries, perFormat);
+  }
+  perFormat[format] = entry;
+  return entry;
+}
+
 server.registerTool(
   'story_app_get_worldbook',
   {
@@ -1184,12 +1209,12 @@ server.registerTool(
     const book = target?.book;
     const content = [{ type: 'text' as const, text: book ? 'ok' : 'not found' }];
     if (!book) return { content, structuredContent: { found: false, bookName, entries: [] } };
-    const value = format === 'native' ? nativeWorldInfo(book) : book.entries.map(serializeWorldbookEntryForSandbox);
+    const resolvedFormat: WorldbookFormat = format === 'native' ? 'native' : 'helper';
     if (offset === undefined) {
+      const value = resolvedFormat === 'native' ? nativeWorldInfo(book) : book.entries.map(serializeWorldbookEntryForSandbox);
       return { content, structuredContent: { found: true, bookName: book.name, entries: value } };
     }
-    const json = JSON.stringify(value);
-    const actualRevision = worldInfoRevision(json);
+    const { json, revision: actualRevision } = getSerializedWorldbook(book, resolvedFormat);
     if (revision && revision !== actualRevision) throw new Error('读取期间世界书已变更，请重新读取');
     const next = Math.min(offset + 96 * 1024, json.length);
     return { content, structuredContent: { found: true, revision: actualRevision, chunk: json.slice(offset, next), next: next < json.length ? next : null } };
@@ -1948,6 +1973,7 @@ server.registerTool(
     }
     const storyKey = resolveStoryKey(config.activeCardId, slotId);
     storyLog.deleteSlot(storyKey);
+    storage.deleteChatVariables(storyKey);
     const currentSlot = config.activeChatSlots?.[config.activeCardId] || 'default';
     let next = config;
     if (currentSlot === slotId) {
@@ -1967,6 +1993,31 @@ server.registerTool(
 );
 
 server.registerTool(
+  'story_app_set_chat_variables',
+  {
+    title: 'Save Playthrough Chat Variables',
+    description: 'Replace the active chat metadata variables if the previous value still matches.',
+    inputSchema: {
+      cardId: z.string(), chatSlot: z.string(), previous: z.record(z.unknown()), variables: z.record(z.unknown()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, chatSlot, previous, variables }) => {
+    const config = storage.getConfig();
+    if (cardId !== config.activeCardId || chatSlot !== (config.activeChatSlots?.[cardId] || 'default')) {
+      throw new Error('聊天存档已切换');
+    }
+    const key = getActiveStoryKey(config);
+    const current = storage.getChatVariables(key);
+    if (!isDeepStrictEqual(current, variables)) {
+      if (!isDeepStrictEqual(current, previous)) throw new Error('聊天变量已变更，请刷新后重试');
+      storage.saveChatVariables(key, variables);
+    }
+    return { content: [], structuredContent: { saved: true } };
+  },
+);
+
+server.registerTool(
   'story_app_set_stat_data',
   {
     title: 'Update MVU stat_data from Side-Pane Shim',
@@ -1977,10 +2028,11 @@ server.registerTool(
         cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(), greetingIndex: z.number().int().min(0),
       }).optional(),
       messageVariables: z.boolean().optional(),
+      receiptOnly: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ statData, expected, messageVariables }) => {
+  async ({ statData, expected, messageVariables, receiptOnly }) => {
     if (messageVariables && !expected) {
       return { isError: true, content: [{ type: 'text', text: 'Message writes require the active card, slot and turn.' }] };
     }
@@ -2001,8 +2053,32 @@ server.registerTool(
     storage.saveSession(session);
     return {
       content: [{ type: 'text', text: 'stat_data saved' }],
-      structuredContent: buildBootstrapPayload(),
+      structuredContent: receiptOnly ? { statData: readableMvuData(statData) } : buildBootstrapPayload(),
     };
+  },
+);
+
+server.registerTool(
+  'story_app_get_earlier_turns',
+  {
+    title: 'Read Earlier Story Floors',
+    description: 'Page backwards from a saved turn in the active chat without sending MVU snapshots.',
+    inputSchema: { cardId: z.string(), chatSlot: z.string(), beforeTurnId: z.string(), floorCount: z.number().int().min(1).max(200) },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, chatSlot, beforeTurnId, floorCount }) => {
+    const config = storage.getConfig();
+    if (config.activeCardId !== cardId || (config.activeChatSlots?.[cardId] || 'default') !== chatSlot) {
+      throw new Error('聊天存档已切换');
+    }
+    const history = storyLog.readTurns(getActiveStoryKey(config));
+    const end = history.findIndex(turn => turn.turnId === beforeTurnId);
+    if (end < 0) throw new Error('历史楼层已变更，请刷新后重试');
+    const page = splitTurnsByRecentFloors(history.slice(0, end), floorCount);
+    return { content: [], structuredContent: {
+      turns: page.fullEntries.map(({ turn: { statData, mvuCommands, ...text } }) => text),
+      earlierFloorCount: countStoryFloors(page.summarizedTurns),
+    } };
   },
 );
 

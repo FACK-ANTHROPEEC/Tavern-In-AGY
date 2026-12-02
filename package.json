@@ -7,6 +7,7 @@
   "scripts": {
     "build:backend": "tsc -p tsconfig.json",
     "build:ui": "vite build",
+    "build:diagnostic": "vite build --mode diagnostic --outDir ../../dist/ui-diagnostic",
     "build": "npm run build:backend && npm run build:ui",
     "test": "vitest run",
     "test:watch": "vitest",

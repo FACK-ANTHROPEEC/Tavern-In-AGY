@@ -41,3 +41,103 @@ export function createContextEventSource() {
     },
   };
 }
+
+export interface FunctionToolDefinition {
+  name: string;
+  description?: string;
+  parameters?: Record<string, unknown>;
+  displayName?: string;
+  shouldRegister?: () => boolean;
+  action?: (...args: unknown[]) => unknown;
+  formatMessage?: (...args: unknown[]) => unknown;
+  stealth?: boolean;
+  [key: string]: unknown;
+}
+
+export interface RegisteredFunctionTool extends FunctionToolDefinition {
+  toFunctionOpenAI: () => {
+    type: 'function';
+    function: {
+      name: string;
+      description: string;
+      parameters: Record<string, unknown>;
+    };
+  };
+}
+
+const DISALLOWED_TOOL_GENERATION_TYPES = new Set(['quiet', 'impersonate', 'continue']);
+
+/**
+ * Lightweight SillyTavern ToolManager shim so presets/extensions checking
+ * `registerFunctionTool`, `unregisterFunctionTool`, `canPerformToolCalls`, and `ToolManager.tools`
+ * can initialize and clean up without falling back to host-missing setup dialogs.
+ */
+export function createFunctionToolRegistry(
+  getCompletionSettings: () => Record<string, unknown> | undefined = () => undefined,
+) {
+  const tools: RegisteredFunctionTool[] = [];
+  const ToolManager = { tools };
+
+  function registerFunctionTool(definition: FunctionToolDefinition): RegisteredFunctionTool {
+    if (!definition || typeof definition.name !== 'string' || !definition.name.trim()) {
+      throw new Error('Function tool definition must include a non-empty name.');
+    }
+    const name = definition.name;
+    unregisterFunctionTool(name);
+    const parameters =
+      definition.parameters && typeof definition.parameters === 'object'
+        ? definition.parameters
+        : { type: 'object', properties: {} };
+    const description = typeof definition.description === 'string' ? definition.description : '';
+    const entry: RegisteredFunctionTool = {
+      ...definition,
+      name,
+      description,
+      parameters,
+      toFunctionOpenAI: () => ({
+        type: 'function',
+        function: {
+          name,
+          description,
+          parameters,
+        },
+      }),
+    };
+    tools.push(entry);
+    return entry;
+  }
+
+  function unregisterFunctionTool(name: string): void {
+    if (typeof name !== 'string' || !name) return;
+    for (let i = tools.length - 1; i >= 0; i--) {
+      const candidate = tools[i];
+      const openAiName = candidate?.toFunctionOpenAI?.()?.function?.name;
+      if (candidate?.name === name || openAiName === name) {
+        tools.splice(i, 1);
+      }
+    }
+  }
+
+  function canPerformToolCalls(generationType?: string): boolean {
+    if (typeof generationType === 'string' && DISALLOWED_TOOL_GENERATION_TYPES.has(generationType)) {
+      return false;
+    }
+    const settings = getCompletionSettings();
+    if (settings && settings.function_calling === false) {
+      return false;
+    }
+    return true;
+  }
+
+  function clear(): void {
+    tools.length = 0;
+  }
+
+  return {
+    ToolManager,
+    registerFunctionTool,
+    unregisterFunctionTool,
+    canPerformToolCalls,
+    clear,
+  };
+}

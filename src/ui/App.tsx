@@ -6,14 +6,16 @@ import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelpe
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo } from './world-info';
-import { createContextEventSource, ST_EVENT_TYPES } from './st-context';
-import { resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
+import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
+import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
 import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
+import { createChatVariables } from './chat-variables';
+import type { ReaderDiagnostics } from './DiagnosticReader';
 import { isProseBeautifierScript, type SandboxStatUpdate, type SandboxWorldbookEntry } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
 
@@ -145,6 +147,11 @@ interface ChatSlotSummary {
   updatedAt: string;
 }
 
+interface HistoryPage {
+  turns: StoryTurnItem[];
+  earlierFloorCount: number;
+}
+
 interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
@@ -172,6 +179,9 @@ interface TavernConfig {
 }
 
 interface BootstrapData {
+  earlierFloorCount?: number;
+  chatVariables?: Record<string, unknown>;
+  statBeforePreview?: Record<string, unknown>;
   panelPreview?: true;
   addedResourceOrigins?: string[];
   config: TavernConfig;
@@ -190,7 +200,7 @@ interface BootstrapData {
 
 type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 
-export function AppView() {
+export function AppView({ diagnostics }: { diagnostics?: ReaderDiagnostics } = {}) {
   const appRef = useRef<App | null>(null);
   const chatEndRef = useRef<HTMLDivElement | null>(null);
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
@@ -205,12 +215,18 @@ export function AppView() {
   }, [helperNotice]);
   const [presetSearch, setPresetSearch] = useState('');
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({});
-  const [canMessage, setCanMessage] = useState(false);
+  const readOnly = diagnostics?.readOnly === true;
+  const [hostCanMessage, setHostCanMessage] = useState(false);
+  const canMessage = hostCanMessage && !readOnly;
   const [editingTurnId, setEditingTurnId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState<string>('');
   const [editingOpening, setEditingOpening] = useState<boolean>(false);
   const [editingOpeningDraft, setEditingOpeningDraft] = useState<string>('');
-  const [extraLoadedTurns, setExtraLoadedTurns] = useState<number>(0);
+  const [extraFloors, setExtraFloors] = useState(0);
+  const [earlierPage, setEarlierPage] = useState<HistoryPage | null>(null);
+  const [loadingEarlier, setLoadingEarlier] = useState(false);
+  const historyRequest = useRef<symbol | null>(null);
+  const [showSavedOpening, setShowSavedOpening] = useState(false);
   const [composerText, setComposerText] = useState<string>('');
   const [pendingSend, setPendingSend] = useState<string | null>(null);
   const sendingRef = useRef<boolean>(false);
@@ -230,6 +246,9 @@ export function AppView() {
     scope: string; time: string; status?: number; excerpt: string;
   } | null>(null);
   const eventSource = useMemo(createContextEventSource, []);
+  const completionSettingsRef = useRef<Record<string, unknown>>({});
+  const toolRegistry = useMemo(() => createFunctionToolRegistry(() => completionSettingsRef.current), []);
+  const worldbookCacheRef = useRef(new Map<string, Promise<unknown>>());
   const handleButtonsSync = useCallback((id: string, buttons: TavernHelperScriptButton[]) => {
     setButtonOverrides(previous => new Map(previous).set(id, buttons));
   }, []);
@@ -311,12 +330,28 @@ export function AppView() {
 
   useEffect(() => {
     const app = new App({ name: 'TavernInAGY', version: '0.8.4' }, {}, { autoResize: false });
+    if (diagnostics) {
+      const reads = new Set(['story_app_bootstrap', 'story_app_get_card_frontend', 'story_app_get_turn_stat_data',
+        'story_app_get_worldbook', 'story_app_get_preset_prompt', 'story_app_get_earlier_turns']);
+      const call = app.callServerTool.bind(app);
+      const send = app.sendMessage.bind(app);
+      app.callServerTool = async (...args) => {
+        if (await diagnostics.ready && !reads.has(args[0].name)) {
+          return { isError: true, content: [{ type: 'text', text: '当前是只读预览，重开面板并点「载入酒馆」即可编辑。' }] };
+        }
+        return call(...args);
+      };
+      app.sendMessage = async (...args) => {
+        if (await diagnostics.ready) throw new Error('只读预览中无法发送消息');
+        return send(...args);
+      };
+    }
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
     const syncHost = () => {
       if (appRef.current !== app) return;
       const caps = app.getHostCapabilities();
-      setCanMessage(Boolean(caps && 'message' in caps));
+      setHostCanMessage(Boolean(caps?.message));
       const height = preferredPanelHeight(app.getHostContext());
       if (height === lastRequestedHeight) return;
       lastRequestedHeight = height;
@@ -325,7 +360,7 @@ export function AppView() {
       });
     };
 
-    app.ontoolresult = (result) => {
+    app.ontoolresult = async (result) => {
       const sc = result?.structuredContent as
         | (BootstrapData & { delta?: false })
         | {
@@ -337,6 +372,10 @@ export function AppView() {
           }
         | undefined;
       if (!sc) return;
+      if (diagnostics && !('panelPreview' in sc && sc.panelPreview)) {
+        await diagnostics.ready;
+        if (appRef.current !== app) return;
+      }
 
       if ('delta' in sc && sc.delta) {
         setData((prev) => {
@@ -345,13 +384,15 @@ export function AppView() {
             ? [
                 ...prev.storyTurns.filter((t) => t.turnId !== sc.committedTurn!.turnId),
                 sc.committedTurn,
-              ].slice(-200)
+              ]
             : prev.storyTurns;
           return {
             ...prev,
-            storyTurns: nextTurns,
+            storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
+            earlierFloorCount: prev.earlierFloorCount === undefined ? undefined : prev.earlierFloorCount + countStoryFloors(nextTurns.slice(0, -200)),
+            statBeforePreview: undefined,
             sessionState: sc.sessionState ?? prev.sessionState,
-            statData: sc.statData ?? prev.statData,
+            statData: sc.statData ?? prev.statBeforePreview ?? prev.statData,
             latestOptions: sc.latestOptions ?? prev.latestOptions,
           };
         });
@@ -432,7 +473,7 @@ export function AppView() {
     setEditingOpening(false);
     setEditingSummaryTurnId(null);
     setJumpingGreeting(false);
-    setExtraLoadedTurns(0);
+    setShowSavedOpening(false);
   }, [data?.config.activeCardId, data?.activeChatSlot]);
 
   // Keep composerTextRef synced and bridge native `input` events dispatched by preset option widgets
@@ -453,10 +494,17 @@ export function AppView() {
 
   // Reset pagination when switching active card or chat slot
   useEffect(() => {
-    setExtraLoadedTurns(0);
     setEditingOpening(false);
     setEditingTurnId(null);
-  }, [data?.config.activeCardId, data?.activeChatSlot]);
+  }, [data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit, diagnostics?.floorLimit]);
+
+  useLayoutEffect(() => {
+    historyRequest.current = null;
+    setExtraFloors(0);
+    setEarlierPage(null);
+    setLoadingEarlier(false);
+    return () => { historyRequest.current = null; };
+  }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit, diagnostics?.floorLimit]);
 
   // Auto-scroll to bottom when new turns arrive or user sends a message
   useEffect(() => {
@@ -519,7 +567,7 @@ export function AppView() {
     if (!app) return undefined;
     const caps = app.getHostCapabilities();
     if (caps) {
-      setCanMessage('message' in caps);
+      setHostCanMessage(Boolean(caps.message));
     }
     try {
       const res = await app.callServerTool({ name, arguments: args });
@@ -534,7 +582,13 @@ export function AppView() {
       }
       const sc = res?.structuredContent as BootstrapData | undefined;
       if (sc && sc.config) {
+        if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook_entries' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
+          worldbookCacheRef.current.clear();
+        }
         setData(sc);
+        if (name === 'story_app_bootstrap') {
+          setStatusMsg((prev) => (prev === '正在连接 TavernInAGY 本地引擎...' ? '正文与 MVU 状态已同步' : prev));
+        }
         if (sc.addedResourceOrigins?.length) {
           const added = sc.addedResourceOrigins;
           setNewOrigins(previous => [...new Set([...previous, ...added])]);
@@ -663,7 +717,8 @@ export function AppView() {
             role: 'user' as const,
             content: [{ type: 'text' as const, text: outboundText }],
           };
-      await app.sendMessage(payload);
+      const delivery = await app.sendMessage(payload);
+      if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
     } catch (err) {
       setPendingSend(null);
       composerTextRef.current = text;
@@ -672,6 +727,24 @@ export function AppView() {
     } finally {
       pendingUserTextRef.current = null;
       sendingRef.current = false;
+    }
+  }
+
+  async function prepareReplay(turn: StoryTurnItem | undefined) {
+    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
+    setRollingBack(true);
+    try {
+      const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
+      if (!ok) return;
+      const prompt = turn.userMessage ?? '';
+      composerTextRef.current = prompt;
+      setComposerText(prompt);
+      composerRef.current?.focus();
+      setStatusMsg(prompt.trim()
+        ? `已撤回第 #${turn.index} 楼并将原指令填回输入框，按 Enter 即可重发`
+        : `已撤回第 #${turn.index} 楼，请输入新指令`);
+    } finally {
+      setRollingBack(false);
     }
   }
 
@@ -809,12 +882,40 @@ export function AppView() {
     if (!data?.config.activePresetId) return null;
     return data.presets.find((p) => p.id === data.config.activePresetId) ?? null;
   }, [data]);
+  completionSettingsRef.current = activePreset?.samplingMeta ?? {};
 
-  const frontend = cardFrontend?.cardId === (activeCard?.id ?? '') &&
+  const loadedFrontend = cardFrontend?.cardId === (activeCard?.id ?? '') &&
     (!('presetId' in cardFrontend) || (cardFrontend.presetId ?? null) === (activePreset?.id ?? null))
     ? cardFrontend : null;
+  const listHelpers = diagnostics?.listHelpers;
+  useEffect(() => { listHelpers?.(loadedFrontend?.helperScripts ?? []); }, [listHelpers, loadedFrontend]);
+  const helperFilter = diagnostics?.helpers ?? 'all';
+  useLayoutEffect(() => {
+    setData(prev => prev?.statBeforePreview
+      ? { ...prev, statData: prev.statBeforePreview, statBeforePreview: undefined }
+      : prev);
+  }, [helperFilter]);
+  const frontend = useMemo(() => {
+    if (!loadedFrontend || helperFilter === 'all') return loadedFrontend;
+    const presetIds = new Set(activePreset?.helperScripts?.map(s => s.id ?? s.name));
+    return { ...loadedFrontend, helperScripts: loadedFrontend.helperScripts.filter(s => {
+      const id = s.id ?? s.name;
+      if (helperFilter === 'preset') return presetIds.has(id);
+      if (helperFilter === 'card') return !presetIds.has(id);
+      return helperFilter === 'one:' + id;
+    }) };
+  }, [loadedFrontend, helperFilter, activePreset?.helperScripts]);
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
+  const chatVariables = useMemo(() => createChatVariables(data?.chatVariables ?? {}, readOnly ? undefined : async (previous, variables) => {
+    const result = await appRef.current?.callServerTool({
+      name: 'story_app_set_chat_variables', arguments: { cardId: cardKey, chatSlot: slotKey, previous, variables },
+    });
+    if (!result?.structuredContent?.saved) throw new Error('聊天变量未保存，请刷新后重试');
+  }, error => setStatusMsg(String(error))), [cardKey, slotKey, readOnly, helperFilter]);
+  useLayoutEffect(() => {
+    if (data?.chatVariables) chatVariables.sync(data.chatVariables);
+  }, [data?.chatVariables, chatVariables]);
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
   // A new turn can notify scripts before the saved snapshots arrive. Keep the last two
   // observed assistant states available until their persisted versions have been read.
@@ -911,9 +1012,37 @@ export function AppView() {
     ];
   }, [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
     data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
+  function readWorldbookCached(name: string, format: 'native' | 'helper') {
+    const app = appRef.current;
+    if (!app) return Promise.reject(new Error('酒馆面板尚未连接'));
+    const cacheKey = `${cardKey}\0${format}\0${name}`;
+    const existing = worldbookCacheRef.current.get(cacheKey);
+    if (existing) {
+      return existing as Promise<Awaited<ReturnType<typeof readWorldbook>>>;
+    }
+    const pending = readWorldbook(app, name, cardKey, format).then(
+      (result) => {
+        if (!result) worldbookCacheRef.current.delete(cacheKey);
+        return result;
+      },
+      (err) => {
+        worldbookCacheRef.current.delete(cacheKey);
+        throw err;
+      },
+    );
+    worldbookCacheRef.current.set(cacheKey, pending);
+    return pending;
+  }
+  function invalidateWorldbookCache(name?: string) {
+    if (!name) {
+      worldbookCacheRef.current.clear();
+      return;
+    }
+    worldbookCacheRef.current.delete(`${cardKey}\0native\0${name}`);
+    worldbookCacheRef.current.delete(`${cardKey}\0helper\0${name}`);
+  }
   async function loadWorldInfo(name: string) {
-    if (!appRef.current) throw new Error('酒馆面板尚未连接');
-    const result = await readWorldbook(appRef.current, name, cardKey, 'native');
+    const result = await readWorldbookCached(name, 'native');
     if (!result) return null;
     revisions.set(name, result.revision);
     return result.value as NativeWorldInfo;
@@ -929,6 +1058,7 @@ export function AppView() {
     const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
     if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
     revisions.set(name, receipt.revision);
+    invalidateWorldbookCache(name);
     await reloadWorldInfoEditor(name);
   }
   async function reloadWorldInfoEditor(name: string) {
@@ -947,7 +1077,6 @@ export function AppView() {
   }
   const readContext = () => {
     const chatId = data?.activeChatSlot || 'default';
-    const statData = data?.statData ?? {};
     const name1 = data?.config.userName || 'User';
     const name2 = activeCard?.name || 'Character';
     const charData = {
@@ -973,8 +1102,16 @@ export function AppView() {
       chatCompletionSettings: activePreset?.samplingMeta ?? {},
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
       getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
-      chatMetadata: { variables: { ...statData, stat_data: statData } },
+      chatMetadata: { variables: chatVariables.read() },
+      replaceChatVariables: (value: Record<string, unknown>, scope: { cardId?: string; chatSlot: string }) => {
+        if (scope.cardId !== cardKey || scope.chatSlot !== slotKey) throw new Error('聊天存档已切换');
+        chatVariables.replace(value);
+      },
       eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
+      ToolManager: toolRegistry.ToolManager,
+      registerFunctionTool: toolRegistry.registerFunctionTool,
+      unregisterFunctionTool: toolRegistry.unregisterFunctionTool,
+      canPerformToolCalls: toolRegistry.canPerformToolCalls,
     };
   };
   const contextReader = useRef(readContext);
@@ -1003,7 +1140,16 @@ export function AppView() {
     setCardFrontend(null);
     setMvuSchemaCount(0);
     setScriptErrors([]);
-  }, [enabledHelperSig]);
+    toolRegistry.clear();
+  }, [enabledHelperSig, toolRegistry]);
+  useEffect(() => {
+    return () => {
+      toolRegistry.clear();
+    };
+  }, [enabledHelperSig, runtimeRevision, toolRegistry]);
+  useEffect(() => {
+    worldbookCacheRef.current.clear();
+  }, [cardKey]);
   useEffect(() => { setButtonOverrides(new Map()); }, [enabledHelperSig, data?.config.userName]);
 
   // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer
@@ -1050,9 +1196,16 @@ export function AppView() {
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
   const greetingIndex = activeCard?.activeGreetingIndex ?? 0;
+  const showSettlementPreview = useCallback<SandboxStatUpdate>((statData, origin) => {
+    setData(prev => {
+      if (!prev || !origin || prev.config.activeCardId !== origin.cardId ||
+          prev.activeChatSlot !== origin.chatSlot || prev.storyTurns.at(-1)?.turnId !== origin.turnId) return prev;
+      return { ...prev, statData, statBeforePreview: prev.statBeforePreview ?? prev.statData ?? {} };
+    });
+  }, []);
   const handleSilentStatUpdate = useCallback<SandboxStatUpdate>((statData, origin) => {
     const app = appRef.current;
-    if (!app) return;
+    if (!app || readOnly) return;
     const expected = { cardId: cardKey || 'default', chatSlot: slotKey, turnId: newestTurnId ?? null, greetingIndex };
     if (origin && ((origin.cardId !== undefined && origin.cardId !== expected.cardId) ||
         (origin.chatSlot !== undefined && origin.chatSlot !== expected.chatSlot) ||
@@ -1064,7 +1217,7 @@ export function AppView() {
     const version = ++statWriteVersion.current;
     statWriteQueue.current = statWriteQueue.current.then(async () => {
       const result = await app.callServerTool({
-        name: 'story_app_set_stat_data', arguments: { statData, expected, messageVariables: origin?.messageVariables },
+        name: 'story_app_set_stat_data', arguments: { statData, expected, messageVariables: origin?.messageVariables, receiptOnly: true },
       });
       if (result.isError) throw new Error(result.content?.find(item => item.type === 'text')?.text || '变量保存失败');
       const currentStat = result.structuredContent?.statData as Record<string, unknown> | undefined;
@@ -1079,14 +1232,13 @@ export function AppView() {
         return { ...prev, statData: currentStat };
       });
     }).catch(error => setStatusMsg(error instanceof Error ? error.message : '变量保存失败'));
-  }, [cardKey, slotKey, newestTurnId, greetingIndex, savedSnapshots]);
+  }, [cardKey, slotKey, newestTurnId, greetingIndex, savedSnapshots, readOnly]);
 
   const handleGetWorldbook = useCallback(
     async (bookName: string): Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }> => {
-      const app = appRef.current;
-      if (!app) return { found: false, entries: [] };
+      if (!appRef.current) return { found: false, entries: [] };
       try {
-        const book = await readWorldbook(app, bookName, cardKey, 'helper');
+        const book = await readWorldbookCached(bookName, 'helper');
         return { found: Boolean(book), entries: book?.value as SandboxWorldbookEntry[] ?? [] };
       } catch {
         return { found: false, entries: [] };
@@ -1097,13 +1249,14 @@ export function AppView() {
 
   const handleReplaceWorldbook = useCallback(
     async (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => {
+      invalidateWorldbookCache(bookName);
       if (await callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty })) {
         try { await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, bookName, entries); }
         catch (err) { handleScriptError('runtime', String(err)); }
       }
       // eslint-disable-next-line react-hooks/exhaustive-deps
     },
-    [eventSource],
+    [cardKey, eventSource],
   );
 
   const handleScriptError = useCallback((scriptName: string, message: string) => {
@@ -1164,12 +1317,43 @@ export function AppView() {
 
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const unknownTagMode = data.config.unknownTagMode ?? 'fold';
-  const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
-  const turnsPerPage = Math.max(1, Math.ceil(visibleFloorLimit / 2));
-  const allStoryTurns = data.storyTurns ?? [];
-  const shownTurnsCount = turnsPerPage + extraLoadedTurns;
-  const hiddenTurnsCount = Math.max(0, allStoryTurns.length - shownTurnsCount);
-  const visibleStoryTurns = hiddenTurnsCount > 0 ? allStoryTurns.slice(-shownTurnsCount) : allStoryTurns;
+  const visibleFloorLimit = Math.max(2, Math.min(200, diagnostics?.floorLimit ?? data.config.visibleFloorLimit ?? 10));
+  const currentTurns = data.storyTurns ?? [];
+  const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
+  const remainingOnServer = earlierPage?.earlierFloorCount ?? data.earlierFloorCount ?? 0;
+  const recent = splitTurnsByRecentFloors(allStoryTurns, visibleFloorLimit);
+  const budget = visibleFloorLimit + extraFloors;
+  const visible = extraFloors ? splitTurnsByRecentFloors(allStoryTurns, budget) : recent;
+  const hiddenFloors = Math.max(0, remainingOnServer + visible.totalFloors + (opening ? 1 : 0) - budget);
+  async function loadEarlierFloors() {
+    if (historyRequest.current) return;
+    const needed = budget + visibleFloorLimit - visible.totalFloors;
+    if (needed <= 0 || remainingOnServer === 0) {
+      setExtraFloors(n => n + visibleFloorLimit);
+      return;
+    }
+    const request = Symbol();
+    historyRequest.current = request;
+    setLoadingEarlier(true);
+    try {
+      const result = await appRef.current?.callServerTool({
+        name: 'story_app_get_earlier_turns',
+        arguments: { cardId: cardKey, chatSlot: slotKey, beforeTurnId: allStoryTurns[0].turnId, floorCount: Math.min(needed, 200) },
+      });
+      if (historyRequest.current !== request) return;
+      const page = result?.structuredContent as unknown as HistoryPage | undefined;
+      if (!page?.turns?.length) throw new Error('未能读取更早的楼层，请刷新后重试');
+      setEarlierPage({ turns: [...page.turns, ...(earlierPage?.turns ?? [])], earlierFloorCount: page.earlierFloorCount });
+      setExtraFloors(n => n + visibleFloorLimit);
+    } catch (error) {
+      if (historyRequest.current === request) setStatusMsg(String(error));
+    } finally {
+      if (historyRequest.current === request) {
+        historyRequest.current = null;
+        setLoadingEarlier(false);
+      }
+    }
+  }
   const uiScale = Math.max(80, Math.min(130, draftUiScale ?? data.config.uiScale ?? 100));
   const proseFontSize = Math.max(12, Math.min(22, draftFontSize ?? data.config.proseFontSize ?? 14));
   const proseLineHeight = Math.max(1.4, Math.min(2.2, draftLineHeight ?? data.config.proseLineHeight ?? 1.7));
@@ -1206,6 +1390,7 @@ export function AppView() {
         activeGreetingIndex={greetingIndex}
         storyTurns={data.storyTurns ?? []}
         onUpdateStatData={handleSilentStatUpdate}
+        onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
         onSchemaCountChange={setMvuSchemaCount}
@@ -1226,6 +1411,13 @@ export function AppView() {
           <span className="badge">{data.config.enabled ? 'RP 运行中' : '已暂停'}</span>
         </div>
         <div className="row" style={{ gap: 4 }}>
+          {readOnly && newestTurnId && frontend?.helperScripts.some(script => script.enabled) && (
+            <button className="btn btn-xs" disabled={!runtimeReady || Boolean(data.statBeforePreview)}
+              title="让当前助手用本楼数据结算一次，仅在此阅读器预览"
+              onClick={() => runtimeRef.current?.previewSettlement(newestTurnId)}>
+              {data.statBeforePreview ? '已预览本楼结算' : '预览本楼结算'}
+            </button>
+          )}
           <button
             className="btn btn-xs"
             onClick={() => callTool('story_app_bootstrap', {})}
@@ -1314,16 +1506,17 @@ export function AppView() {
               </div>
             )}
 
-            {hiddenTurnsCount > 0 && (
+            {hiddenFloors > 0 && (
               <button
                 className="load-more-floors-btn"
-                onClick={() => setExtraLoadedTurns((prev) => prev + turnsPerPage)}
+                disabled={loadingEarlier}
+                onClick={loadEarlierFloors}
               >
-                ↑ 点击加载更早的 {Math.min(visibleFloorLimit, hiddenTurnsCount * 2)} 楼（还有 {hiddenTurnsCount * 2} 楼未显示）
+                ↑ 点击加载更早的 {Math.min(visibleFloorLimit, hiddenFloors)} 楼（还有 {hiddenFloors} 楼未显示）
               </button>
             )}
 
-            {hiddenTurnsCount === 0 && activeCard && (activeCard.allGreetings?.[activeCard.activeGreetingIndex ?? 0] || activeCard.firstMessage) && (() => {
+            {hiddenFloors === 0 && activeCard && opening && (() => {
               const allGreetings = activeCard.allGreetings && activeCard.allGreetings.length > 0
                 ? activeCard.allGreetings
                 : [activeCard.firstMessage];
@@ -1392,6 +1585,8 @@ export function AppView() {
                       value={editingOpeningDraft}
                       onChange={(e) => setEditingOpeningDraft(e.target.value)}
                     />
+                  ) : diagnostics?.opening === false ? null : allStoryTurns.length > 0 && !showSavedOpening ? (
+                    <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
                   ) : (
                     <FloorRenderer
                       cardContext={floorCardContext}
@@ -1490,12 +1685,12 @@ export function AppView() {
               );
             })()}
 
-            {visibleStoryTurns.map((t, idx, arr) => {
+            {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
               const isEditing = editingTurnId === t.turnId;
               const depth = arr.length - 1 - idx;
               return (
                 <React.Fragment key={t.turnId}>
-                  {t.userMessage && (
+                  {includeUserFull && (
                     <div className="user-bubble">
                       <span className="muted">{data.config.userName || 'User'}：</span>
                       {t.userMessage}
@@ -1550,24 +1745,20 @@ export function AppView() {
                         <button
                           className="btn btn-xs"
                           onClick={async () => {
-                            await callTool('story_app_rollback_turn', {
+                            const ok = await callTool('story_app_rollback_turn', {
                               turnId: t.turnId,
                               inclusive: true,
                             });
-                            setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
+                            if (ok) setStatusMsg(`已保留至第 #${t.index} 楼（可点分支续写）`);
                           }}
                         >
                           保留至此
                         </button>
                         <button
                           className="btn btn-xs btn-danger"
-                          onClick={async () => {
-                            await callTool('story_app_rollback_turn', {
-                              turnId: t.turnId,
-                              inclusive: false,
-                            });
-                            setStatusMsg(`已删掉第 #${t.index} 楼（可点分支续写重 Roll）`);
-                          }}
+                          disabled={!canMessage || rollingBack || Boolean(pendingSend)}
+                          title={canMessage ? '撤回本楼及后续楼层，把本楼原指令填回输入框' : '在已绑定对话的可写酒馆中重发'}
+                          onClick={() => prepareReplay(t)}
                         >
                           重Roll
                         </button>
@@ -1580,7 +1771,7 @@ export function AppView() {
                         value={editingDraft}
                         onChange={(e) => setEditingDraft(e.target.value)}
                       />
-                    ) : (
+                    ) : diagnostics?.floors === false ? null : (
                       <StoryFloor
                         cardContext={floorCardContext}
                         turnId={t.turnId}
@@ -1594,7 +1785,7 @@ export function AppView() {
                         regexScripts={data.activeDisplayRegexScripts ?? []}
                         enableRegex={enableRegexBeautify}
                         proseBeautifierScripts={activeProseBeautifierScripts}
-                        allowSandboxIframe={depth < 10}
+                        allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
                         unknownTagMode={unknownTagMode}
                         memorySummary={t.memorySummary}
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
@@ -1668,7 +1859,8 @@ export function AppView() {
                       : data.config.statelessPerTurn
                         ? '无状态单轮模式：每句自动新开干净上下文全量重拼…（Enter 发送）'
                         : '在此直接输入你的行动或对话…（Enter 发送，Shift+Enter 换行）'
-                    : '左侧尚未建立对话：请先在左侧发送第一句，再重开本面板即可启用直聊'
+                    : readOnly ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
+                    : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
                 disabled={!canMessage}
@@ -1746,37 +1938,9 @@ export function AppView() {
                 <button
                   className="btn btn-xs"
                   style={{ whiteSpace: 'nowrap' }}
-                  disabled={rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
-                  onClick={async () => {
-                    if (rollingBack) return;
-                    const turns = data.storyTurns ?? [];
-                    const last = turns[turns.length - 1];
-                    if (!last) return;
-                    const promptToReplay = last.userMessage?.trim();
-                    setRollingBack(true);
-                    setStatusMsg(`正在撤回第 #${last.index} 楼...`);
-                    try {
-                      const ok = await callTool('story_app_rollback_turn', {
-                        turnId: last.turnId,
-                        inclusive: false,
-                      });
-                      if (!ok) return;
-                      if (promptToReplay) {
-                        composerTextRef.current = promptToReplay;
-                        setComposerText(promptToReplay);
-                        setStatusMsg(
-                          canMessage
-                            ? `已撤回第 #${last.index} 楼并将原指令填回输入框，按 Enter 即可重发`
-                            : `已撤回第 #${last.index} 楼（当前面板未绑定左侧对话，请在左侧发 /rp 重开面板后发送）`,
-                        );
-                      } else {
-                        setStatusMsg(`已撤回第 #${last.index} 楼，请在下方输入新指令`);
-                      }
-                    } finally {
-                      setRollingBack(false);
-                    }
-                  }}
-                  title="撤回最新一楼并将原指令填回输入框，方便微调后按 Enter 手动重发"
+                  disabled={!canMessage || rollingBack || Boolean(pendingSend) || (data.storyTurns?.length ?? 0) === 0}
+                  onClick={() => prepareReplay(data.storyTurns.at(-1))}
+                  title={canMessage ? '撤回最新一楼并将原指令填回输入框，按 Enter 重发' : '在已绑定对话的可写酒馆中重发'}
                 >
                   {rollingBack ? '撤回中...' : '↻ 重Roll本楼'}
                 </button>
@@ -3026,7 +3190,7 @@ export function AppView() {
                     style={{ width: 72 }}
                     min={2}
                     max={200}
-                    step={2}
+                    step={1}
                     value={visibleFloorLimitDraft}
                     onChange={(e) => setVisibleFloorLimitDraft(e.target.value)}
                     onBlur={() => {

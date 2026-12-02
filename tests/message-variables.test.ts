@@ -7,6 +7,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { describe, expect, it, vi } from 'vitest';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
+import { createChatVariables } from '../src/ui/chat-variables.js';
 import { buildSandboxedSrcDoc, type SandboxShimOptions } from '../src/ui/sandbox-shim.js';
 
 function runFrame(options: Partial<SandboxShimOptions>, chat?: object[]) {
@@ -21,13 +22,81 @@ function runFrame(options: Partial<SandboxShimOptions>, chat?: object[]) {
   const doc = buildSandboxedSrcDoc('', { widgetId: 'vars', charName: 'A', userName: 'U', statData: { hp: 20 }, ...options });
   vm.runInContext(doc.slice(doc.indexOf('<script>') + 8, doc.indexOf('</script>')), frame);
   const message = (message_id: number | 'latest') => frame.getVariables({ type: 'message', message_id });
-  const sync = (data: object) => events.dispatchEvent(Object.assign(new Event('message'), {
-    source: parent, data: { type: 'tavern:statSync', ...data },
+  const dispatch = (data: object) => events.dispatchEvent(Object.assign(new Event('message'), {
+    source: parent, data,
   }));
-  return { frame, message, sync, writes: () => posted.filter(m => m.type === 'tavern:updateStat'), posted };
+  const sync = (data: object) => dispatch({ type: 'tavern:statSync', ...data });
+  return { frame, message, sync, dispatch, writes: () => posted.filter(m => m.type === 'tavern:updateStat'), posted };
 }
 
 describe('floor and swipe variables', () => {
+  it('does not re-enter settlement when its listener records a chat-scoped value', () => {
+    const { frame, sync, writes } = runFrame({});
+    const chat = { type: 'chat' };
+    let calls = 0;
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, () => {
+      if (++calls < 3) frame.replaceVariables({ lastSettled: 1 }, chat);
+    });
+    sync({ statData: { hp: 21 }, latestTurn: { index: 1, narrative: 'Reply' }, lastMessageId: 1, turnCountChanged: true });
+    expect(calls).toBe(1);
+    expect(frame.getVariables(chat)).toEqual({ lastSettled: 1 });
+    expect(frame.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 21 });
+    expect(writes()).toHaveLength(0);
+  });
+
+  it('saves the state settled by listeners once, even on a new turn without variable commands', () => {
+    const { frame, sync, writes } = runFrame({ helperRuntime: true });
+    const ended = vi.fn(next => { next.stat_data.elapsed = 1; });
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, ended);
+    const latestTurn = { index: 1, turnId: 'next', narrative: 'Reply' };
+    sync({ latestTurn, statData: { hp: 20 }, lastMessageId: 1, turnCountChanged: true });
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(writes()).toMatchObject([{ statData: { hp: 20, elapsed: 1 }, scope: { turnId: 'next', messageVariables: true } }]);
+    sync({ latestTurn, statData: { hp: 20, elapsed: 1 }, lastMessageId: 1, turnCountChanged: false });
+    expect(ended).toHaveBeenCalledTimes(1);
+    expect(writes()).toHaveLength(1);
+  });
+
+  it('keeps chat reads synchronous while a save is in flight and coalesces later updates', async () => {
+    let release!: () => void;
+    const firstSave = new Promise<void>(resolve => { release = resolve; });
+    const persist = vi.fn().mockImplementationOnce(() => firstSave).mockResolvedValue(undefined);
+    const chat = createChatVariables({}, persist);
+    chat.replace({ turn: 1 });
+    chat.replace({ turn: 2 });
+    chat.replace({ turn: 3 });
+    chat.sync({});
+    expect(chat.read()).toEqual({ turn: 3 });
+    expect(persist.mock.calls).toEqual([[{}, { turn: 1 }]]);
+    release();
+    await firstSave;
+    expect(persist.mock.calls).toEqual([[{}, { turn: 1 }], [{ turn: 1 }, { turn: 3 }]]);
+  });
+
+  it('previews an old turn with its previous snapshot without writing its settlement to storage', async () => {
+    const { frame, dispatch, posted, writes } = runFrame({
+      helperRuntime: true, previewSettlement: true, chatSlot: 'default', cardId: 'fixture',
+      storyTurns: [{ index: 2, turnId: 'current', narrative: 'Second' }],
+    }, [
+      { is_user: false, variables: { 0: { stat_data: { hp: 13 } } } },
+      { is_user: true }, { is_user: false, variables: { 0: { stat_data: { hp: 20 } } } },
+    ]);
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, async (next: any, previous: any) => {
+      await Promise.resolve();
+      next.stat_data.hp = previous.stat_data.hp + 1;
+    });
+    dispatch({ type: 'tavern:previewSettlement', turnId: 'different' });
+    dispatch({ type: 'tavern:previewSettlement', turnId: 'current' });
+    await vi.waitFor(() => expect(posted.filter(msg => msg.type === 'tavern:settlementPreview')).toMatchObject([
+      { statData: { hp: 14 }, scope: { turnId: 'current', chatSlot: 'default' } },
+    ]));
+    expect(writes()).toHaveLength(0);
+    const preview = createChatVariables({ log: 0 });
+    preview.replace({ log: 1 });
+    preview.sync({ log: 0 });
+    expect(preview.read()).toEqual({ log: 0 });
+  });
+
   it('preloads saved values in bounded batches for the active slot and keeps missing values empty', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-message-vars-'));
     const client = new Client({ name: 'snapshot-reader', version: '1' });

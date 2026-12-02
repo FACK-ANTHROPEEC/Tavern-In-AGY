@@ -680,7 +680,7 @@ describe('MCP App compatibility through the registered tools and resource', () =
       postMessage: () => {},
       SillyTavern: { getContext: () => ({ eventSource: createContextEventSource() }) },
     };
-    function bootFrame(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = []) {
+    function bootFrame(scripts: Parameters<typeof buildHelperScriptsStageHtml>[0] = [], widgetHtml = '') {
       const winEvents = new EventTarget();
       const docEvents = new EventTarget();
       const doc = Object.assign(docEvents, {
@@ -699,7 +699,7 @@ describe('MCP App compatibility through the registered tools and resource', () =
         dispatchEvent: winEvents.dispatchEvent.bind(winEvents),
       });
       frame.window = frame;
-      const html = buildSandboxedSrcDoc(buildHelperScriptsStageHtml(scripts), {
+      const html = buildSandboxedSrcDoc(widgetHtml || buildHelperScriptsStageHtml(scripts), {
         widgetId: 'f', charName: 'Char', userName: 'User', statData: {}, storyTurns: [],
       });
       for (const [, js] of html.matchAll(/<script>([\s\S]*?)<\/script>/g)) {
@@ -717,6 +717,17 @@ describe('MCP App compatibility through the registered tools and resource', () =
     await expect(waitPromise).resolves.toEqual({ revision: 453, ok: true });
     expect(sharedParent.DSHStatic453).toEqual({ revision: 453, ok: true });
     expect(floorFrame.frame.DSHStatic453).toEqual({ revision: 453, ok: true });
+
+    const { frame: launcher } = bootFrame([], '<button onclick="parent.DSHStatus435.open(window)">Open</button>');
+    const base = { data: { region: ['A'] }, images: {} };
+    expect(floorFrame.frame.DSHLocalPacks).toBeUndefined();
+    expect(launcher.DSHLocalPacks.gallery(base)).toBe(base);
+    const packs = { gallery: vi.fn(() => ({ ...base, data: { region: ['A', 'B'] } })) };
+    sharedParent.DSHLocalPacks = packs;
+    expect(launcher.DSHLocalPacks.gallery(base).data.region).toEqual(['A', 'B']);
+    expect(packs.gallery).toHaveBeenCalledWith(base);
+    delete sharedParent.DSHLocalPacks;
+    expect(launcher.DSHLocalPacks.gallery(base)).toBe(base);
 
     // Cross-iframe jQuery: childDoc (loading -> DOMContentLoaded) & cross-realm Element node
     const childDocEvents = new EventTarget();

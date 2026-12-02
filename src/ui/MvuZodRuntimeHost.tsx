@@ -12,6 +12,7 @@ import {
 import type { CardFrontendPayload } from './TavernFrontendHost';
 
 export interface MvuZodRuntimeHandle {
+  previewSettlement: (turnId: string) => void;
   clickButton: (scriptId: string, buttonName: string) => void;
   prepareGeneration: (userText: string, generationType?: string) => Promise<ScriptInjectedPrompt[]>;
 }
@@ -30,6 +31,7 @@ interface MvuZodRuntimeHostProps {
   activeGreetingIndex?: number;
   storyTurns: Array<{ index: number; turnId?: string; userMessage?: string; narrative: string }>;
   onUpdateStatData: SandboxStatUpdate;
+  onSettlementPreview?: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSchemaCountChange?: (count: number) => void;
@@ -56,6 +58,7 @@ export function MvuZodRuntimeHost({
   activeGreetingIndex,
   storyTurns,
   onUpdateStatData,
+  onSettlementPreview,
   onGetWorldbook,
   onReplaceWorldbook,
   onSchemaCountChange,
@@ -67,6 +70,9 @@ export function MvuZodRuntimeHost({
   const pendingPreparesRef = useRef(new Map<string, { resolve: (prompts: ScriptInjectedPrompt[]) => void; timer: number }>());
   const prepareSeqRef = useRef(0);
   useImperativeHandle(ref, () => ({
+    previewSettlement(turnId) {
+      if (onSettlementPreview) iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:previewSettlement', turnId }, '*');
+    },
     clickButton(scriptId, buttonName) {
       iframeRef.current?.contentWindow?.postMessage({ type: 'tavern:scriptButtonClick', scriptId, buttonName }, '*');
     },
@@ -89,7 +95,7 @@ export function MvuZodRuntimeHost({
         }
       });
     },
-  }), []);
+  }), [onSettlementPreview]);
   const lastPushedJsonRef = useRef<string>('');
   const bakedStatJsonRef = useRef<string>('');
   const latestStatDataRef = useRef<Record<string, unknown>>(statData ?? {});
@@ -154,6 +160,8 @@ export function MvuZodRuntimeHost({
         onScriptButtonsSync?.(msg.scriptId, normalizeScriptButtons(msg.buttons));
       } else if (msg.type === 'tavern:schemaRegistered' && typeof msg.count === 'number') {
         onSchemaCountChange?.(msg.count);
+      } else if (msg.type === 'tavern:settlementPreview' && msg.statData && typeof msg.statData === 'object') {
+        onSettlementPreview?.(msg.statData, msg.scope);
       } else if (msg.type === 'tavern:updateStat' && msg.statData && typeof msg.statData === 'object') {
         const nextJson = JSON.stringify(msg.statData);
         if (msg.scope?.messageVariables || nextJson !== lastPushedJsonRef.current) {
@@ -199,7 +207,7 @@ export function MvuZodRuntimeHost({
       }
       pendingPreparesRef.current.clear();
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice]);
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current) return;
@@ -254,6 +262,7 @@ export function MvuZodRuntimeHost({
     const html = buildHelperScriptsStageHtml(enabledScripts);
     return buildSandboxedSrcDoc(html, {
       helperRuntime: true,
+      previewSettlement: Boolean(onSettlementPreview),
       widgetId,
       cardId: frontend.cardId,
       charName: frontend.cardName,

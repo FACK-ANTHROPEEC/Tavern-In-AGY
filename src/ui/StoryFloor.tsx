@@ -20,7 +20,7 @@ function HistoricalFloor({ turnId, loadSnapshot, ...floor }: StoryFloorProps) {
   const [snapshot, setSnapshot] = useState<Snapshot>();
   const [failed, setFailed] = useState(false);
   const request = useRef<{ attempt: number; promise: Promise<Snapshot | null> } | null>(null);
-  const initiallyCollapsed = floor.allowSandboxIframe === false && floor.depth >= 10;
+  const initiallyCollapsed = floor.allowSandboxIframe === false;
   const allowWidgets = floor.allowSandboxIframe !== false || (initiallyCollapsed && expanded);
   const activateWidgets = useCallback(() => {
     if (initiallyCollapsed) setExpanded(true);

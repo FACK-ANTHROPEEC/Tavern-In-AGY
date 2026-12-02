@@ -111,6 +111,7 @@ export interface SandboxShimOptions {
   /** Lightweight mode for per-floor prose beautifiers: omits full storyTurns/greetings serialization */
   liteProseMode?: boolean;
   helperRuntime?: boolean;
+  previewSettlement?: boolean;
 }
 
 export interface ParsedSlashAction {
@@ -200,20 +201,27 @@ function escapeHtmlBasic(s: string): string {
     .replace(/"/g, '&quot;');
 }
 
-function proseTextToStMesHtml(text: string): string {
-  const lines = String(text ?? '').split(/\r?\n/);
+export function proseTextToStMesHtml(text: string, separateLines = false): string {
+  // Code spans can contain literal HTML comments. Escape every input fragment before adding markup.
+  const formatText = (part: string) => escapeHtmlBasic(part)
+      .replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')
+      .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
+      .replace(/“[^”\n]+”|「[^」\n]+」|『[^』\n]+』/g, '<q>$&</q>');
+  let escaped = '';
+  let offset = 0;
+  for (const token of text.matchAll(/<!--[\s\S]*?-->|(?<!`)(`+)(?!`)([\s\S]*?)(?<!`)\1(?!`)/g)) {
+    escaped += formatText(text.slice(offset, token.index));
+    if (token[1]) escaped += '<code>' + escapeHtmlBasic(token[2].replace(/\r?\n/g, ' ')) + '</code>';
+    offset = token.index + token[0].length;
+  }
+  escaped += formatText(text.slice(offset));
+  const lines = escaped.split(/\r?\n/);
   const blocks: string[] = [];
   let para: string[] = [];
 
   const flushPara = () => {
     if (para.length === 0) return;
-    const joined = para
-      .map((line) =>
-        escapeHtmlBasic(line)
-          .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-          .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>'),
-      )
-      .join('<br>');
+    const joined = para.join('<br>');
     blocks.push(`<p>${joined}</p>`);
     para = [];
   };
@@ -229,7 +237,13 @@ function proseTextToStMesHtml(text: string): string {
       blocks.push('<hr>');
       continue;
     }
+    if (trimmed.startsWith('&gt;')) {
+      flushPara();
+      blocks.push('<blockquote class="story-quote">' + trimmed.replace(/^&gt;\s*/, '') + '</blockquote>');
+      continue;
+    }
     para.push(trimmed);
+    if (separateLines) flushPara();
   }
   flushPara();
   return blocks.join('\n');
@@ -255,6 +269,7 @@ export function buildProseBeautifierSrcDoc(
 #chat .mes_text { font-size: 14.5px; line-height: 1.85; color: #e5d9c3; word-break: break-word; }
 #chat .mes_text p { margin: 0 0 0.85em 0; }
 #chat .mes_text p:last-child { margin-bottom: 0; }
+#chat .mes_text q { quotes: none; color: #99c69b; }
 </style>
 <div id="chat">
   <div class="mes" mesid="${mesId}" is_user="false" ch_name="${safeChar}">
@@ -560,9 +575,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     return cur === undefined ? def : cur;
   }
+  function reservedKey(key){
+    return key === '__proto__' || key === 'constructor' || key === 'prototype';
+  }
   function setByPath(obj, path, val){
     if (obj == null || !path) return obj;
     const parts = Array.isArray(path) ? path : String(path).replace(/\\[(\\d+)\\]/g, '.$1').split('.').filter(Boolean);
+    if (parts.some(reservedKey)) return obj;
     let cur = obj;
     for (let i = 0; i < parts.length - 1; i++){
       const k = parts[i];
@@ -577,6 +596,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const src = arguments[i];
       if (!src || typeof src !== 'object') continue;
       Object.keys(src).forEach(function(k){
+        if (reservedKey(k)) return;
         if (src[k] && typeof src[k] === 'object' && !Array.isArray(src[k]) && target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])) {
           mergeDeep(target[k], src[k]);
         } else {
@@ -590,6 +610,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function unsetByPath(obj, path){
     if (obj == null || !path) return false;
     const parts = Array.isArray(path) ? path : String(path).replace(/\\[(\\d+)\\]/g, '.$1').split('.').filter(Boolean);
+    if (parts.some(reservedKey)) return false;
     let cur = obj;
     for (let i = 0; i < parts.length - 1; i++){
       if (cur == null || typeof cur !== 'object') return false;
@@ -797,6 +818,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function insertMissingDeep(target, src){
     if (!src || typeof src !== 'object') return target;
     Object.keys(src).forEach(function(k){
+      if (reservedKey(k)) return;
       if (!(k in target) || target[k] === undefined) {
         target[k] = cloneDeep(src[k]);
       } else if (src[k] && typeof src[k] === 'object' && !Array.isArray(src[k]) && target[k] && typeof target[k] === 'object' && !Array.isArray(target[k])) {
@@ -828,6 +850,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   function getVariables(option){
+    if (option?.type === 'chat') return cloneDeep(parentContext()?.chatMetadata?.variables ?? localChatVariables);
     if (option?.type === 'message') {
       const { row, fromHost } = resolveMessage(option.message_id);
       return row ? cloneDeep(messageVariables(row, fromHost)[row.swipe_id ?? 0] ?? {}) : {};
@@ -836,14 +859,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return Object.assign({ stat_data: snap }, snap);
   }
   function getAllVariables(){
-    return getVariables();
+    return Object.assign(getVariables({ type: 'chat' }), getVariables());
+  }
+  let localChatVariables = {};
+  function replaceChatVariables(next){
+    const host = parentContext();
+    if (host?.replaceChatVariables) host.replaceChatVariables(cloneDeep(next), statWriteScope());
+    else localChatVariables = cloneDeep(next);
   }
   function getVariable(path, def){
     const norm = normalizeVarPath(path);
     if (!norm) return cloneDeep(STAT);
     return getByPath(STAT, norm, def);
   }
-  function pushStatUpdate(nextStat, prevSnap = makeMvuSnapshot(STAT), option){
+  function pushStatUpdate(nextStat, prevSnap = makeMvuSnapshot(STAT), option, notifyMvu = true){
     const cleaned = cloneDeep(nextStat || {});
     if (cleaned && typeof cleaned === 'object' && Object.prototype.hasOwnProperty.call(cleaned, 'stat_data')) {
       delete cleaned.stat_data;
@@ -858,15 +887,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         scope: { ...statWriteScope(), messageVariables: option?.type === 'message' } }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
-    emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
+    if (notifyMvu) emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
   }
   function replaceVariables(next, option){
+    if (option?.type === 'chat') { replaceChatVariables(next); return; }
     requireWritableMessage(option);
     const unwrapped = (next && typeof next === 'object' && next.stat_data && typeof next.stat_data === 'object') ? next.stat_data : next;
     pushStatUpdate(unwrapped || {}, undefined, option);
     return getVariables();
   }
   function insertVariables(patch, option){
+    if (option?.type === 'chat') return updateVariablesWith(draft => insertMissingDeep(draft, patch), option);
     requireWritableMessage(option);
     const raw = (patch && typeof patch === 'object' && patch.stat_data && typeof patch.stat_data === 'object') ? patch.stat_data : (patch || {});
     const merged = insertMissingDeep(cloneDeep(STAT), raw);
@@ -875,6 +906,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function insertOrAssignVariables(patchOrPath, maybeVal, option){
     if (typeof patchOrPath !== 'string') option = maybeVal;
+    if (option?.type === 'chat') return updateVariablesWith(draft =>
+      typeof patchOrPath === 'string' ? setByPath(draft, patchOrPath, maybeVal) : mergeDeep(draft, patchOrPath), option);
     requireWritableMessage(option);
     if (typeof patchOrPath === 'string') {
       const norm = normalizeVarPath(patchOrPath);
@@ -893,6 +926,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return getVariables();
   }
   function deleteVariable(path, option){
+    if (option?.type === 'chat') {
+      const variables = getVariables(option);
+      const delete_occurred = unsetByPath(variables, path);
+      if (delete_occurred) replaceChatVariables(variables);
+      return { variables, delete_occurred };
+    }
     requireWritableMessage(option);
     const norm = normalizeVarPath(path);
     if (!norm) return { variables: getVariables(), delete_occurred: false };
@@ -902,6 +941,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return { variables: getVariables(), delete_occurred: occurred };
   }
   function updateVariablesWith(updater, option){
+    if (option?.type === 'chat') {
+      const draft = getVariables(option);
+      const before = JSON.stringify(draft), slot = chatId;
+      const finish = value => {
+        if (slot !== chatId || before !== JSON.stringify(getVariables(option))) throw new Error('Chat variables changed while updating');
+        const next = value ?? draft;
+        replaceChatVariables(next);
+        return next;
+      };
+      const result = updater(draft);
+      return result?.then ? Promise.resolve(result).then(finish) : finish(result);
+    }
     requireWritableMessage(option);
     const prevSnap = cloneDeep(STAT);
     const prevJson = JSON.stringify(prevSnap);
@@ -1407,12 +1458,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getCurrentChatId: () => chatId,
     get characters(){ return [getCharData()]; },
     get chat(){ return contextChat(); },
-    get chatMetadata(){ return { variables: getVariables() }; },
+    get chatMetadata(){ return { variables: getVariables({ type: 'chat' }) }; },
     getContext: function(){
       const host = parentContext();
       return {
         ...(host && { loadWorldInfo: host.loadWorldInfo, saveWorldInfo: host.saveWorldInfo, reloadWorldInfoEditor: host.reloadWorldInfoEditor,
-          chatCompletionSettings: host.chatCompletionSettings, getTokenCountAsync: host.getTokenCountAsync }),
+          chatCompletionSettings: host.chatCompletionSettings, getTokenCountAsync: host.getTokenCountAsync,
+          ToolManager: host.ToolManager, registerFunctionTool: host.registerFunctionTool,
+          unregisterFunctionTool: host.unregisterFunctionTool, canPerformToolCalls: host.canPerformToolCalls }),
         name1: USER,
         name2: CHAR,
         characterId: 0,
@@ -1424,7 +1477,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         eventSource, eventTypes, getRequestHeaders,
         characters: [getCharData()],
         chat: contextChat(),
-        chatMetadata: { variables: getVariables() },
+        chatMetadata: { variables: getVariables({ type: 'chat' }) },
       };
     },
   };
@@ -1560,6 +1613,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return window;
   }
   const sharedGlobalHost = getSharedGlobalHost();
+  if (${Boolean(!opts.liteProseMode && !opts.helperRuntime && rawHtml.includes('DSHStatus435'))} && sharedGlobalHost !== window) {
+    // The Daliang status page opens in a second iframe and looks for the pack API
+    // on its launcher. The pack helper publishes it on the app document.
+    const baseGallery = Object.freeze({ gallery: base => base });
+    Object.defineProperty(window, 'DSHLocalPacks', {
+      configurable: true,
+      get: () => sharedGlobalHost.DSHLocalPacks || baseGallery
+    });
+  }
   const sharedGlobals = sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map());
   const sharedPendingGlobals = sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map());
   const ownPublishedGlobals = new Set();
@@ -2062,6 +2124,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.addEventListener('message', function(evt){
     const msg = evt && evt.data;
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'tavern:previewSettlement') {
+      if (!${Boolean(opts.helperRuntime && opts.previewSettlement)} || evt.source !== window.parent ||
+          !writeTurnId || msg.turnId !== writeTurnId) return;
+      const scope = statWriteScope();
+      const snapshot = makeMvuSnapshot(STAT);
+      const previous = helperHostChat()?.slice(0, -1).findLast(row => !row.is_user && !row.is_system);
+      const before = previous?.variables?.[previous.swipe_id ?? 0]?.stat_data ?? STAT;
+      void eventEmitAndWait(MVU_EVENTS.VARIABLE_UPDATE_ENDED, snapshot, makeMvuSnapshot(before)).then(() => {
+        if (JSON.stringify(scope) !== JSON.stringify(statWriteScope())) return;
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:settlementPreview', scope, statData: snapshot.stat_data }, '*');
+      });
+      return;
+    }
     if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {
       if (evt.source !== window.parent && evt.source !== window) return;
       if (msg.type === 'tavern:apiProxyResponse') {
@@ -2169,6 +2244,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:chatChanged') {
+      localChatVariables = {};
       chatId = msg.chatId || 'default';
       eventEmit(tavern_events.CHAT_CHANGED, chatId);
       eventEmit(eventTypes.CHAT_CHANGED, chatId);
@@ -2246,7 +2322,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
       // The server parsed these commands before it stripped the update block from the narrative.
       const commands = isNewTurn ? msg.latestTurn?.mvuCommands : undefined;
-      if (statChanged || commands?.length) {
+      if (statChanged || commands?.length || isNewTurn) {
         const prevSnap = makeMvuSnapshot(STAT);
         STAT = cloneDeep(msg.statData);
         syncFloorVariables();
@@ -2263,7 +2339,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, { variables: incomingSnap, message_id: publicLastId, message_content: msg.latestTurn?.narrative || '' });
           if (!initializing) runRegisteredSchemas(STAT, true);
           const finalSnap = makeMvuSnapshot(STAT);
+          const beforeHandlers = JSON.stringify(STAT);
           emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, finalSnap, prevSnap);
+          if (${Boolean(opts.helperRuntime)} && isNewTurn && beforeHandlers === JSON.stringify(STAT) &&
+              beforeHandlers !== JSON.stringify(finalSnap.stat_data)) {
+            pushStatUpdate(finalSnap.stat_data, prevSnap, { type: 'message' }, false);
+          }
         }
         if (statChanged) eventEmit('VARIABLES_UPDATED', STAT);
       }

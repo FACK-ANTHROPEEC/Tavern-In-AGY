@@ -13,6 +13,7 @@ import {
   buildProseBeautifierSrcDoc,
   buildSandboxedSrcDoc,
   parseSlashCommandAction,
+  proseTextToStMesHtml,
   type SandboxWorldbookEntry,
   type SandboxWorldbookSnapshot,
   type SandboxShimOptions,
@@ -504,7 +505,8 @@ export function FloorRenderer({
               />
             );
           }
-          return renderProseText(seg.content, `txt-${idx}`);
+          if (!enableRegex) return renderProseText(seg.content, `txt-${idx}`);
+          return <div key={`txt-${idx}`} className="story-prose" dangerouslySetInnerHTML={{ __html: proseTextToStMesHtml(seg.content, true) }} />;
         }
         if (seg.kind === 'html') {
           return (

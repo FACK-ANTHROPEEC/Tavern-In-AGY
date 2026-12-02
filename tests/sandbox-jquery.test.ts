@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc } from '../src/ui/sandbox-shim';
+import { buildProseBeautifierSrcDoc, buildSandboxedSrcDoc, proseTextToStMesHtml } from '../src/ui/sandbox-shim';
 
 const require = createRequire(import.meta.url);
 const distribution = readFileSync(require.resolve('jquery/dist/jquery.min.js'), 'utf8');
@@ -45,5 +45,12 @@ describe('offline jQuery installation', () => {
     const srcDoc = buildProseBeautifierSrcDoc('Some prose', [], opts);
     expect(firstScript(srcDoc)).toContain(distribution);
     expect(srcDoc.indexOf(distribution)).toBeLessThan(srcDoc.indexOf('id="chat"'));
+  });
+
+  it('shows quoted speech and the formatted clock without printing its private HTML comment', () => {
+    const html = proseTextToStMesHtml('> **起：亥时** <!--wave-clock:1-->\n“到此。”\n<ordinary> & text', true);
+    expect(html).toBe('<blockquote class="story-quote"><strong>起：亥时</strong></blockquote>\n<p><q>“到此。”</q></p>\n<p>&lt;ordinary&gt; &amp; text</p>');
+    expect(proseTextToStMesHtml('``a`b\n<!--keep-->`` · <!--hide-->').trim())
+      .toBe('<p><code>a`b &lt;!--keep--&gt;</code> ·</p>');
   });
 });

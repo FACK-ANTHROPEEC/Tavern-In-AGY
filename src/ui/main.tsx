@@ -1,13 +1,13 @@
 import React from 'react';
 import { createRoot } from 'react-dom/client';
-import { AppView } from './App';
+import { DiagnosticReader } from './DiagnosticReader';
 import './styles.css';
 
 const rootEl = document.getElementById('root');
 if (rootEl) {
   createRoot(rootEl).render(
     <React.StrictMode>
-      <AppView />
+      <DiagnosticReader diagnosticOnly={import.meta.env.MODE === 'diagnostic'} />
     </React.StrictMode>,
   );
 }
