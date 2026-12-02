@@ -7,6 +7,7 @@ import {
   applyRegexScripts,
   closeDanglingCotTags,
   foldUnknownCustomTags,
+  splitFloorSegments,
 } from '../src/core/regex-engine.js';
 import { extractMemorySummary, stripMemorySummaryTags } from '../src/core/memory-engine.js';
 import { parseCharacterCardJson } from '../src/core/card-parser.js';
@@ -163,5 +164,44 @@ describe('Pipeline hardening (CoT closure, MVU/Memory span protection, SVG safet
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('closes a second unclosed CoT tag after an earlier closed one and ignores code spans', () => {
+    const multiCot = [
+      '<think>第一段已经正常闭合</think>',
+      '<report_nya>第二段忘了闭合',
+      '<game>正式剧情正文。</game>',
+    ].join('\n');
+    const healed = closeDanglingCotTags(multiCot);
+    expect(healed).toContain('</report_nya>\n<game>');
+
+    const codeOnly = [
+      '说明示例：`<think>` 标签不要乱用。',
+      '```xml',
+      '<think_nya>',
+      '```',
+      '<game>正文不受影响。</game>',
+    ].join('\n');
+    expect(closeDanglingCotTags(codeOnly)).toBe(codeOnly);
+  });
+
+  it('allows @keyframes inside scoped lightweight inline <style> while still isolating @media body selectors', () => {
+    const withKeyframes = [
+      '<style>.pulse{animation:p 1s infinite}@keyframes p{from{opacity:.5}to{opacity:1}}</style>',
+      '<div class="pulse">微光闪烁</div>',
+      '',
+      '后面紧跟正常的暖墨正文段落。',
+    ].join('\n');
+    const segs = splitFloorSegments(withKeyframes);
+    expect(segs.map((s) => s.kind)).toEqual(['html', 'text']);
+
+    const unsafeMedia = [
+      '<style>@media (max-width:600px){body{background:red}}</style>',
+      '<div class="pulse">危险样式</div>',
+      '',
+      '后面正文。',
+    ].join('\n');
+    const unsafeSegs = splitFloorSegments(unsafeMedia);
+    expect(unsafeSegs.some((s) => s.kind === 'widget')).toBe(true);
   });
 });

@@ -1,7 +1,7 @@
 import type { RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { findMvuBlocks } from './mvu-engine.js';
-import { findProtectedSpans, removeSpans } from './text-ranges.js';
+import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
 
 export interface RegexRunOptions {
   /** SillyTavern regex placement id (1 = User Input, 2 = AI Output, etc.) */
@@ -15,8 +15,8 @@ export interface RegexRunOptions {
   supplyMissingStatusPlaceholder?: boolean;
 }
 
-const DANGLING_COT_OPEN_RE =
-  /<((?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*)|cot|report_nya)(~?)(?:\s[^>]*)?>/i;
+const COT_TAG_TOKEN_RE =
+  /<(\/?)((?:[a-z0-9_-]*(?:think|thought|reason|scratchpad)[a-z0-9_-]*)|cot|report_nya)(~?)(?:\s[^>]*)?>/gi;
 const PROSE_BOUNDARY_RE =
   /<\/?(?:game|content|story|narrative|prose|response|text|main_text|body_text)(?:\s[^>]*)?>/i;
 
@@ -24,26 +24,48 @@ const PROSE_BOUNDARY_RE =
  * Closes a dangling top-level reasoning/CoT tag (e.g. unclosed `<think_nya>`) right before
  * a prose container boundary (`<game>`, `<content>`, `<text>`, etc.) so downstream MVU and
  * display-regex passes treat the reasoning section and narrative prose separately.
+ * Properly ignores CoT/prose tag mentions inside fenced or inline code and handles replies
+ * where an earlier CoT block closed normally before a subsequent unclosed CoT tag.
  */
 export function closeDanglingCotTags(input: string): string {
   if (!input) return input;
-  const open = DANGLING_COT_OPEN_RE.exec(input);
-  if (!open) return input;
 
-  const tagName = open[1];
-  const suffix = open[2] ?? '';
-  const bodyStart = open.index + open[0].length;
-  const tail = input.slice(bodyStart);
+  const protectedSpans = findProtectedSpans(input, {
+    fencedCode: true,
+    inlineCode: true,
+  });
+  const scannable = blankSpans(input, protectedSpans);
 
-  if (new RegExp(`<\\/${tagName}~?>`, 'i').test(tail)) {
-    return input;
+  const openStack: Array<{ tagName: string; suffix: string; bodyStart: number }> = [];
+  COT_TAG_TOKEN_RE.lastIndex = 0;
+  let m: RegExpExecArray | null;
+  while ((m = COT_TAG_TOKEN_RE.exec(scannable)) !== null) {
+    const isClose = Boolean(m[1]);
+    const tagName = m[2];
+    const suffix = m[3] ?? '';
+    if (!isClose) {
+      if (/\/>\s*$/.test(m[0])) continue;
+      openStack.push({ tagName, suffix, bodyStart: m.index + m[0].length });
+      continue;
+    }
+    const closeKey = `${tagName.toLowerCase()}${suffix}`;
+    for (let i = openStack.length - 1; i >= 0; i--) {
+      const candidate = openStack[i];
+      if (`${candidate.tagName.toLowerCase()}${candidate.suffix}` === closeKey) {
+        openStack.splice(i, 1);
+        break;
+      }
+    }
   }
 
+  if (openStack.length === 0) return input;
+  const dangling = openStack[0];
+  const tail = scannable.slice(dangling.bodyStart);
   const boundary = PROSE_BOUNDARY_RE.exec(tail);
   if (!boundary) return input;
 
-  const splitPos = bodyStart + boundary.index;
-  return `${input.slice(0, splitPos)}\n</${tagName}${suffix}>\n${input.slice(splitPos)}`;
+  const splitPos = dangling.bodyStart + boundary.index;
+  return `${input.slice(0, splitPos)}\n</${dangling.tagName}${dangling.suffix}>\n${input.slice(splitPos)}`;
 }
 
 export type FloorSegment =
@@ -390,6 +412,78 @@ export function sanitizeStaticHtml(html: string): string {
     .replace(/javascript:/gi, '');
 }
 
+function stripAtRulesForSelectorCheck(css: string): string {
+  const out: string[] = [];
+  let i = 0;
+  let quote: string | null = null;
+  while (i < css.length) {
+    const ch = css[i];
+    if (quote) {
+      out.push(ch);
+      if (ch === '\\' && i + 1 < css.length) {
+        out.push(css[++i]);
+      } else if (ch === quote) {
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+    if (ch === '@') {
+      const rest = css.slice(i);
+      const atMatch = rest.match(/^@([a-zA-Z-]+)[^{;]*(\{|;)/);
+      if (atMatch) {
+        const atName = atMatch[1].toLowerCase();
+        const openIdx = i + atMatch[0].length - 1;
+        if (atMatch[2] === ';') {
+          out.push(css.slice(i, openIdx + 1));
+          i = openIdx + 1;
+          continue;
+        }
+        let depth = 1;
+        let j = openIdx + 1;
+        let innerQuote: string | null = null;
+        while (j < css.length && depth > 0) {
+          const c = css[j];
+          if (innerQuote) {
+            if (c === '\\') j += 1;
+            else if (c === innerQuote) innerQuote = null;
+          } else if (c === '"' || c === "'") {
+            innerQuote = c;
+          } else if (c === '{') {
+            depth += 1;
+          } else if (c === '}') {
+            depth -= 1;
+          }
+          j += 1;
+        }
+        const blockInner = css.slice(openIdx + 1, depth === 0 ? j - 1 : j);
+        if (
+          atName === 'keyframes' ||
+          atName === '-webkit-keyframes' ||
+          atName === '-moz-keyframes' ||
+          atName === 'font-face' ||
+          atName === 'page'
+        ) {
+          i = j;
+          continue;
+        }
+        out.push(stripAtRulesForSelectorCheck(blockInner));
+        i = j;
+        continue;
+      }
+    }
+    out.push(ch);
+    i += 1;
+  }
+  return out.join('');
+}
+
 /**
  * Returns true when an HTML fragment only contains tiny, scoped, script-free `<style>` tags
  * (e.g. inline dialogue decorators like `<style>.hhz-dialogue q{...}</style><div class="hhz-dialogue">...</div>`)
@@ -412,7 +506,7 @@ function isLightweightInlineStyleOnly(html: string): boolean {
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
     if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
     // Reject global page-level or bare element selectors that could leak into the host reader UI
-    const strippedCss = inner.replace(/\/\*[\s\S]*?\*\//g, '');
+    const strippedCss = stripAtRulesForSelectorCheck(inner.replace(/\/\*[\s\S]*?\*\//g, ''));
     const selectorRe = /(?:^|\})\s*([^{}@]+)\{/g;
     let selMatch: RegExpExecArray | null;
     while ((selMatch = selectorRe.exec(strippedCss)) !== null) {

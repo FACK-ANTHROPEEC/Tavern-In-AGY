@@ -13,6 +13,7 @@ import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { nativeWorldInfo, applyNativeWorldInfo, worldInfoRevision } from '../core/world-info.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
+import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
   applyMvuUpdates,
@@ -1801,6 +1802,82 @@ server.registerTool(
     syncSessionToStoryKey(next, storyKey);
     return {
       content: [{ type: 'text', text: `created new playthrough slot ${slotId}` }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_import_chat_history',
+  {
+    title: 'Import SillyTavern Chat History',
+    description:
+      'Import a SillyTavern .jsonl chat export into the active character card (reuses current empty slot or creates a new playthrough slot so existing chats are never overwritten).',
+    inputSchema: {
+      filename: z.string(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      cardId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ filename, jsonText, uploadId, cardId }) => {
+    const config = storage.getConfig();
+    const targetCardId = cardId || config.activeCardId;
+    if (!targetCardId) {
+      throw new Error('No active character card. Please select or import a character card first.');
+    }
+    const card = storage.getCard(targetCardId);
+    if (!card) {
+      throw new Error(`Card not found: ${targetCardId}`);
+    }
+    const rawText = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+    if (!rawText) {
+      throw new Error('Missing chat history payload (expected jsonText or uploadId).');
+    }
+
+    const greetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+    const parsed = parseSillyTavernChatJsonl(rawText, { greetings });
+
+    const currentSlotId = config.activeChatSlots?.[targetCardId] || 'default';
+    const currentStoryKey = resolveStoryKey(targetCardId, currentSlotId);
+    const currentCount = storyLog.countTurns(currentStoryKey);
+
+    let slotId = currentSlotId;
+    let storyKey = currentStoryKey;
+    if (currentCount > 0) {
+      const created = storyLog.createSlot(targetCardId);
+      slotId = created.slotId;
+      storyKey = created.storyKey;
+    }
+
+    storyLog.replaceTurns(storyKey, parsed.turns);
+
+    const nextPatch: Partial<TavernConfig> = {
+      activeCardId: targetCardId,
+      activeChatSlots: {
+        ...(config.activeChatSlots ?? {}),
+        [targetCardId]: slotId,
+      },
+    };
+    if (parsed.greetingIndex !== undefined) {
+      nextPatch.activeGreetingIndices = {
+        ...(config.activeGreetingIndices ?? {}),
+        [storyKey]: parsed.greetingIndex,
+      };
+    }
+
+    const nextConfig = storage.saveConfig(nextPatch);
+    syncSessionToStoryKey(nextConfig, storyKey);
+
+    const summaryBits = [
+      `Imported ${parsed.turns.length} turns from ${filename}`,
+      parsed.greetingIndex !== undefined ? `greeting #${parsed.greetingIndex}` : null,
+      parsed.statDataTurnCount > 0 ? `${parsed.statDataTurnCount} MVU snapshots` : null,
+    ].filter(Boolean);
+
+    return {
+      content: [{ type: 'text', text: summaryBits.join(' · ') }],
       structuredContent: buildBootstrapPayload(),
     };
   },

@@ -486,6 +486,12 @@ export class StoryLogStore {
     return [...header, ...selectedBlocks].join('\n');
   }
 
+  replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
+    const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
+    this.rewrite(storyKey, normalized);
+    return normalized;
+  }
+
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
     this.replaceLogFile(this.filePath(storyKey), body);
