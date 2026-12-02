@@ -201,9 +201,16 @@ describe('Frontend & beautifier rendering compatibility fixes', () => {
     vm.runInContext(shimJs, sandbox);
 
     const TH = fakeWindow.TavernHelper as Record<string, any>;
-    expect(TH.formatAsTavernRegexedString('<status>OK</status>', 2)).toBe('<div class="hud">OK (Shizi)</div>');
-    // Non-matching placement should leave text untouched
-    expect(TH.formatAsTavernRegexedString('<status>OK</status>', 1)).toBe('<status>OK</status>');
+    const rp = fakeWindow.regex_placement as Record<string, number>;
+    expect(rp.USER_INPUT).toBe(1);
+    expect(rp.AI_OUTPUT).toBe(2);
+    expect(TH.formatAsTavernRegexedString('<status>OK</status>', rp.AI_OUTPUT)).toBe('<div class="hud">OK (Shizi)</div>');
+    expect(TH.formatAsTavernRegexedString('<status>OK</status>', 'ai_output', 'display')).toBe('<div class="hud">OK (Shizi)</div>');
+    // String & numeric non-matching placements should leave text untouched
+    expect(TH.formatAsTavernRegexedString('<status>OK</status>', rp.USER_INPUT)).toBe('<status>OK</status>');
+    expect(TH.formatAsTavernRegexedString('<status>OK</status>', 'user_input')).toBe('<status>OK</status>');
+    // Prompt view should skip markdownOnly display regex
+    expect(TH.formatAsTavernRegexedString('<status>OK</status>', 'ai_output', 'prompt')).toBe('<status>OK</status>');
 
     // Trigger height measurement for fixed/100vh-only frontend -> constant 520px (no collapse, no feedback loop)
     for (const fn of loadListeners) fn();

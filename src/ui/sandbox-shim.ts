@@ -400,14 +400,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
   const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
   const REGEX_SCRIPTS = ${safeJsonForInlineScript(
-    opts.liteProseMode
-      ? []
-      : (opts.regexScripts ?? []).map((r) => ({
-          findRegex: r.findRegex,
-          replaceString: r.replaceString,
-          disabled: Boolean(r.disabled),
-          placement: Array.isArray(r.placement) ? r.placement : [],
-          trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
+    (opts.regexScripts ?? []).map((r) => ({
+      findRegex: r.findRegex,
+      replaceString: r.replaceString,
+      disabled: Boolean(r.disabled),
+      placement: Array.isArray(r.placement) ? r.placement : [],
+      trimStrings: Array.isArray(r.trimStrings) ? r.trimStrings : [],
           markdownOnly: Boolean(r.markdownOnly),
           promptOnly: Boolean(r.promptOnly),
           minDepth: typeof r.minDepth === 'number' ? r.minDepth : null,
@@ -997,12 +995,35 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return null;
     }
   }
-  function formatAsTavernRegexedString(str, placement, option){
+  const regex_placement = {
+    MD_DISPLAY: 0,
+    USER_INPUT: 1,
+    AI_OUTPUT: 2,
+    SLASH_COMMAND: 3,
+    WORLD_INFO: 5,
+    REASONING: 6,
+  };
+  function resolveRegexPlacement(placement){
+    if (typeof placement === 'number' && !Number.isNaN(placement)) return placement;
+    if (typeof placement === 'string') {
+      const k = placement.trim().toUpperCase();
+      if (Object.prototype.hasOwnProperty.call(regex_placement, k)) return regex_placement[k];
+      const num = Number(k);
+      if (!Number.isNaN(num)) return num;
+    }
+    return regex_placement.AI_OUTPUT;
+  }
+  function formatAsTavernRegexedString(str, placement, viewOrOption, maybeOption){
     let out = String(str ?? '');
     if (!out || !Array.isArray(REGEX_SCRIPTS) || REGEX_SCRIPTS.length === 0) return out;
-    const targetPlacement = typeof placement === 'number' ? placement : 2;
-    const isPrompt = Boolean(option && typeof option === 'object' && option.is_prompt);
-    const depth = (option && typeof option === 'object' && typeof option.depth === 'number') ? option.depth : 0;
+    const targetPlacement = resolveRegexPlacement(placement);
+    const option = (typeof viewOrOption === 'object' && viewOrOption !== null)
+      ? viewOrOption
+      : (typeof maybeOption === 'object' && maybeOption !== null ? maybeOption : {});
+    const isPrompt = typeof viewOrOption === 'string'
+      ? viewOrOption.trim().toLowerCase() === 'prompt'
+      : Boolean(option.is_prompt);
+    const depth = typeof option.depth === 'number' ? option.depth : 0;
     for (let i = 0; i < REGEX_SCRIPTS.length; i++){
       const sc = REGEX_SCRIPTS[i];
       if (!sc || sc.disabled || !sc.findRegex) continue;
@@ -1274,13 +1295,21 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     setLorebookEntries: replaceWorldbook,
     createLorebookEntries: createWorldbookEntries,
     deleteLorebookEntries: deleteWorldbookEntries,
-    registerVariableSchema: function(schema){ return registerMvuSchema(schema); },
+    registerVariableSchema: registerVariableSchemaUiOnly,
     getScriptId,
     getScriptName,
     getIframeName,
     getCurrentCharacterName,
     getCharData,
   };
+  // ST exposes chat-level variables through chatMetadata.variables. Cards read/write this as a
+  // shared persistent store (insertOrAssignVariables with type 'chat' on the write path).
+  // Merge the isolated chat scope ON TOP of the message/stat_data view so:
+  //   - keys written via type:'chat' are readable here (the path real cards use)
+  //   - legacy scripts still reading .stat_data / top-level MVU keys keep working
+  function buildChatMetadataSnapshot(){
+    return { variables: Object.assign({}, getVariables(), cloneDeep(SCOPED_VARS.chat)) };
+  }
   const SillyTavern = {
     name1: USER,
     name2: CHAR,
@@ -1292,7 +1321,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getCurrentChatId: function(){ return 'default'; },
     get characters(){ return [getCharData()]; },
     get chat(){ return CHAT; },
-    get chatMetadata(){ return { variables: getVariables() }; },
+    get chatMetadata(){ return buildChatMetadataSnapshot(); },
     getContext: function(){
       return {
         name1: USER,
@@ -1305,7 +1334,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         getCurrentChatId: function(){ return 'default'; },
         characters: [getCharData()],
         chat: CHAT,
-        chatMetadata: { variables: getVariables() },
+        chatMetadata: buildChatMetadataSnapshot(),
       };
     },
   };
@@ -1388,6 +1417,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         emitMvuEvent(MVU_EVENTS.VARIABLE_INITIALIZED, makeMvuSnapshot(STAT), CURRENT_ID);
       }
     }
+    return true;
+  }
+
+  // SillyTavern's registerVariableSchema(schema, {type}) only feeds the variable-manager
+  // panel's JSON editor; it never takes part in runtime variable updates. Forwarding it to
+  // registerMvuSchema used to push a { stat_data: ... }-shaped schema into REGISTERED_SCHEMAS,
+  // where a successful safeParse would replace STAT with a zod-stripped clone. Keep it an
+  // explicit no-op instead (registerMvuSchema remains the only runtime schema entry point).
+  function registerVariableSchemaUiOnly(schema, option){
+    try {
+      console.debug('[TavernInAGY] registerVariableSchema is UI-only in SillyTavern; ignored at runtime.',
+        option && typeof option === 'object' && option.type ? '(type=' + option.type + ')' : '');
+    } catch(e){}
     return true;
   }
 
@@ -1776,11 +1818,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.SillyTavern = SillyTavern;
   window.Mvu = Mvu;
   window.registerMvuSchema = registerMvuSchema;
-  window.registerVariableSchema = registerMvuSchema;
+  window.registerVariableSchema = registerVariableSchemaUiOnly;
   window.waitGlobalInitialized = waitGlobalInitialized;
   window.errorCatched = errorCatched;
   window.tavern_events = tavern_events;
   window.iframe_events = iframe_events;
+  window.regex_placement = regex_placement;
+  TavernHelper.regex_placement = regex_placement;
   window.jQuery = jQueryShim;
   window.$ = jQueryShim;
 

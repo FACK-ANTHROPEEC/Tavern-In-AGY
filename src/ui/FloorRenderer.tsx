@@ -280,6 +280,7 @@ function SandboxedProseBlock({
   storyTurns,
   greetings,
   activeGreetingIndex,
+  regexScripts,
   onSendMessage,
   onSetInput,
   onUpdateStatData,
@@ -296,6 +297,7 @@ function SandboxedProseBlock({
   storyTurns?: Array<{ index: number; userMessage?: string; narrative: string; statData?: Record<string, unknown> }>;
   greetings?: string[];
   activeGreetingIndex?: number;
+  regexScripts?: RegexScript[];
   onSendMessage: (text: string) => void;
   onSetInput?: (text: string) => void;
   onUpdateStatData?: (nextStatData: Record<string, unknown>) => void;
@@ -359,6 +361,7 @@ function SandboxedProseBlock({
         greetings,
         activeGreetingIndex,
         storyTurns,
+        regexScripts,
       }),
     // eslint-disable-next-line react-hooks/exhaustive-deps
     [proseText, scriptsKey, widgetId, charName, userName, messageId, rawNarrative, greetings?.length, activeGreetingIndex],
@@ -474,6 +477,7 @@ export function FloorRenderer({
                 storyTurns={storyTurns}
                 greetings={greetings}
                 activeGreetingIndex={activeGreetingIndex}
+                regexScripts={regexScripts}
                 onSendMessage={onSendMessage}
                 onSetInput={onSetInput}
                 onUpdateStatData={onUpdateStatData}
