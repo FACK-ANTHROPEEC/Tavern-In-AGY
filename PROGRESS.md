@@ -2,8 +2,13 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：`main` 位于 **v0.8.5**（`2d5bbd1`），`dev` 已合并社区 PR #8（融合可选外部副模型 API 转发、楼层分页与按需历史 `statData` 拉取、面板高度协商、世界书运行期写回、重发与脚本临时提示词注入，保留 v0.8.5 的 6 层作用域变量隔离与 `UiErrorBoundary` 并清理了私人维护日志与诊断壳）；全量 23 套件 / 192 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.6** 已发布（`dev` 与 `main` 同步，含社区 PR #8 融合、`scopedVariables` 单一数据源重构、子智能体不再内联渲染前端、温和思考块控长提示、导出安全扩展名白名单）；全量 23 套件 / 192 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
+  - **v0.8.6 收尾与安全加固**：
+    - 统一 `chat` 作用域变量至 `scopedVariables` 单一数据源（移除冗余 `chat-variables/*.json` 双写与死 CSS，保留删除槽位自动清理）；
+    - 移除 `story_commit_turn` 的 `_meta.ui`，彻底消除导演模式子智能体冗余渲染完整前端的开销；
+    - `prompt-assembler.ts` 与 `story-writer.md` 加入温和提示（不在思考块里预写正文，正文直接在 `story_commit_turn.narrative` 一次性落笔）；
+    - `story_app_save_export` 增加安全扩展名白名单（阻断 `.bat/.exe/.lnk/.ps1/.html` 等危险文件落盘），并补齐单测。
   - **社区 PR #8 融合合入 `dev`**：
     - 解决 9 个核心文件冲突并统一变量同步架构（保留 `v0.8.5` 6 层 `scopedVariables` 隔离/热同步 + 融合历史楼层 MVU 写保护、`story_app_get_earlier_turns` 分页、`story_app_get_turn_stat_data` 按需拉取、`story_app_proxy_chat_api` 可选外部副模型 API 转发、`story_app_save_worldinfo` / `story_app_save_export`、`panel-height.ts`、`st-context.ts` 与 `stagedScriptPrompts`）；
     - 移除私人 `docs/maintenance/*` 日志与 `DiagnosticReader.tsx` / `build:diagnostic`，保留 `UiErrorBoundary` 干净入口。

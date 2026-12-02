@@ -372,7 +372,7 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.8.5' }, {}, { autoResize: false });
+    const app = new App({ name: 'TavernInAGY', version: '0.8.6' }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
     const syncHost = () => {

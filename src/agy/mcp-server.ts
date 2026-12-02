@@ -473,7 +473,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
 export const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.5',
+  version: '0.8.6',
 });
 
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
@@ -584,9 +584,6 @@ server.registerTool(
           ]),
         )
         .nullish(),
-    },
-    _meta: {
-      ui: { resourceUri: APP_URI },
     },
   },
   async (args) => {
@@ -1071,6 +1068,22 @@ export function resolveExportDir(storageRoot = storage.rootDir): string {
 }
 
 const MAX_EXPORT_BYTES = 20 * 1024 * 1024;
+const ALLOWED_EXPORT_EXTENSIONS = new Set([
+  '.json',
+  '.txt',
+  '.md',
+  '.csv',
+  '.yaml',
+  '.yml',
+  '.log',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.pdf',
+  '.zip',
+]);
 
 server.registerTool(
   'story_app_save_export',
@@ -1088,6 +1101,18 @@ server.registerTool(
   },
   async ({ filename, content, encoding }) => {
     const safeName = sanitizeExportFilename(filename);
+    const ext = path.extname(safeName).toLowerCase();
+    if (!ALLOWED_EXPORT_EXTENSIONS.has(ext)) {
+      return {
+        isError: true,
+        content: [
+          {
+            type: 'text',
+            text: `拒绝导出不安全或不支持的文件类型 (${ext || '无扩展名'})，仅允许导出 ${[...ALLOWED_EXPORT_EXTENSIONS].join(', ')}`,
+          },
+        ],
+      };
+    }
     const buf = encoding === 'base64' ? Buffer.from(content, 'base64') : Buffer.from(content, 'utf8');
     if (buf.byteLength > MAX_EXPORT_BYTES) {
       return {

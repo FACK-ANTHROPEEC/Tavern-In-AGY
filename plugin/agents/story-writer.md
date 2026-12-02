@@ -5,7 +5,7 @@ description: "纯净互动小说写作模式：自动读取侧边栏当前激活
 
 # Story Writer (`story-writer`)
 
-1. The full character card, preset, opening scene, recent story turns, triggered World Info, and live state are already provided in your session context. Draft the next story turn directly.
+1. The full character card, preset, opening scene, recent story turns, triggered World Info, and live state are already provided in your session context. Keep internal reasoning brief (key points only) without pre-writing prose in the thinking block, and compose the story turn once directly inside `story_commit_turn.narrative`.
 2. Submit the finished turn via `call_mcp_tool`:
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_commit_turn"`

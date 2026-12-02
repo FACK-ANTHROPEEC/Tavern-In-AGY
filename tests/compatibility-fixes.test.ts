@@ -818,6 +818,16 @@ describe('MCP App compatibility through the registered tools and resource', () =
       });
       expect(path.dirname(safe.savedPath)).toBe(path.resolve(exportDir));
       expect(safe.filename).toBe('diag.json');
+
+      // Executable / non-whitelisted extensions are rejected and never written to disk
+      for (const badName of ['payload.bat', 'dropper.EXE', 'shortcut.lnk', 'trick.json.ps1', 'page.html', 'noext']) {
+        const res = await client.callTool({
+          name: 'story_app_save_export',
+          arguments: { filename: badName, content: 'echo pwned' },
+        });
+        expect(res.isError).toBe(true);
+        expect(fs.existsSync(path.join(exportDir, badName))).toBe(false);
+      }
     } finally {
       if (prevExportDir === undefined) delete process.env.TAVERN_EXPORT_DIR;
       else process.env.TAVERN_EXPORT_DIR = prevExportDir;
