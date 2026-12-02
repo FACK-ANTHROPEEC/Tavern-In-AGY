@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { buildChatRows, type ChatRowSourceTurn } from '../src/ui/App.js';
+import { buildChatRows, type ChatRowSourceTurn } from '../src/ui/chat-rows.js';
 
 const emptyMap = () => new Map<string, Record<string, unknown> | null>();
 
