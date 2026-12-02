@@ -476,8 +476,32 @@ export const server = new McpServer({
   version: '0.8.6',
 });
 
+// Static allowlist of trusted read-only public CDNs for CSP `connectDomains`.
+// Intentionally excludes dynamically scanned card origins so untrusted cards cannot exfiltrate
+// story/state data via `fetch()`/`XHR` to arbitrary external endpoints, while still allowing
+// mainstream cards to fetch JSON manifests, fonts, or ESM/WASM modules from public CDNs.
+export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
+  'https://raw.githubusercontent.com',
+  'https://objects.githubusercontent.com',
+  'https://cdnjs.cloudflare.com',
+  'https://cdn.jsdelivr.net',
+  'https://testingcf.jsdelivr.net',
+  'https://fastly.jsdelivr.net',
+  'https://gcore.jsdelivr.net',
+  'https://unpkg.com',
+  'https://esm.sh',
+  'https://cdn.bootcdn.net',
+  'https://cdn.staticfile.org',
+  'https://lib.baomitu.com',
+  'https://fonts.googleapis.com',
+  'https://fonts.gstatic.com',
+  'https://fonts.loli.net',
+  'https://gstatic.loli.net',
+];
+
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
-function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
+// and strictly bounded static CDN connectDomains.
+export function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomains()) {
   return {
     description: 'TavernInAGY interactive Roleplay console',
     mimeType: 'text/html;profile=mcp-app',
@@ -486,7 +510,7 @@ function buildAppResourceMetadata(resourceDomains = collectDynamicResourceDomain
         prefersBorder: false,
         csp: {
           resourceDomains,
-          connectDomains: resourceDomains,
+          connectDomains: [...TRUSTED_CONNECT_DOMAINS],
         },
       },
     },

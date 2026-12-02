@@ -55,8 +55,22 @@ if (!fs.existsSync(distSrc)) {
 }
 copyRecursive(distSrc, path.join(pluginTarget, 'dist'));
 
-// 3. Copy package.json (for ESM "type": "module") and runtime node_modules
-fs.copyFileSync(path.join(projectRoot, 'package.json'), path.join(pluginTarget, 'package.json'));
+// 3. Copy package.json (for ESM "type": "module") and sync runtime node_modules
+const srcPkgPath = path.join(projectRoot, 'package.json');
+const targetPkgPath = path.join(pluginTarget, 'package.json');
+let prevDepsJson = '';
+try {
+  if (fs.existsSync(targetPkgPath)) {
+    const prevPkg = JSON.parse(fs.readFileSync(targetPkgPath, 'utf8'));
+    prevDepsJson = JSON.stringify(prevPkg.dependencies ?? {});
+  }
+} catch {
+  prevDepsJson = '';
+}
+const nextPkg = JSON.parse(fs.readFileSync(srcPkgPath, 'utf8'));
+const nextDeps = nextPkg.dependencies ?? {};
+const nextDepsJson = JSON.stringify(nextDeps);
+fs.copyFileSync(srcPkgPath, targetPkgPath);
 
 const nodeModulesTarget = path.join(pluginTarget, 'node_modules');
 const nodeModulesSrc = path.join(pluginTarget === projectRoot ? '' : projectRoot, 'node_modules');
@@ -66,19 +80,43 @@ const isInTempDir =
   /(?:^|[\\/])(tmp|temp)(?:[\\/]|$)/i.test(projectRoot);
 const forceCopy = process.argv.includes('--copy') || isInTempDir;
 
-// Detect broken/dangling symlink at nodeModulesTarget and clean it up
+// Detect broken/dangling symlink or stale real node_modules directory when dependencies change
+let targetIsSymlink = false;
 try {
   const lstat = fs.lstatSync(nodeModulesTarget);
-  if (lstat.isSymbolicLink() && (!fs.existsSync(nodeModulesTarget) || forceCopy)) {
+  targetIsSymlink = lstat.isSymbolicLink();
+  if (targetIsSymlink && (!fs.existsSync(nodeModulesTarget) || forceCopy)) {
     fs.rmSync(nodeModulesTarget, { recursive: true, force: true });
+    targetIsSymlink = false;
   }
 } catch {
   // target does not exist yet
 }
 
-if (!fs.existsSync(nodeModulesTarget) && nodeModulesSrc && fs.existsSync(nodeModulesSrc)) {
-  if (forceCopy) {
-    console.log('Source is in a temporary directory (or --copy set); copying node_modules for standalone safety...');
+const hasMissingRuntimeDep =
+  !targetIsSymlink &&
+  fs.existsSync(nodeModulesTarget) &&
+  Object.keys(nextDeps).some((dep) => !fs.existsSync(path.join(nodeModulesTarget, ...dep.split('/'))));
+
+const needsRealDirResync =
+  !targetIsSymlink &&
+  fs.existsSync(nodeModulesTarget) &&
+  (prevDepsJson !== nextDepsJson || hasMissingRuntimeDep);
+
+if (needsRealDirResync && nodeModulesSrc && fs.existsSync(nodeModulesSrc)) {
+  console.log('Detected updated/missing runtime dependencies in copied node_modules; syncing...');
+  try {
+    fs.rmSync(nodeModulesTarget, { recursive: true, force: true });
+  } catch (err) {
+    console.warn(
+      `[warn] Could not remove old node_modules cleanly (${err?.code || err?.message || err}); overlaying in place.`,
+    );
+  }
+}
+
+if ((!fs.existsSync(nodeModulesTarget) || needsRealDirResync) && nodeModulesSrc && fs.existsSync(nodeModulesSrc)) {
+  if (forceCopy || needsRealDirResync) {
+    console.log('Copying node_modules for standalone safety...');
     copyRecursive(nodeModulesSrc, nodeModulesTarget);
   } else {
     try {

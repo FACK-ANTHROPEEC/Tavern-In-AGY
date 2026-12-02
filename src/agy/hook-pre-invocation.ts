@@ -7,6 +7,7 @@ import {
   hashText,
   splitIntoInjectChunks,
 } from '../core/prompt-assembler.js';
+import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import { extractWaveOptions, readLastUserInputStamp, readRecentTranscriptTexts } from './transcript-reader.js';
@@ -485,10 +486,26 @@ export function handlePreInvocation(
   };
 }
 
+async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
+  const config = storage.getConfig();
+  if (!config.enabled || !config.activeCardId) return;
+  const card = storage.getCard(config.activeCardId);
+  if (!card) return;
+  const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+  const lorebooks: Lorebook[] = config.activeLorebookIds
+    .map((id) => storage.getLorebook(id))
+    .filter((b): b is Lorebook => b !== null);
+  if (hasEjsInAssets(card, preset, lorebooks)) {
+    await initEjsSandbox();
+  }
+}
+
 async function main(): Promise<void> {
   const raw = (await readStdin()).trim();
   const payload: PreInvocationInput = raw ? JSON.parse(raw) : {};
-  const result = handlePreInvocation(payload);
+  const storage = new TavernStorage();
+  await warmupEjsIfNeeded(storage);
+  const result = handlePreInvocation(payload, storage);
   process.stdout.write(JSON.stringify(result));
 }
 
