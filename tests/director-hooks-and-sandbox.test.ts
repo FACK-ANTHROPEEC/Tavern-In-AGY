@@ -558,8 +558,16 @@ describe('sandbox-shim inline script escape safety', () => {
     expect(await TH.waitGlobalInitialized('Mvu')).toBe(fakeWindow.Mvu);
     TH.initializeGlobal('calendar', 0);
     expect(await TH.waitGlobalInitialized('calendar')).toBe(0);
-    expect(TH.tavern_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
-    expect(TH.iframe_events.GENERATION_ENDED).toBe('GENERATION_ENDED');
+    expect(TH.tavern_events.GENERATION_ENDED).toBe('generation_ended');
+    expect(TH.iframe_events.GENERATION_ENDED).toBe('js_generation_ended');
+    expect(TH.tavern_events.CHAT_CHANGED).toBe('chat_id_changed');
+    expect(TH.tavern_events.GENERATION_AFTER_COMMANDS).toBe('GENERATION_AFTER_COMMANDS');
+    expect(TH.tavern_events.MESSAGE_UPDATED).toBe('message_updated');
+    expect(TH.tavern_events.MESSAGE_SWIPED).toBe('message_swiped');
+    expect(TH.tavern_events.MESSAGE_EDITED).toBe('message_edited');
+    expect(TH.tavern_events.GENERATION_STOPPED).toBe('generation_stopped');
+    expect(TH.tavern_events.CHARACTER_DELETED).toBe('characterDeleted');
+    expect(TH.iframe_events.MESSAGE_IFRAME_RENDER_STARTED).toBe('message_iframe_render_started');
     expect(TH.getScriptId()).toBe('w-test-api');
     expect(TH.getCurrentCharacterName()).toBe('Alice');
     expect(TH.getCharData().description).toBe('Heroine');
@@ -1049,5 +1057,183 @@ describe('sandbox-shim inline script escape safety', () => {
       dex_seen: ['dragon'],
     });
     expect(bEvents).toBe(1);
+  });
+
+  it('aligns JS-Slash-Runner event constants, normalizes message IDs, and relays cross-iframe events without loops', async () => {
+    const mount = (widgetId: string) => {
+      const srcDoc = buildSandboxedSrcDoc('<div>evt</div>', {
+        widgetId,
+        charName: 'Alice',
+        userName: 'Master',
+        statData: { hp: 100 },
+        storyTurns: [{ index: 1, narrative: 'Turn 1' }],
+      });
+      const scriptMatch = srcDoc.match(/<script>([\s\S]*?)<\/script>/);
+      expect(scriptMatch).toBeTruthy();
+      const posted: Array<Record<string, unknown>> = [];
+      const msgListeners: Array<(e: { data: unknown; source?: unknown }) => void> = [];
+      const fakeParent = { postMessage: (msg: Record<string, unknown>) => posted.push(msg) };
+      const fakeWindow: Record<string, any> = {
+        parent: fakeParent,
+        addEventListener: (ev: string, fn: (e: { data: unknown; source?: unknown }) => void) => {
+          if (ev === 'message') msgListeners.push(fn);
+        },
+      };
+      const fakeDocument = {
+        body: { scrollHeight: 100, children: [] },
+        documentElement: { scrollHeight: 100 },
+        addEventListener: () => {},
+        dispatchEvent: () => true,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+      };
+      const runner = new Function('window', 'document', 'MutationObserver', scriptMatch![1]);
+      runner(fakeWindow, fakeDocument, class { observe() {} });
+      return {
+        TH: fakeWindow.TavernHelper,
+        posted,
+        deliver: (data: Record<string, unknown>) => {
+          for (const l of msgListeners) l({ data, source: fakeParent });
+        },
+      };
+    };
+
+    const frameA = mount('w-evt-a');
+    const frameB = mount('w-evt-b');
+
+    // 1. Exact ST / JS-Slash-Runner constants & single-fire on chat_id_changed
+    const chatEvents: string[] = [];
+    frameA.TH.eventOn('chat_id_changed', (id: string) => chatEvents.push(id));
+    frameA.deliver({ type: 'tavern:chatChanged', chatId: 'slot-2' });
+    expect(chatEvents).toEqual(['slot-2']);
+
+    // 2. Message-ID normalization ('4' -> 4, 'invalid' skipped) on MESSAGE_UPDATED / EDITED / SWIPED
+    const msgIds: number[] = [];
+    const onMsgEvent = (id: number) => msgIds.push(id);
+    frameA.TH.eventOn(frameA.TH.tavern_events.MESSAGE_UPDATED, onMsgEvent);
+    frameA.TH.eventOn(frameA.TH.tavern_events.MESSAGE_EDITED, onMsgEvent);
+    frameA.TH.eventOn(frameA.TH.tavern_events.MESSAGE_SWIPED, onMsgEvent);
+    frameA.deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: ['4'] });
+    frameA.deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_edited', args: ['not-a-num'] });
+    frameA.deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_swiped', args: [0] });
+    expect(msgIds).toEqual([4, 0]);
+
+    // 3. eventClearListener removes handler across all channels; eventOnButton works
+    frameA.TH.eventClearListener(onMsgEvent);
+    frameA.deliver({ type: 'tavern:hostEvent', originWidgetId: '', event: 'message_updated', args: [9] });
+    expect(msgIds).toEqual([4, 0]);
+
+    let btnClicks = 0;
+    frameA.TH.eventOnButton('OpenMenu', () => { btnClicks += 1; });
+    frameA.deliver({ type: 'tavern:scriptButtonClick', scriptId: 'w-evt-a', buttonName: 'OpenMenu' });
+    expect(btnClicks).toBe(1);
+
+    // 4. Cross-iframe eventEmit -> tavern:eventBroadcast -> tavern:hostEvent relay without echo/loop
+    const receivedA: unknown[] = [];
+    const receivedB: unknown[] = [];
+    frameA.TH.eventOn('custom_sync', async (payload: unknown) => { receivedA.push(payload); });
+    frameB.TH.eventOn('custom_sync', (payload: unknown) => { receivedB.push(payload); });
+
+    const beforeBCount = frameB.posted.length;
+    await frameA.TH.eventEmit('custom_sync', { step: 42 });
+    expect(receivedA).toEqual([{ step: 42 }]);
+
+    const broadcast = frameA.posted.find((m) => m.type === 'tavern:eventBroadcast' && m.event === 'custom_sync');
+    expect(broadcast).toBeTruthy();
+    expect(broadcast!.args).toEqual([{ step: 42 }]);
+
+    // Host relays to both A and B with originWidgetId='w-evt-a'
+    const relayMsg = {
+      type: 'tavern:hostEvent',
+      originWidgetId: 'w-evt-a',
+      event: broadcast!.event,
+      args: broadcast!.args,
+    };
+    frameA.deliver(relayMsg);
+    frameB.deliver(relayMsg);
+
+    // A ignores self-origin; B receives exactly once and does NOT re-broadcast
+    expect(receivedA).toEqual([{ step: 42 }]);
+    expect(receivedB).toEqual([{ step: 42 }]);
+    expect(frameB.posted.slice(beforeBCount).some((m) => m.type === 'tavern:eventBroadcast')).toBe(false);
+  });
+
+  it('supports worldbook slash commands with pipe chaining, /send || /trigger dedup, and Mvu.getMvuData({ message_id })', async () => {
+    const srcDoc = buildSandboxedSrcDoc('<div>wb-slash</div>', {
+      widgetId: 'w-wb-slash',
+      charName: 'Alice',
+      userName: 'Master',
+      statData: { hp: 50 },
+      storyTurns: [
+        { index: 1, narrative: 'Turn 1', statData: { hp: 100 } },
+        { index: 2, narrative: 'Turn 2', statData: { hp: 50 } },
+      ],
+      charWorldbookName: 'AliceBook',
+      worldbookNames: ['AliceBook'],
+      worldbooks: [
+        {
+          name: 'AliceBook',
+          entries: [
+            { uid: '1', name: 'Origin', comment: 'Origin', keys: ['origin'], content: 'Initial lore', enabled: true },
+          ],
+        },
+      ],
+    });
+    const scriptMatch = srcDoc.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).toBeTruthy();
+    const posted: Array<Record<string, unknown>> = [];
+    const fakeWindow: Record<string, any> = {
+      parent: { postMessage: (msg: Record<string, unknown>) => posted.push(msg) },
+      addEventListener: () => {},
+    };
+    const fakeDocument = {
+      body: { scrollHeight: 100, children: [] },
+      documentElement: { scrollHeight: 100 },
+      addEventListener: () => {},
+      dispatchEvent: () => true,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+    };
+    const runner = new Function('window', 'document', 'MutationObserver', scriptMatch![1]);
+    runner(fakeWindow, fakeDocument, class { observe() {} });
+
+    const TH = fakeWindow.TavernHelper;
+    const Mvu = fakeWindow.Mvu;
+
+    // 1. /getcharbook
+    expect(await TH.triggerSlash('/getcharbook')).toBe('AliceBook');
+
+    // 2. Pipe chain: /findentry | /getentryfield
+    const pipedContent = await TH.triggerSlash(
+      '/findentry file="AliceBook" field=comment Origin | /getentryfield file="AliceBook" field=content',
+    );
+    expect(pipedContent).toBe('Initial lore');
+
+    // 3. /setentryfield updates content and disable/enabled in sync
+    await TH.triggerSlash('/setentryfield file="AliceBook" uid=1 field=content Updated via slash');
+    expect(await TH.triggerSlash('/getentryfield file="AliceBook" field=content 1')).toBe('Updated via slash');
+    await TH.triggerSlash('/setentryfield file="AliceBook" uid=1 field=disable true');
+    expect(await TH.triggerSlash('/getentryfield file="AliceBook" field=disable 1')).toBe('true');
+    expect(await TH.triggerSlash('/getentryfield file="AliceBook" field=enabled 1')).toBe('false');
+    expect(posted.some((m) => m.type === 'tavern:worldbookReplace' && m.bookName === 'AliceBook')).toBe(true);
+
+    // 3b. Explicit empty string "" in piped /setentryfield clears content instead of overwriting with {{pipe}}
+    await TH.triggerSlash('/getcharbook | /setentryfield file="{{pipe}}" uid=1 field=content ""');
+    expect(await TH.triggerSlash('/getentryfield file="AliceBook" field=content 1')).toBe('');
+
+    // 4. /createentry returns new uid and persists in cache
+    const newUid = await TH.triggerSlash('/createentry file="AliceBook" key="magic,staff" comment="Magic Staff" Glowing staff');
+    expect(newUid).toBeTruthy();
+    expect(await TH.triggerSlash(`/getentryfield file="AliceBook" field=content ${newUid}`)).toBe('Glowing staff');
+
+    // 5. /send ... || /trigger swallows redundant trailing /trigger cleanly
+    await TH.triggerSlash('/send Hello Alice || /trigger');
+    const slashForward = posted.filter((m) => m.type === 'tavern:slash').at(-1);
+    expect(slashForward?.cmd).toBe('/send Hello Alice');
+
+    // 6. Mvu.getMvuData({ message_id }) works even when type: 'message' is omitted
+    const histMvu = Mvu.getMvuData({ message_id: 1 });
+    expect(histMvu.stat_data.hp).toBe(100);
+    expect(Mvu.getMvuData().stat_data.hp).toBe(50);
   });
 });

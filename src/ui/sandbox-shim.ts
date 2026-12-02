@@ -4,7 +4,7 @@ import jquerySource from 'jquery/dist/jquery.min.js?raw';
 import jqueryLicense from 'jquery/LICENSE.txt?raw';
 import { withHelperScriptIds } from '../core/helper-scripts';
 import type { TavernHelperScript } from '../core/types';
-import { ST_EVENT_TYPES } from './st-context';
+import { IFRAME_EVENT_TYPES, ST_EVENT_TYPES } from './st-context';
 import { createChatApiFetch } from './sandbox-api-proxy';
 import { buildSandboxExportBridgeScript } from './export-bridge';
 
@@ -394,10 +394,10 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
   const getScriptButtons = () => window.__tavernGetScriptButtons(${id});
   const replaceScriptButtons = (buttons) => window.__tavernReplaceScriptButtons(${id}, buttons);
   const appendInexistentScriptButtons = (buttons) => window.__tavernAppendInexistentScriptButtons(${id}, buttons);
-  const { eventOn, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
+  const { eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
   const TavernHelper = Object.assign(Object.create(window.TavernHelper), {
     getScriptId, getScriptName, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
-    eventOn, eventOnce, eventMakeFirst, eventMakeLast,
+    eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast,
   });
   try {
 ${sanitizeHelperScriptForInlineStage(content)}
@@ -728,41 +728,97 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     };
   }
-  function dispatchListeners(evt, args, seen){
+  const MESSAGE_ID_EVENTS = new Set([
+    'message_swiped',
+    'message_sent',
+    'message_received',
+    'message_edited',
+    'message_updated',
+    'user_message_rendered',
+    'character_message_rendered',
+  ]);
+  function normalizeEventArgs(evt, args){
+    if (!MESSAGE_ID_EVENTS.has(evt)) return args;
+    const parsed = parseInt(args[0], 10);
+    if (Number.isNaN(parsed)) return null;
+    const next = args.slice();
+    next[0] = parsed;
+    return next;
+  }
+  function cloneEventArgs(args){
+    if (!Array.isArray(args) || args.length === 0) return [];
+    return args.map(function(item){
+      if (item === null || item === undefined) return item;
+      const t = typeof item;
+      if (t === 'string' || t === 'number' || t === 'boolean') return item;
+      if (t === 'function' || t === 'symbol') return undefined;
+      try { return JSON.parse(JSON.stringify(item)); } catch { return undefined; }
+    });
+  }
+  function dispatchListeners(evt, args, seen, pending){
+    const normalized = normalizeEventArgs(evt, args);
+    if (!normalized) return;
     for (const entry of (LISTENERS.get(evt) || []).slice()) {
       if (entry.once) eventRemoveListener(evt, entry.fn);
       if (seen && seen.has(entry.fn)) continue;
       if (seen) seen.add(entry.fn);
-      entry.invoke(...args);
+      const res = entry.invoke(...normalized);
+      if (pending && res && typeof res.then === 'function') pending.push(res);
     }
   }
   async function dispatchListenersAsync(evt, args, seen){
+    const normalized = normalizeEventArgs(evt, args);
+    if (!normalized) return;
     for (const entry of (LISTENERS.get(evt) || []).slice()) {
       if (entry.once) eventRemoveListener(evt, entry.fn);
       if (seen && seen.has(entry.fn)) continue;
       if (seen) seen.add(entry.fn);
       try {
-        await entry.invoke(...args);
+        await entry.invoke(...normalized);
       } catch (e) {
         reportScriptError(window.__TAVERN_CURRENT_SCRIPT__ || 'runtime', e);
       }
     }
   }
-  function eventEmit(evt, ...args){
+  function emitLocal(evt, args){
     const aliases = MVU_ALIASES.get(evt);
     const seen = aliases ? new Set() : null;
-    dispatchListeners(evt, args, seen);
+    const pending = [];
+    dispatchListeners(evt, args, seen, pending);
     for (const alias of aliases || []) {
-      if (LISTENERS.get(alias)?.length) dispatchListeners(alias, args, seen);
+      if (LISTENERS.get(alias)?.length) dispatchListeners(alias, args, seen, pending);
     }
+    return pending.length > 0 ? Promise.all(pending).then(() => undefined) : Promise.resolve();
   }
-  async function eventEmitAndWait(evt, ...args){
+  function relayEventToHost(evt, args){
+    if (evt === 'VARIABLES_UPDATED' || typeof evt !== 'string' || !evt) return;
+    try {
+      if (window.parent && window.parent !== window) {
+        window.parent.postMessage({
+          widgetId: WID,
+          type: 'tavern:eventBroadcast',
+          event: evt,
+          args: cloneEventArgs(args),
+        }, '*');
+      }
+    } catch {}
+  }
+  function eventEmit(evt, ...args){
+    const done = emitLocal(evt, args);
+    relayEventToHost(evt, args);
+    return done;
+  }
+  async function emitLocalAsync(evt, args){
     const aliases = MVU_ALIASES.get(evt);
     const seen = new Set();
     await dispatchListenersAsync(evt, args, seen);
     for (const alias of aliases || []) {
       if (LISTENERS.get(alias)?.length) await dispatchListenersAsync(alias, args, seen);
     }
+  }
+  async function eventEmitAndWait(evt, ...args){
+    await emitLocalAsync(evt, args);
+    relayEventToHost(evt, args);
   }
   async function emitPairAndWait(primary, secondary, ...args){
     const seen = new Set();
@@ -840,6 +896,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return { stop };
   }
   function eventOn(evt, fn){ return registerListener(evt, fn, 'on'); }
+  function eventOnButton(name, fn){ return registerListener(getButtonEvent(name), fn, 'on'); }
   function eventMakeLast(evt, fn){ return registerListener(evt, fn, 'last'); }
   function eventMakeFirst(evt, fn){ return registerListener(evt, fn, 'first'); }
   function eventOnce(evt, fn){ return registerListener(evt, fn, 'once'); }
@@ -849,6 +906,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   function eventClearEvent(evt){
     LISTENERS.delete(evt);
+  }
+  function eventClearListener(fn){
+    if (typeof fn !== 'function') return;
+    LISTENERS.forEach(function(list, evt){
+      const next = list.filter(entry => entry.fn !== fn);
+      if (next.length > 0) LISTENERS.set(evt, next);
+      else LISTENERS.delete(evt);
+    });
   }
   function eventClearAll(){
     LISTENERS.clear();
@@ -1271,14 +1336,163 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const substituteMacros = substitudeMacros;
 
-  function triggerSlash(cmd){
+  function splitSlashPipeline(raw){
+    const segments = [];
+    let buf = '';
+    let quote = '';
+    let piped = false;
+    for (let i = 0; i < raw.length; i++){
+      const ch = raw[i];
+      if (quote) {
+        if (ch === '\\\\' && i + 1 < raw.length) {
+          buf += ch + raw[++i];
+          continue;
+        }
+        if (ch === quote) quote = '';
+        buf += ch;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        buf += ch;
+        continue;
+      }
+      if (ch === '|') {
+        const isDouble = raw[i + 1] === '|';
+        const trimmed = buf.trim();
+        if (trimmed) segments.push({ text: trimmed, piped: piped });
+        buf = '';
+        piped = !isDouble;
+        if (isDouble) i++;
+        continue;
+      }
+      buf += ch;
+    }
+    const tail = buf.trim();
+    if (tail) segments.push({ text: tail, piped: piped });
+    return segments;
+  }
+  function parseSlashArgs(rest){
+    const named = Object.create(null);
+    let idx = 0;
+    const len = rest.length;
+    while (idx < len) {
+      while (idx < len && /\\s/.test(rest[idx])) idx++;
+      if (idx >= len) break;
+      const m = rest.slice(idx).match(/^([a-zA-Z_][a-zA-Z0-9_-]*)=/);
+      if (!m) break;
+      const key = m[1].toLowerCase();
+      idx += m[0].length;
+      let val = '';
+      if (idx < len && (rest[idx] === '"' || rest[idx] === "'")) {
+        const q = rest[idx++];
+        while (idx < len && rest[idx] !== q) {
+          if (rest[idx] === '\\\\' && idx + 1 < len) {
+            val += rest[idx + 1];
+            idx += 2;
+          } else {
+            val += rest[idx++];
+          }
+        }
+        if (idx < len && rest[idx] === q) idx++;
+      } else {
+        const start = idx;
+        while (idx < len && !/\\s/.test(rest[idx])) idx++;
+        val = rest.slice(start, idx);
+      }
+      named[key] = val;
+    }
+    while (idx < len && /\\s/.test(rest[idx])) idx++;
+    const rawPos = rest.slice(idx).trim();
+    const hasPositional = rawPos.length > 0;
+    let positional = rawPos;
+    if ((positional.startsWith('"') && positional.endsWith('"')) || (positional.startsWith("'") && positional.endsWith("'"))) {
+      if (positional.length >= 2) positional = positional.slice(1, -1);
+    }
+    return { named: named, positional: positional, hasPositional: hasPositional };
+  }
+  function readWorldbookEntryField(entry, fieldName){
+    const f = String(fieldName || 'content').toLowerCase();
+    if (f === 'content') return typeof entry.content === 'string' ? entry.content : '';
+    if (f === 'comment' || f === 'name') return String(entry.comment ?? entry.name ?? '');
+    if (f === 'key' || f === 'keys') return Array.isArray(entry.keys) ? entry.keys.join(', ') : String(entry.keys ?? '');
+    if (f === 'keysecondary' || f === 'secondary_keys') return Array.isArray(entry.secondary_keys) ? entry.secondary_keys.join(', ') : '';
+    if (f === 'disable' || f === 'disabled') return String(Boolean(entry.disable ?? !entry.enabled));
+    if (f === 'enabled') return String(Boolean(entry.enabled ?? !entry.disable));
+    if (f === 'constant') return String(Boolean(entry.constant));
+    if (f === 'selective') return String(Boolean(entry.selective));
+    if (f === 'order') return String(entry.order ?? 100);
+    if (f === 'depth') return String(entry.depth ?? 4);
+    if (f === 'position') return String(entry.position ?? '');
+    if (f === 'uid') return String(entry.uid ?? '');
+    const v = entry[fieldName] !== undefined ? entry[fieldName] : entry[f];
+    if (v === undefined || v === null) return '';
+    return typeof v === 'object' ? JSON.stringify(v) : String(v);
+  }
+  function writeWorldbookEntryField(entry, fieldName, rawValue){
+    const f = String(fieldName || 'content').toLowerCase();
+    const s = String(rawValue ?? '');
+    const toBool = function(x){
+      const low = String(x).trim().toLowerCase();
+      return low === 'true' || low === '1' || low === 'yes' || low === 'on';
+    };
+    if (f === 'content') { entry.content = s; return s; }
+    if (f === 'comment' || f === 'name') { entry.comment = s; entry.name = s; return s; }
+    if (f === 'key' || f === 'keys') {
+      const arr = s ? s.split(',').map(function(k){ return k.trim(); }).filter(Boolean) : [];
+      entry.keys = arr;
+      if (entry.strategy && typeof entry.strategy === 'object') entry.strategy.keys = arr;
+      return arr.join(', ');
+    }
+    if (f === 'keysecondary' || f === 'secondary_keys') {
+      const arr = s ? s.split(',').map(function(k){ return k.trim(); }).filter(Boolean) : [];
+      entry.secondary_keys = arr;
+      if (entry.strategy && entry.strategy.keys_secondary) entry.strategy.keys_secondary.keys = arr;
+      return arr.join(', ');
+    }
+    if (f === 'disable' || f === 'disabled') {
+      const b = toBool(s);
+      entry.disable = b;
+      entry.enabled = !b;
+      return String(b);
+    }
+    if (f === 'enabled') {
+      const b = toBool(s);
+      entry.enabled = b;
+      entry.disable = !b;
+      return String(b);
+    }
+    if (f === 'constant') {
+      const b = toBool(s);
+      entry.constant = b;
+      entry.selective = !b;
+      if (entry.strategy && typeof entry.strategy === 'object') entry.strategy.type = b ? 'constant' : 'selective';
+      return String(b);
+    }
+    if (f === 'selective') {
+      const b = toBool(s);
+      entry.selective = b;
+      return String(b);
+    }
+    if (f === 'order' || f === 'depth') {
+      const num = Number(s);
+      if (!Number.isNaN(num)) entry[f] = num;
+      return String(entry[f]);
+    }
+    entry[fieldName] = s;
+    return s;
+  }
+
+  async function triggerSlash(cmd){
     const raw = String(cmd || '').trim();
-    if (!raw) return Promise.resolve('');
-    const parts = raw.split(/\\|\\|/).map(function(p){ return p.trim(); }).filter(Boolean);
+    if (!raw) return '';
+    const segments = splitSlashPipeline(raw);
     let lastResult = '';
     const forwarded = [];
-    for (let i = 0; i < parts.length; i++){
-      const part = parts[i];
+    let hasSendCommand = false;
+    for (let i = 0; i < segments.length; i++){
+      const seg = segments[i];
+      const part = seg.text.replace(/\\{\\{pipe\\}\\}/gi, lastResult);
       const setVarNamed = part.match(/^\\/setvar\\s+key=([^\\s]+)\\s+([\\s\\S]+)$/i);
       const setVarSimple = !setVarNamed && part.match(/^\\/setvar\\s+([^\\s=]+)\\s+([\\s\\S]+)$/i);
       if (setVarNamed || setVarSimple) {
@@ -1308,11 +1522,111 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         lastResult = val == null ? '' : (typeof val === 'object' ? JSON.stringify(val) : String(val));
         continue;
       }
-      const echoMatch = part.match(/^\\/echo\\s+([\\s\\S]+)$/i);
+      const echoMatch = part.match(/^\\/echo(?:\\s+([\\s\\S]+))?$/i);
       if (echoMatch) {
-        const msgText = substitudeMacros(echoMatch[1].trim());
+        const msgText = substitudeMacros((echoMatch[1] !== undefined ? echoMatch[1].trim() : (seg.piped ? lastResult : '')));
         if (window.toastr && typeof window.toastr.info === 'function') window.toastr.info(msgText);
         lastResult = msgText;
+        continue;
+      }
+      if (/^\\/(?:getcharbook|getchatbook)\\b/i.test(part)) {
+        lastResult = resolveWorldbookName('');
+        continue;
+      }
+      const findEntryMatch = part.match(/^\\/findentry(?:\\s+([\\s\\S]*))?$/i);
+      if (findEntryMatch) {
+        const parsed = parseSlashArgs(substitudeMacros(findEntryMatch[1] || ''));
+        const book = resolveWorldbookName(parsed.named.file || parsed.named.book || '');
+        const field = (parsed.named.field || 'comment').toLowerCase();
+        const fuzzy = String(parsed.named.fuzzy || '').toLowerCase() === 'true';
+        const query = (parsed.positional || (seg.piped ? lastResult : '')).trim();
+        try {
+          const entries = await getWorldbook(book);
+          const qLow = query.toLowerCase();
+          const hit = entries.find(function(e){
+            if (field === 'key' || field === 'keys') {
+              const arr = Array.isArray(e.keys) ? e.keys : [];
+              return arr.some(function(k){
+                const kl = String(k).toLowerCase();
+                return fuzzy ? kl.includes(qLow) : kl === qLow;
+              });
+            }
+            const v = readWorldbookEntryField(e, field);
+            return fuzzy ? v.toLowerCase().includes(qLow) : v === query || v.toLowerCase() === qLow;
+          });
+          lastResult = hit ? String(hit.uid) : '';
+        } catch {
+          lastResult = '';
+        }
+        continue;
+      }
+      const getEntryMatch = part.match(/^\\/getentryfield(?:\\s+([\\s\\S]*))?$/i);
+      if (getEntryMatch) {
+        const parsed = parseSlashArgs(substitudeMacros(getEntryMatch[1] || ''));
+        const book = resolveWorldbookName(parsed.named.file || parsed.named.book || '');
+        const field = parsed.named.field || 'content';
+        const uid = String(parsed.named.uid || parsed.positional || (seg.piped ? lastResult : '')).trim();
+        try {
+          const entries = await getWorldbook(book);
+          const hit = entries.find(function(e){ return String(e.uid) === uid; });
+          lastResult = hit ? readWorldbookEntryField(hit, field) : '';
+        } catch {
+          lastResult = '';
+        }
+        continue;
+      }
+      const setEntryMatch = part.match(/^\\/setentryfield(?:\\s+([\\s\\S]*))?$/i);
+      if (setEntryMatch) {
+        const usedPipeMacro = /\\{\\{pipe\\}\\}/i.test(seg.text);
+        const parsed = parseSlashArgs(substitudeMacros(setEntryMatch[1] || ''));
+        const book = resolveWorldbookName(parsed.named.file || parsed.named.book || '');
+        const field = parsed.named.field || 'content';
+        let uid = parsed.named.uid ? String(parsed.named.uid).trim() : '';
+        const hasExplicitVal = parsed.named.value !== undefined || parsed.hasPositional;
+        let value = parsed.named.value !== undefined ? parsed.named.value : parsed.positional;
+        if (!uid && value) {
+          const splitUid = value.match(/^([^\\s]+)(?:\\s+([\\s\\S]*))?$/);
+          if (splitUid) {
+            uid = splitUid[1];
+            value = splitUid[2] !== undefined ? splitUid[2] : (seg.piped && !usedPipeMacro ? lastResult : '');
+          }
+        } else if (!hasExplicitVal && seg.piped && !usedPipeMacro) {
+          value = lastResult;
+        }
+        try {
+          const entries = await getWorldbook(book);
+          const hit = entries.find(function(e){ return String(e.uid) === uid; });
+          if (hit) {
+            lastResult = writeWorldbookEntryField(hit, field, value);
+            await replaceWorldbook(book, entries);
+          } else {
+            lastResult = '';
+          }
+        } catch {
+          lastResult = '';
+        }
+        continue;
+      }
+      const createEntryMatch = part.match(/^\\/createentry(?:\\s+([\\s\\S]*))?$/i);
+      if (createEntryMatch) {
+        const parsed = parseSlashArgs(substitudeMacros(createEntryMatch[1] || ''));
+        const book = resolveWorldbookName(parsed.named.file || parsed.named.book || '');
+        const keyStr = parsed.named.key || parsed.named.keys || '';
+        const keysArr = keyStr ? keyStr.split(',').map(function(k){ return k.trim(); }).filter(Boolean) : [];
+        const comment = parsed.named.comment || parsed.named.name || keysArr[0] || '';
+        const content = parsed.positional || (seg.piped ? lastResult : '');
+        try {
+          const res = await createWorldbookEntries(book, [{ name: comment, comment: comment, keys: keysArr, content: content }]);
+          lastResult = res && res.new_entries && res.new_entries[0] ? String(res.new_entries[0].uid) : '';
+        } catch {
+          lastResult = '';
+        }
+        continue;
+      }
+      if (/^\\/(?:send|sendas)\\b/i.test(part)) {
+        hasSendCommand = true;
+      } else if (/^\\/trigger\\b/i.test(part) && hasSendCommand) {
+        // Our /send already triggers generation; swallow trailing /trigger in the same chain cleanly.
         continue;
       }
       if (part.startsWith('/') && !/^\\/(?:send|sendas|setinput|swipes-go|trigger)\\b/i.test(part)) {
@@ -1325,7 +1639,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') }, '*');
       } catch(e){}
     }
-    return Promise.resolve(lastResult);
+    return lastResult;
   }
   function parseSandboxRegex(rawPattern){
     if (!rawPattern) return null;
@@ -1644,6 +1958,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     substitudeMacros,
     substituteMacros,
     eventOn,
+    eventOnButton,
     eventOnce,
     eventEmit,
     eventEmitAndWait,
@@ -1651,6 +1966,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     eventMakeFirst,
     eventRemoveListener,
     eventClearEvent,
+    eventClearListener,
     eventClearAll,
     injectPrompts,
     uninjectPrompts,
@@ -1685,7 +2001,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return { variables: getVariables({ type: 'chat' }) };
   }
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
-  const eventSource = { on: eventOn, once: eventOnce, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
+  const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
   const SillyTavern = {
     name1: USER,
@@ -1784,7 +2100,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   function emitMvuEvent(evtName, detailObj){
     const extra = Array.prototype.slice.call(arguments, 1);
-    eventEmit.apply(null, [evtName].concat(extra));
+    emitLocal(evtName, extra);
     try {
       if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
         document.dispatchEvent(new CustomEvent(evtName, { detail: detailObj }));
@@ -1830,8 +2146,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     events: MVU_EVENTS,
     registerMvuSchema: registerMvuSchema,
     getMvuData: function(option){
-      if (option?.type === 'message') {
-        const vars = getVariables(option);
+      if (option && typeof option === 'object' && (option.type === 'message' || typeof option.message_id === 'number' || typeof option.message_id === 'string')) {
+        const vars = getVariables(Object.assign({}, option, { type: 'message' }));
         return Object.assign(makeMvuSnapshot(vars.stat_data), vars);
       }
       return makeMvuSnapshot(STAT);
@@ -2257,6 +2573,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return {
       $: scopedJQ, jQuery: scopedJQ,
       eventOn: (evt, fn) => registerListener(evt, fn, 'on', owner, id),
+      eventOnButton: (name, fn) => registerListener(buttonEvent(id, name), fn, 'on', owner, id),
       eventOnce: (evt, fn) => registerListener(evt, fn, 'once', owner, id),
       eventMakeFirst: (evt, fn) => registerListener(evt, fn, 'first', owner, id),
       eventMakeLast: (evt, fn) => registerListener(evt, fn, 'last', owner, id),
@@ -2279,30 +2596,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     try { Object.defineProperty(window, 'localStorage', { value: fakeStorage, configurable: true }); } catch {}
   }
 
-  const tavern_events = {
-    MESSAGE_RECEIVED: 'MESSAGE_RECEIVED',
-    MESSAGE_SENT: 'MESSAGE_SENT',
-    MESSAGE_SWIPED: 'MESSAGE_SWIPED',
-    MESSAGE_EDITED: 'MESSAGE_EDITED',
-    MESSAGE_DELETED: 'MESSAGE_DELETED',
-    USER_MESSAGE_RENDERED: 'USER_MESSAGE_RENDERED',
-    CHARACTER_MESSAGE_RENDERED: 'CHARACTER_MESSAGE_RENDERED',
-    CHAT_CHANGED: 'CHAT_CHANGED',
-    GENERATION_STARTED: 'GENERATION_STARTED',
-    GENERATION_AFTER_COMMANDS: 'GENERATION_AFTER_COMMANDS',
-    CHAT_COMPLETION_PROMPT_READY: eventTypes.CHAT_COMPLETION_PROMPT_READY,
-    CHAT_COMPLETION_SETTINGS_READY: eventTypes.CHAT_COMPLETION_SETTINGS_READY,
-    GENERATION_ENDED: 'GENERATION_ENDED',
-    GENERATION_STOPPED: 'GENERATION_STOPPED',
-  };
-  const iframe_events = {
-    MESSAGE_IFRAME_RENDER_STARTED: 'MESSAGE_IFRAME_RENDER_STARTED',
-    MESSAGE_IFRAME_RENDER_ENDED: 'MESSAGE_IFRAME_RENDER_ENDED',
-    GENERATION_STARTED: 'js_generation_started',
-    GENERATION_ENDED: 'GENERATION_ENDED',
-    STREAM_TOKEN_RECEIVED_FULLY: 'STREAM_TOKEN_RECEIVED_FULLY',
-    STREAM_TOKEN_RECEIVED_INCREMENTALLY: 'STREAM_TOKEN_RECEIVED_INCREMENTALLY',
-  };
+  const tavern_events = eventTypes;
+  const iframe_events = ${safeJsonForInlineScript(IFRAME_EVENT_TYPES)};
   TavernHelper.tavern_events = tavern_events;
   TavernHelper.iframe_events = iframe_events;
 
@@ -2322,6 +2617,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.substitudeMacros = substitudeMacros;
   window.substituteMacros = substituteMacros;
   window.eventOn = eventOn;
+  window.eventOnButton = eventOnButton;
   window.eventOnce = eventOnce;
   window.eventEmit = eventEmit;
   window.eventEmitAndWait = eventEmitAndWait;
@@ -2329,6 +2625,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.eventMakeFirst = eventMakeFirst;
   window.eventRemoveListener = eventRemoveListener;
   window.eventClearEvent = eventClearEvent;
+  window.eventClearListener = eventClearListener;
   window.eventClearAll = eventClearAll;
   window.injectPrompts = injectPrompts;
   window.uninjectPrompts = uninjectPrompts;
@@ -2373,7 +2670,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (parentEvents && window.parent !== window) {
       const updated = (name, entries) => {
         WORLDBOOK_CACHE.set(name, cloneDeep(entries));
-        eventEmit(eventTypes.WORLDINFO_UPDATED, name, entries);
+        emitLocal(eventTypes.WORLDINFO_UPDATED, [name, entries]);
       };
       parentEvents.on(eventTypes.WORLDINFO_UPDATED, updated);
       window.addEventListener('pagehide', () => parentEvents.removeListener(eventTypes.WORLDINFO_UPDATED, updated), { once: true });
@@ -2391,10 +2688,16 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const snapshot = makeMvuSnapshot(STAT);
       const previous = helperHostChat()?.slice(0, -1).findLast(row => !row.is_user && !row.is_system);
       const before = previous?.variables?.[previous.swipe_id ?? 0]?.stat_data ?? STAT;
-      void eventEmitAndWait(MVU_EVENTS.VARIABLE_UPDATE_ENDED, snapshot, makeMvuSnapshot(before)).then(() => {
+      void emitLocalAsync(MVU_EVENTS.VARIABLE_UPDATE_ENDED, [snapshot, makeMvuSnapshot(before)]).then(() => {
         if (JSON.stringify(scope) !== JSON.stringify(statWriteScope())) return;
         window.parent.postMessage({ widgetId: WID, type: 'tavern:settlementPreview', scope, statData: snapshot.stat_data }, '*');
       });
+      return;
+    }
+    if (msg.type === 'tavern:hostEvent' && typeof msg.event === 'string' && msg.event) {
+      if (evt.source !== window.parent && evt.source !== window) return;
+      if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
+      emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
       return;
     }
     if (msg.type === 'tavern:apiProxyResponse' || msg.type === 'tavern:scriptButtonClick' || msg.type === 'tavern:prepareGeneration') {
@@ -2403,7 +2706,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (msg.widgetId === WID) apiRequests.get(msg.requestId)?.(msg);
       } else if (msg.type === 'tavern:scriptButtonClick') {
         if (typeof msg.scriptId === 'string' && typeof msg.buttonName === 'string') {
-          eventEmit(buttonEvent(msg.scriptId, msg.buttonName));
+          emitLocal(buttonEvent(msg.scriptId, msg.buttonName), []);
         }
       } else if (typeof msg.requestId === 'string') {
         const reqId = msg.requestId;
@@ -2506,8 +2809,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (msg.type === 'tavern:chatChanged') {
       SCOPED_VARS.chat = {};
       chatId = msg.chatId || 'default';
-      eventEmit(tavern_events.CHAT_CHANGED, chatId);
-      eventEmit(eventTypes.CHAT_CHANGED, chatId);
+      emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
       return;
     }
     if (msg.type === 'tavern:scopedVarsSync') {
@@ -2592,8 +2894,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
       const publicLastId = getLastMessageId();
       if (rolledBack) {
-        eventEmit(tavern_events.MESSAGE_DELETED, publicLastId);
-        eventEmit(eventTypes.MESSAGE_DELETED, publicLastId);
+        emitLocal(tavern_events.MESSAGE_DELETED, [publicLastId]);
       }
 
       const incomingLastId = typeof msg.lastMessageId === 'number' ? msg.lastMessageId : LAST_MESSAGE_ID;
@@ -2633,15 +2934,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             pushStatUpdate(finalSnap.stat_data, prevSnap, { type: 'message' }, false);
           }
         }
-        if (statChanged) eventEmit('VARIABLES_UPDATED', STAT);
+        if (statChanged) emitLocal('VARIABLES_UPDATED', [STAT]);
       }
 
       if (isNewTurn) {
-        eventEmit(tavern_events.MESSAGE_RECEIVED, publicLastId);
-        eventEmit(eventTypes.MESSAGE_RECEIVED, publicLastId);
-        eventEmit(tavern_events.GENERATION_ENDED, publicLastId);
-        eventEmit(eventTypes.GENERATION_ENDED, publicLastId);
-        eventEmit(tavern_events.CHARACTER_MESSAGE_RENDERED, publicLastId);
+        emitLocal(tavern_events.MESSAGE_RECEIVED, [publicLastId, 'normal']);
+        emitLocal(tavern_events.GENERATION_ENDED, [publicLastId]);
+        emitLocal(tavern_events.CHARACTER_MESSAGE_RENDERED, [publicLastId, 'normal']);
       }
       if (statChanged || isNewTurn) postH();
     }

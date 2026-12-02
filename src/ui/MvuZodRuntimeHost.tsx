@@ -248,19 +248,10 @@ export function MvuZodRuntimeHost({
     }
   }, [frontend?.worldbooks, scriptsSignature]);
 
+  // Note: `tavern:chatChanged` is broadcast uniformly to all mounted iframes by App.tsx.
   useEffect(() => {
-    if (chatSlot === prevChatSlotRef.current) return;
     prevChatSlotRef.current = chatSlot;
-    if (!scriptsSignature || !iframeLoadedRef.current) return;
-    try {
-      iframeRef.current?.contentWindow?.postMessage(
-        { type: 'tavern:chatChanged', chatId: chatSlot || 'default' },
-        '*',
-      );
-    } catch {
-      // ignore
-    }
-  }, [chatSlot, scriptsSignature]);
+  }, [chatSlot]);
 
   const srcDoc = useMemo(() => {
     if (!frontend || enabledScripts.length === 0) return '';

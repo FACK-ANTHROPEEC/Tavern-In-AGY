@@ -747,6 +747,7 @@ export function AppView() {
       composerTextRef.current = text;
       setComposerText(text);
       setStatusMsg(`发送失败: ${String(err)}`);
+      emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
     } finally {
       pendingUserTextRef.current = null;
       sendingRef.current = false;
@@ -1247,6 +1248,47 @@ export function AppView() {
     [],
   );
 
+  const emitHostEvent = useCallback(
+    (event: string, args: unknown[] = [], originWidgetId = '') => {
+      if (!event) return;
+      broadcastScopedVars({
+        type: 'tavern:hostEvent',
+        originWidgetId,
+        event,
+        args,
+      });
+      void eventSource.emit(event, ...args).catch(() => {});
+    },
+    [broadcastScopedVars, eventSource],
+  );
+
+  // Global cross-iframe event relay: forward eventEmit() from one sandbox iframe to all peer iframes & host eventSource
+  useEffect(() => {
+    const onBroadcast = (evt: MessageEvent) => {
+      const msg = evt.data;
+      if (!msg || typeof msg !== 'object' || msg.type !== 'tavern:eventBroadcast') return;
+      if (typeof msg.event !== 'string' || !msg.event) return;
+      const originWidgetId = typeof msg.widgetId === 'string' ? msg.widgetId : '';
+      const args = Array.isArray(msg.args) ? msg.args : [];
+      emitHostEvent(msg.event, args, originWidgetId);
+    };
+    window.addEventListener('message', onBroadcast);
+    return () => window.removeEventListener('message', onBroadcast);
+  }, [emitHostEvent]);
+
+  // Broadcast CHAT_CHANGED ('chat_id_changed') to all mounted iframes when active card or chat slot switches
+  const prevBroadcastScopeRef = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const slot = data?.activeChatSlot;
+    if (!slot) return;
+    const scopeKey = `${data?.config.activeCardId || ''}:${slot}`;
+    if (prevBroadcastScopeRef.current !== undefined && prevBroadcastScopeRef.current !== scopeKey) {
+      broadcastScopedVars({ type: 'tavern:chatChanged', chatId: slot });
+      void eventSource.emit(ST_EVENT_TYPES.CHAT_CHANGED, slot).catch(() => {});
+    }
+    prevBroadcastScopeRef.current = scopeKey;
+  }, [data?.config.activeCardId, data?.activeChatSlot, broadcastScopedVars, eventSource]);
+
   const persistScopedBucket = useCallback(
     (
       bucketKey: string,
@@ -1724,7 +1766,16 @@ export function AppView() {
                 const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
                 setJumpingGreeting(false);
                 setEditingOpening(false);
-                await callTool('story_app_select_greeting', { index: wrapped });
+                const ok = await callTool('story_app_select_greeting', { index: wrapped });
+                if (ok) {
+                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
+                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+                  emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [{
+                    input: currentOpening,
+                    output: allGreetings[wrapped] || '',
+                    character: activeCard,
+                  }]);
+                }
                 setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
               };
               return (
@@ -1761,6 +1812,8 @@ export function AppView() {
                               if (ok) {
                                 setEditingOpening(false);
                                 setStatusMsg('已保存开场白修改');
+                                emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [0]);
+                                emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
                               }
                             }}
                           >
@@ -1928,6 +1981,12 @@ export function AppView() {
                                 if (ok) {
                                   setEditingTurnId(null);
                                   setStatusMsg(`已保存第 #${t.index} 楼修改`);
+                                  const msgIdx = storedChat.findIndex(
+                                    (row) => !row.is_user && (row as { tavernTurnIndex?: number }).tavernTurnIndex === t.index,
+                                  );
+                                  const messageId = msgIdx >= 0 ? msgIdx : t.index;
+                                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [messageId]);
+                                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [messageId]);
                                 }
                               }}
                             >

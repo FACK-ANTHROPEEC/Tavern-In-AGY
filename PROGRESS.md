@@ -2,8 +2,12 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.6** 已发布（`dev` 与 `main` 同步，含社区 PR #8 融合、`scopedVariables` 单一数据源重构、子智能体不再内联渲染前端、温和思考块控长提示、导出安全扩展名白名单）；全量 23 套件 / 192 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.6+**（`dev` 在 `v0.8.6` 基础上完成 **酒馆助手 JS-Slash-Runner P0 兼容全量清零**：官方事件常量逐字对齐 + 跨 iframe 事件广播 + 缺失生命周期触发源 + `triggerSlash` 世界书五指令与 `|` 管道 + `Mvu.getMvuData` 历史楼层入参加固）；全量 **23 套件 / 194 用例全绿**，本地插件已同步最新构建。
 - **最近完成**：
+  - **酒馆助手（JS-Slash-Runner）P0 兼容适配清零（`st-context.ts` / `sandbox-shim.ts` / `App.tsx` / `MvuZodRuntimeHost.tsx` / `tests/director-hooks-and-sandbox.test.ts`）**：
+    - **事件系统逐字对齐**：对照 `N0VI028/JS-Slash-Runner` 源码将 `ST_EVENT_TYPES`/`tavern_events` 扩齐至 82 个官方常量（修正 `CHAT_CHANGED: 'chat_id_changed'`，保留 `GENERATION_AFTER_COMMANDS`/`characterDeleted`/`charManagementDropdown` 等原版特例），`IFRAME_EVENT_TYPES`/`iframe_events` 对齐 9 个官方常量；消息 ID 类事件自动 `parseInt` 归一化并清理双发；补齐 `eventClearListener`/`eventOnButton` 与 `eventSource.makeFirst/makeLast/emitAndWait`；
+    - **跨 iframe 事件总线与缺失触发源**：`App.tsx` 新增 `tavern:eventBroadcast` → `tavern:hostEvent` 中转（带 `originWidgetId` 防回环 + 安全序列化），补齐开场白切换（`MESSAGE_SWIPED`/`MESSAGE_UPDATED`/`CHARACTER_FIRST_MESSAGE_SELECTED`）、楼层/开场白编辑（`MESSAGE_EDITED`/`MESSAGE_UPDATED`）、发送中断（`GENERATION_STOPPED`）与全局槽位切换（`CHAT_CHANGED`）；
+    - **`triggerSlash` 世界书五指令 + `Mvu.getMvuData` 加固**：支持引号感知 `|` 管道、`{{pipe}}` 与 `/getcharbook` `/findentry` `/getentryfield` `/setentryfield` `/createentry`（复用现有世界书读写链路），静默消化 `/send ... || /trigger` 尾随重复触发；`Mvu.getMvuData` 兼容省略 `type` 只传 `{ message_id }` 的历史楼层查询。
   - **v0.8.6 收尾与安全加固**：
     - 统一 `chat` 作用域变量至 `scopedVariables` 单一数据源（移除冗余 `chat-variables/*.json` 双写与死 CSS，保留删除槽位自动清理）；
     - 移除 `story_commit_turn` 的 `_meta.ui`，彻底消除导演模式子智能体冗余渲染完整前端的开销；
@@ -74,7 +78,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` + 严格 UI `tsc --strict` 通过；`npm test` **23 套件 / 192 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,400.94 kB / gzip 386.09 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` 通过；`npm test` **23 套件 / 194 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,416.05 kB / gzip 389.90 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
