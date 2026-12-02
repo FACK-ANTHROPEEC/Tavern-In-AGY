@@ -233,13 +233,20 @@ export function MvuZodRuntimeHost({
     window.addEventListener('message', onMessage);
     return () => {
       window.removeEventListener('message', onMessage);
+    };
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+
+  // Only abort in-flight prepareGeneration calls when the host actually unmounts,
+  // never when callback props re-bind during a turn or stat update.
+  useEffect(() => {
+    return () => {
       for (const pending of pendingPreparesRef.current.values()) {
         window.clearTimeout(pending.timer);
         pending.resolve([]);
       }
       pendingPreparesRef.current.clear();
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, []);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current) return;

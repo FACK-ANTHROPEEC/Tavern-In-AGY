@@ -2210,11 +2210,14 @@ server.registerTool(
     inputSchema: {
       scope: z.enum(['chat', 'character', 'preset', 'global', 'script']),
       scriptId: z.string().optional(),
+      cardId: z.string().optional(),
+      chatSlot: z.string().optional(),
+      presetId: z.string().optional(),
       data: z.record(z.unknown()),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ scope, scriptId, data }) => {
+  async ({ scope, scriptId, cardId: targetCardId, chatSlot: targetChatSlot, presetId: targetPresetId, data }) => {
     // Defence in depth: the side-pane drops oversized payloads before calling, but any other
     // caller could still hand us something that would bloat sessions/default.json.
     let serializedChars = 0;
@@ -2238,9 +2241,10 @@ server.registerTool(
       };
     }
     const config = storage.getConfig();
-    const cardId = config.activeCardId || 'default';
-    const presetId = config.activePresetId || 'default';
-    const storyKey = getActiveStoryKey(config);
+    const cardId = targetCardId?.trim() || config.activeCardId || 'default';
+    const slotId = targetChatSlot?.trim() || config.activeChatSlots?.[cardId] || 'default';
+    const presetId = targetPresetId?.trim() || config.activePresetId || 'default';
+    const storyKey = resolveStoryKey(cardId, slotId);
     const session = storage.getSession(DEFAULT_SESSION_ID);
     const buckets = (session.scopedVariables ??= {});
     if (scope === 'chat') {

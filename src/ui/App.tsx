@@ -226,7 +226,7 @@ const scopedOversizeWarned = new Set<string>();
 
 export function AppView() {
   const appRef = useRef<App | null>(null);
-  const floorStatCacheRef = useRef<Map<string, Map<number, Record<string, unknown>>>>(new Map());
+  const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
   const scopedVarsRef = useRef<SandboxScopedVariables>({
     chat: {},
     character: {},
@@ -236,6 +236,11 @@ export function AppView() {
   });
   const scopedVarsRevRef = useRef<number>(0);
   const scopedContextKeyRef = useRef<string>('');
+  const scopedTargetRef = useRef<{ cardId: string; chatSlot: string; presetId: string }>({
+    cardId: 'default',
+    chatSlot: 'default',
+    presetId: 'default',
+  });
   const scopedPersistedJsonRef = useRef<Map<string, string>>(new Map());
   const scopedPendingRef = useRef<
     Map<
@@ -245,6 +250,7 @@ export function AppView() {
         scriptId?: string;
         data: Record<string, unknown>;
         json: string;
+        target: { cardId: string; chatSlot: string; presetId: string };
       }
     >
   >(new Map());
@@ -1004,8 +1010,8 @@ export function AppView() {
   }), [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
     data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   const storedChat = chatView.rows as unknown as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>;
-  const chatTargetsRef = useRef<Array<ChatRowTarget | null>>([]);
-  chatTargetsRef.current = chatView.targets;
+  const chatViewRef = useRef(chatView);
+  chatViewRef.current = chatView;
   function readWorldbookCached(name: string, format: 'native' | 'helper') {
     const app = appRef.current;
     if (!app) return Promise.reject(new Error('酒馆面板尚未连接'));
@@ -1293,6 +1299,7 @@ export function AppView() {
         scriptId?: string;
         data: Record<string, unknown>;
         json: string;
+        target: { cardId: string; chatSlot: string; presetId: string };
       },
     ) => {
       const app = appRef.current;
@@ -1317,6 +1324,9 @@ export function AppView() {
           arguments: {
             scope: entry.scope,
             ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
+            cardId: entry.target.cardId,
+            chatSlot: entry.target.chatSlot,
+            presetId: entry.target.presetId,
             data: entry.data,
           },
         })
@@ -1353,6 +1363,11 @@ export function AppView() {
         flushPendingScopedVars();
       }
       scopedContextKeyRef.current = activeScopedContextKey;
+      scopedTargetRef.current = {
+        cardId: data.config.activeCardId || 'default',
+        chatSlot: data.activeChatSlot || 'default',
+        presetId: data.config.activePresetId || 'default',
+      };
       scopedPersistedJsonRef.current.clear();
       const nextScoped: SandboxScopedVariables = {
         chat: data.scopedVariables.chat ?? {},
@@ -1422,7 +1437,13 @@ export function AppView() {
         return;
       }
 
-      scopedPendingRef.current.set(bucketKey, { scope, scriptId, data: nextData, json: serialized });
+      scopedPendingRef.current.set(bucketKey, {
+        scope,
+        scriptId,
+        data: nextData,
+        json: serialized,
+        target: { ...scopedTargetRef.current },
+      });
       const prevTimer = scopedPersistTimersRef.current.get(bucketKey);
       if (prevTimer) clearTimeout(prevTimer);
       const timer = setTimeout(() => {
@@ -1484,7 +1505,8 @@ export function AppView() {
     return results;
 
     async function applySandboxMessageOp(op: SandboxMessageOp): Promise<SandboxMessageResult> {
-      const targets = chatTargetsRef.current;
+      const currentChatView = chatViewRef.current;
+      const targets = currentChatView.targets;
       try {
         if (op.kind === 'edit') {
           const messageId = op.message_id;
@@ -1520,7 +1542,7 @@ export function AppView() {
         }
         if (op.kind === 'delete') {
           const ids = op.message_ids ?? [];
-          const lastIndex = chatView.lastTurnIndex;
+          const lastIndex = currentChatView.lastTurnIndex;
           const assistantTurnIds = new Set<string>();
           const userTurnIds = new Set<string>();
           for (const id of ids) {
@@ -1534,7 +1556,7 @@ export function AppView() {
             else userTurnIds.add(target.turnId);
           }
           for (const turnId of assistantTurnIds) {
-            const res = await callTool('story_app_rollback_turn', { turnId, inclusive: true });
+            const res = await callTool('story_app_rollback_turn', { turnId, inclusive: false });
             if (!res) return { ok: false, reason: '删除楼层失败' };
             userTurnIds.delete(turnId);
           }
@@ -1550,7 +1572,7 @@ export function AppView() {
       }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [cardKey, chatView]);
+  }, [cardKey]);
 
   const handleScriptError = useCallback((scriptName: string, message: string) => {
     setScriptErrors((prev) => {
@@ -1617,17 +1639,23 @@ export function AppView() {
   const floorStatMap = (() => {
     let bucket = floorStatCacheRef.current.get(floorScopeKey);
     if (!bucket) {
-      bucket = new Map<number, Record<string, unknown>>();
+      bucket = new Map<string, Record<string, unknown>>();
       floorStatCacheRef.current.set(floorScopeKey, bucket);
     }
-    const latestFloorIdx = allStoryTurns.length > 0 ? allStoryTurns[allStoryTurns.length - 1].index : 0;
+    // Prune stale turnIds from rolled-back or re-rolled branches so old timeline state never resurrects.
+    const validKeys = new Set<string>(['__opening__']);
+    for (const t of allStoryTurns) validKeys.add(t.turnId);
+    for (const key of Array.from(bucket.keys())) {
+      if (!validKeys.has(key)) bucket.delete(key);
+    }
+    const latestFloorKey = allStoryTurns.length > 0 ? allStoryTurns[allStoryTurns.length - 1].turnId : '__opening__';
     if (data.statData && Object.keys(data.statData).length > 0) {
-      bucket.set(latestFloorIdx, data.statData);
+      bucket.set(latestFloorKey, data.statData);
     }
     return bucket;
   })();
   const turnsWithCachedStat = allStoryTurns.map((t) => {
-    const cached = floorStatMap.get(t.index);
+    const cached = floorStatMap.get(t.turnId);
     return cached ? { ...t, statData: cached } : t;
   });
   const remainingOnServer = earlierPage?.earlierFloorCount ?? data.earlierFloorCount ?? 0;
@@ -2128,7 +2156,7 @@ export function AppView() {
                         memorySummaryDisplayMode={data.config.memoryPlugin?.summaryDisplayMode ?? 'fold'}
                         charName={activeCard?.name ?? '角色'}
                         userName={data.config.userName || 'User'}
-                        statData={floorStatMap.get(t.index) ?? data.statData ?? {}}
+                        statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
                         scopedVariables={activeScopedVars}
                         storyTurns={turnsWithCachedStat}
                         worldbookNames={frontend?.worldbookNames}

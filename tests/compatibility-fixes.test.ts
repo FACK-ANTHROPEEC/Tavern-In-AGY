@@ -842,4 +842,52 @@ describe('MCP App compatibility through the registered tools and resource', () =
       for (const m of matches) expect(m[1]).toContain('allow-downloads');
     }
   });
+
+  it('writes debounced scoped variable flushes back to their origin slot instead of clobbering the newly active slot', async () => {
+    const imported = await client.callTool({
+      name: 'story_app_import_card',
+      arguments: {
+        filename: 'slot-flush.json',
+        setActive: true,
+        jsonText: JSON.stringify({
+          spec: 'chara_card_v2',
+          data: { name: 'SlotHero', description: '', first_mes: 'hi' },
+        }),
+      },
+    });
+    const bootA = (imported.structuredContent as { config: { activeCardId: string }; activeChatSlot: string });
+    const cardId = bootA.config.activeCardId;
+    const slotA = bootA.activeChatSlot;
+
+    // Create & switch to a second playthrough slot and seed it with its own chat scoped variable
+    const createdB = await client.callTool({
+      name: 'story_app_new_chat_slot',
+      arguments: {},
+    });
+    const slotB = (createdB.structuredContent as { activeChatSlot: string }).activeChatSlot;
+    expect(slotB).not.toBe(slotA);
+    await client.callTool({
+      name: 'story_app_set_scoped_vars',
+      arguments: { scope: 'chat', cardId, chatSlot: slotB, data: { owner: 'B' } },
+    });
+
+    // Simulate a late debounced flush from slotA arriving AFTER backend already switched to slotB
+    await client.callTool({
+      name: 'story_app_set_scoped_vars',
+      arguments: { scope: 'chat', cardId, chatSlot: slotA, data: { owner: 'A-flushed' } },
+    });
+
+    // slotB must remain untouched
+    const bootB = await client.callTool({ name: 'story_app_bootstrap', arguments: {} });
+    expect((bootB.structuredContent as { scopedVariables: { chat: Record<string, unknown> } }).scopedVariables.chat)
+      .toEqual({ owner: 'B' });
+
+    // Switching back to slotA must see the flushed A data
+    const backToA = await client.callTool({
+      name: 'story_app_switch_chat_slot',
+      arguments: { slotId: slotA },
+    });
+    expect((backToA.structuredContent as { scopedVariables: { chat: Record<string, unknown> } }).scopedVariables.chat)
+      .toEqual({ owner: 'A-flushed' });
+  });
 });
