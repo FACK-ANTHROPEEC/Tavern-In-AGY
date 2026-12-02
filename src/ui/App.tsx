@@ -1521,7 +1521,8 @@ export function AppView() {
         if (op.kind === 'delete') {
           const ids = op.message_ids ?? [];
           const lastIndex = chatView.lastTurnIndex;
-          const removable: ChatRowTarget[] = [];
+          const assistantTurnIds = new Set<string>();
+          const userTurnIds = new Set<string>();
           for (const id of ids) {
             const target = targets[id];
             if (!target) return { ok: false, reason: '楼层不存在或尚未加载' };
@@ -1529,12 +1530,17 @@ export function AppView() {
             if (lastIndex === null || target.index !== lastIndex) {
               return { ok: false, reason: '仅支持删除最新楼层，历史楼层请用回滚' };
             }
-            removable.push(target);
+            if (target.kind === 'assistant') assistantTurnIds.add(target.turnId);
+            else userTurnIds.add(target.turnId);
           }
-          for (const target of removable) {
-            if (target.kind !== 'assistant') continue;
-            const res = await callTool('story_app_rollback_turn', { turnId: target.turnId, inclusive: true });
+          for (const turnId of assistantTurnIds) {
+            const res = await callTool('story_app_rollback_turn', { turnId, inclusive: true });
             if (!res) return { ok: false, reason: '删除楼层失败' };
+            userTurnIds.delete(turnId);
+          }
+          for (const turnId of userTurnIds) {
+            const res = await callTool('story_app_edit_turn', { turnId, userMessage: '' });
+            if (!res) return { ok: false, reason: '删除用户楼层失败' };
           }
           return { ok: true };
         }
@@ -1704,7 +1710,7 @@ export function AppView() {
         onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
-        onMutateMessages={handleMutateMessages}
+        onMutateMessages={readOnly ? undefined : handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />

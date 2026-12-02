@@ -360,7 +360,8 @@ export function sanitizeHelperScriptForInlineStage(content: string): string {
   let cursor = 0;
   if (/^[\t ]*(?:import|export)\b/m.test(content)) {
     const code = stripLiteral(content, { fillChar: '_' });
-    const tokens = /^[\t ]*(?:import|export)\b|[()[\]{}]/gm;
+    // Must also catch `...;import{...}from'...'` inside minified single-line scripts:/n    // anchoring on line start silently skipped every import after the first one.
+    const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
     const staticImport = /import\s*(?:(?:[$\p{ID_Continue}]+\s*,?\s*)?(?:\{[^}]*\}|\*\s+as\s+[$\p{ID_Continue}]+)?\s*from\s*)?(['"])[^'"\r\n]*\1(?:\s*(?:with|assert)\s*\{[^}]*\})?[ \t]*;?/uy;
     const exportPrefix = /export\s*(?:(\{[^}]*\}[ \t]*;?)|(default\b)\s*|(?=(?:const|let|var|function|async\s+function|class)\b))/y;
     const namedDeclaration = /^(?:(?:async\s+)?function\b\s*\*?\s*|class\s+)(?!extends\b)[$_\p{ID_Start}]/u;
@@ -1313,10 +1314,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const tail = () => (messages.length > 0 ? [messages[messages.length - 1]] : []);
     let raw = String(range).trim();
     if (raw === '-1') return tail();
+    const currentMsgId = getCurrentMessageId();
     // A bare currentMessageId macro must keep the "fall back to the newest floor" behaviour,
     // so it is resolved before generic macro substitution.
     if (raw === '{{currentMessageId}}') {
-      const cur = messages.find(function(m){ return m.message_id === CURRENT_ID; });
+      const cur = messages.find(function(m){ return m.message_id === currentMsgId; });
       return cur ? [cur] : tail();
     }
     // SillyTavern ranges routinely embed macros, e.g. '0-{{lastMessageId}}' or '{{n}}-{{lastMessageId}}'.
@@ -1325,7 +1327,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       raw = raw.replace(/\\{\\{\\s*([^{}]+?)\\s*\\}\\}/g, function(full, key){
         const name = String(key).toLowerCase();
         if (name === 'lastmessageid') return String(messages.length > 0 ? messages[messages.length - 1].message_id : -1);
-        if (name === 'currentmessageid') return String(CURRENT_ID);
+        if (name === 'currentmessageid') return String(currentMsgId);
         return full;
       }).trim();
     }
@@ -1439,15 +1441,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         if (typeof item.message !== 'string' || item.message_id === undefined || item.message_id === null) continue;
         let current;
+        let resolvedId;
         try {
           const resolved = resolveMessage(item.message_id);
           const vars = messageVariables(resolved.row, resolved.fromHost)[resolved.row.swipe_id ?? 0] ?? {};
           current = typeof resolved.row.mes === 'string' ? resolved.row.mes : (typeof resolved.row.message === 'string' ? resolved.row.message : String(vars.message ?? ''));
+          resolvedId = resolved.fromHost ? resolved.rows.indexOf(resolved.row) : resolved.row.message_id;
         } catch(e){
           continue;
         }
+        if (typeof resolvedId !== 'number' || !Number.isInteger(resolvedId) || resolvedId < 0) continue;
         if (item.message !== current) {
-          ops.push({ kind: 'edit', message_id: Number(item.message_id), message: item.message });
+          ops.push({ kind: 'edit', message_id: resolvedId, message: item.message });
         }
       }
     }
@@ -1488,7 +1493,19 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   function deleteChatMessages(ids, options){
     const list = (Array.isArray(ids) ? ids : [ids])
-      .map(function(value){ return Number(value); })
+      .map(function(value){
+        const num = Number(value);
+        if (!Number.isInteger(num)) return NaN;
+        if (num < 0) {
+          try {
+            const resolved = resolveMessage(num);
+            return resolved.fromHost ? resolved.rows.indexOf(resolved.row) : resolved.row.message_id;
+          } catch(e) {
+            return num;
+          }
+        }
+        return num;
+      })
       .filter(function(value){ return Number.isInteger(value); });
     if (list.length === 0) return Promise.resolve();
     return requestMessageMutation([{ kind: 'delete', message_ids: list }]).then(function(results){

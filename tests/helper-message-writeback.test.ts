@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 
 interface BootOptions {
-  chat: Array<{ mes: string; is_user: boolean; is_system?: boolean; is_hidden?: boolean }>;
+  chat: Array<{ mes: string; is_user: boolean; is_system?: boolean; is_hidden?: boolean; tavernTurnIndex?: number }>;
   currentMessageId?: number;
   statData?: Record<string, unknown>;
   fetchImpl?: (url: string, init?: { body?: string }) => Promise<unknown>;
@@ -151,6 +151,20 @@ describe('getChatMessages range parsing', () => {
       .map((row: { message_id: number }) => row.message_id);
     expect(hidden).toEqual([5]);
   });
+
+  it('resolves {{currentMessageId}} via host 0-based index rather than raw tavernTurnIndex', async () => {
+    const pairedChat = [
+      { mes: 'opening', is_user: false, tavernTurnIndex: 0 },  // 0
+      { mes: 'hello', is_user: true },                         // 1
+      { mes: 'turn one', is_user: false, tavernTurnIndex: 1 }, // 2
+      { mes: 'again', is_user: true },                         // 3
+      { mes: 'turn two', is_user: false, tavernTurnIndex: 2 }, // 4
+    ];
+    const { TH } = await runShim({ chat: pairedChat, currentMessageId: 1 });
+    expect(TH.getCurrentMessageId()).toBe(2);
+    expect(TH.getChatMessages('{{currentMessageId}}').map((r: { message_id: number }) => r.message_id)).toEqual([2]);
+    expect(TH.getChatMessages('0-{{currentMessageId}}').map((r: { message_id: number }) => r.message_id)).toEqual([0, 1, 2]);
+  });
 });
 
 describe('setChatMessages write-back', () => {
@@ -165,6 +179,15 @@ describe('setChatMessages write-back', () => {
     expect(request).toBeTruthy();
     expect(request?.ops).toEqual([{ kind: 'edit', message_id: 2, message: 'rewritten turn one' }]);
 
+    reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: true }] });
+    await expect(pending).resolves.toBeUndefined();
+  });
+
+  it('normalizes negative message_id (e.g. -1) to the resolved 0-based host index before sending edit op', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT });
+    const pending = TH.setChatMessages([{ message_id: -1, message: 'rewritten latest' }]);
+    const request = posted.find((msg) => msg.type === 'tavern:mutateMessages');
+    expect(request?.ops).toEqual([{ kind: 'edit', message_id: 4, message: 'rewritten latest' }]);
     reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: true }] });
     await expect(pending).resolves.toBeUndefined();
   });
@@ -204,6 +227,15 @@ describe('createChatMessages / deleteChatMessages', () => {
     const request = posted.find((msg) => msg.type === 'tavern:mutateMessages');
     expect(request?.ops).toEqual([{ kind: 'delete', message_ids: [4, 3] }]);
     reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: false, reason: '仅支持删除最新楼层' }] });
+    await expect(pending).resolves.toBeUndefined();
+  });
+
+  it('resolves negative delete ids (e.g. -1) to 0-based host indices', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT });
+    const pending = TH.deleteChatMessages([-1]);
+    const request = posted.find((msg) => msg.type === 'tavern:mutateMessages');
+    expect(request?.ops).toEqual([{ kind: 'delete', message_ids: [4] }]);
+    reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: true }] });
     await expect(pending).resolves.toBeUndefined();
   });
 
