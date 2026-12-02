@@ -54,32 +54,6 @@ body {
   gap: 6px;
 }
 
-.diagnostic-reader {
-  display: flex;
-  flex-direction: column;
-  height: 100vh;
-}
-.diagnostic-reader > .app-shell { flex: 1; min-height: 0; }
-.reader-diagnostics, .reader-diagnostics > div:not([hidden]) {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-.reader-diagnostics {
-  padding: 2px 8px;
-  font: 12px/1.4 system-ui, sans-serif;
-}
-.reader-diagnostics:has(button[aria-expanded="true"]) { background: #eef8f2; color: #153e30; }
-.reader-diagnostics button, .reader-diagnostics select {
-  font: inherit;
-  color: #204838;
-  background: #f5fbf7;
-  border: 1px solid #7ca28c;
-  border-radius: 4px;
-  cursor: pointer;
-}
-
 .main-scroll {
   flex: 1;
   min-height: 0;

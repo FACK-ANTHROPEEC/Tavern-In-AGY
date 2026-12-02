@@ -894,12 +894,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return key;
   }
   function pushScopedVarUpdate(scope, data, scriptId){
-    if (scope === 'chat') {
-      const host = parentContext();
-      if (host?.replaceChatVariables) {
-        try { host.replaceChatVariables(cloneDeep(data || {}), statWriteScope()); } catch(e){}
-      }
-    }
     try {
       window.parent.postMessage({
         widgetId: WID,
@@ -936,13 +930,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function isScopeOption(val){
     return Boolean(val && typeof val === 'object' && !Array.isArray(val) && typeof val.type === 'string');
   }
-  function readChatScopeData(){
-    const hostVars = parentContext()?.chatMetadata?.variables;
-    if (hostVars && typeof hostVars === 'object' && Object.keys(hostVars).length > 0) {
-      return Object.assign({}, cloneDeep(SCOPED_VARS.chat), cloneDeep(hostVars));
-    }
-    return SCOPED_VARS.chat;
-  }
   function readScopeTarget(option){
     if (!isScopeOption(option) || option.type === 'message') {
       if (isScopeOption(option) && option.type === 'message' && option.message_id !== undefined && option.message_id !== 'latest' && option.message_id !== -1 && option.message_id !== '-1') {
@@ -957,13 +944,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (t === 'script') {
       return { kind: 'script', scriptId: option.script_id, data: getScriptScopeBucket(option.script_id) };
     }
-    if (t === 'chat') {
-      return { kind: 'chat', data: readChatScopeData() };
-    }
-    if (t === 'global' || t === 'character' || t === 'preset') {
+    if (t === 'chat' || t === 'global' || t === 'character' || t === 'preset') {
       return { kind: t, data: SCOPED_VARS[t] };
     }
-    return { kind: 'chat', data: readChatScopeData() };
+    return { kind: 'chat', data: SCOPED_VARS.chat };
   }
   function writeScopeTarget(target, nextObj, option){
     const cleaned = cloneDeep(nextObj && typeof nextObj === 'object' ? nextObj : {});
@@ -1006,7 +990,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       cloneDeep(SCOPED_VARS.global),
       cloneDeep(SCOPED_VARS.preset),
       cloneDeep(SCOPED_VARS.character),
-      cloneDeep(readChatScopeData()),
+      cloneDeep(SCOPED_VARS.chat),
       statSnap,
       { stat_data: statSnap },
     );
@@ -2520,7 +2504,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:chatChanged') {
-      localChatVariables = {};
+      SCOPED_VARS.chat = {};
       chatId = msg.chatId || 'default';
       eventEmit(tavern_events.CHAT_CHANGED, chatId);
       eventEmit(eventTypes.CHAT_CHANGED, chatId);

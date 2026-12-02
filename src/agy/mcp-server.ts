@@ -464,7 +464,9 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
     chatSlots,
     activeChatSlot,
-    chatVariables: opts?.slimForPanelOpen ? undefined : storage.getChatVariables(storyKey),
+    chatVariables: opts?.slimForPanelOpen
+      ? undefined
+      : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
     dataDir: storage.rootDir,
   };
 }
@@ -2006,7 +2008,19 @@ server.registerTool(
     }
     const storyKey = resolveStoryKey(config.activeCardId, slotId);
     storyLog.deleteSlot(storyKey);
-    storage.deleteChatVariables(storyKey);
+    const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
+    if (sessionForCleanup.scopedVariables) {
+      let cleaned = false;
+      if (sessionForCleanup.scopedVariables.chatByStoryKey && storyKey in sessionForCleanup.scopedVariables.chatByStoryKey) {
+        delete sessionForCleanup.scopedVariables.chatByStoryKey[storyKey];
+        cleaned = true;
+      }
+      if (sessionForCleanup.scopedVariables.scriptByStoryKey && storyKey in sessionForCleanup.scopedVariables.scriptByStoryKey) {
+        delete sessionForCleanup.scopedVariables.scriptByStoryKey[storyKey];
+        cleaned = true;
+      }
+      if (cleaned) storage.saveSession(sessionForCleanup);
+    }
     const currentSlot = config.activeChatSlots?.[config.activeCardId] || 'default';
     let next = config;
     if (currentSlot === slotId) {
@@ -2041,10 +2055,14 @@ server.registerTool(
       throw new Error('聊天存档已切换');
     }
     const key = getActiveStoryKey(config);
-    const current = storage.getChatVariables(key);
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const current = session.scopedVariables?.chatByStoryKey?.[key] ?? {};
     if (!isDeepStrictEqual(current, variables)) {
       if (!isDeepStrictEqual(current, previous)) throw new Error('聊天变量已变更，请刷新后重试');
-      storage.saveChatVariables(key, variables);
+      session.scopedVariables ??= {};
+      session.scopedVariables.chatByStoryKey ??= {};
+      session.scopedVariables.chatByStoryKey[key] = variables;
+      storage.saveSession(session);
     }
     return { content: [], structuredContent: { saved: true } };
   },

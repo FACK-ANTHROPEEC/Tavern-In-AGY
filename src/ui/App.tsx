@@ -15,7 +15,6 @@ import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost
 import { FloorRenderer } from './FloorRenderer';
 import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
-import { createChatVariables } from './chat-variables';
 import {
   isProseBeautifierScript,
   type SandboxScopedVariables,
@@ -914,15 +913,6 @@ export function AppView() {
   const frontend = loadedFrontend;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
-  const chatVariables = useMemo(() => createChatVariables(data?.chatVariables ?? {}, readOnly ? undefined : async (previous, variables) => {
-    const result = await appRef.current?.callServerTool({
-      name: 'story_app_set_chat_variables', arguments: { cardId: cardKey, chatSlot: slotKey, previous, variables },
-    });
-    if (!result?.structuredContent?.saved) throw new Error('聊天变量未保存，请刷新后重试');
-  }, error => setStatusMsg(String(error))), [cardKey, slotKey, readOnly]);
-  useLayoutEffect(() => {
-    if (data?.chatVariables) chatVariables.sync(data.chatVariables);
-  }, [data?.chatVariables, chatVariables]);
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
   // A new turn can notify scripts before the saved snapshots arrive. Keep the last two
   // observed assistant states available until their persisted versions have been read.
@@ -1109,10 +1099,12 @@ export function AppView() {
       chatCompletionSettings: activePreset?.samplingMeta ?? {},
       // The AGY model's tokenizer is not exposed here. UTF-8 bytes give card budget checks a conservative estimate.
       getTokenCountAsync: async (value: string) => new TextEncoder().encode(String(value)).length,
-      chatMetadata: { variables: chatVariables.read() },
+      chatMetadata: { variables: scopedVarsRef.current.chat ?? {} },
       replaceChatVariables: (value: Record<string, unknown>, scope: { cardId?: string; chatSlot: string }) => {
         if (scope.cardId !== cardKey || scope.chatSlot !== slotKey) throw new Error('聊天存档已切换');
-        chatVariables.replace(value);
+        const nextData = value && typeof value === 'object' && !Array.isArray(value) ? structuredClone(value) : {};
+        scopedVarsRef.current.chat = nextData;
+        window.postMessage({ type: 'tavern:updateScopedVars', widgetId: '', scope: 'chat', data: nextData }, '*');
       },
       eventSource, eventTypes: ST_EVENT_TYPES, getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
       ToolManager: toolRegistry.ToolManager,
