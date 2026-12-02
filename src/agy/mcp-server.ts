@@ -2267,18 +2267,58 @@ server.registerTool(
   'story_app_edit_turn',
   {
     title: 'Edit Story Turn Narrative',
-    description: 'Edit a committed turn narrative in the local JSONL story log.',
+    description: 'Edit a committed turn narrative and/or its user message in the local JSONL story log.',
     inputSchema: {
       turnId: z.string(),
-      narrative: z.string(),
+      narrative: z.string().optional(),
+      userMessage: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, narrative }) => {
+  async ({ turnId, narrative, userMessage }) => {
     const config = storage.getConfig();
-    storyLog.editTurn(getActiveStoryKey(config), turnId, narrative);
+    const storyKey = getActiveStoryKey(config);
+    if (narrative === undefined && userMessage === undefined) {
+      throw new Error('narrative 与 userMessage 至少需要提供一个');
+    }
+    if (narrative !== undefined) {
+      storyLog.editTurn(storyKey, turnId, narrative);
+    }
+    if (userMessage !== undefined) {
+      storyLog.editTurnUserMessage(storyKey, turnId, userMessage);
+    }
     return {
       content: [{ type: 'text', text: 'turn edited' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_append_turn',
+  {
+    title: 'Append Assistant Floor',
+    description: 'Append an assistant floor from script-supplied text without a model round-trip (TavernHelper.createChatMessages).',
+    inputSchema: {
+      narrative: z.string(),
+      userMessage: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ narrative, userMessage }) => {
+    const config = storage.getConfig();
+    const storyKey = getActiveStoryKey(config);
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const text = storyTurnText(narrative);
+    const turn = storyLog.appendTurn(storyKey, {
+      narrative: text.narrative,
+      ...(text.displayNarrative !== undefined ? { displayNarrative: text.displayNarrative } : {}),
+      ...(text.memorySummary ? { memorySummary: text.memorySummary } : {}),
+      ...(userMessage?.trim() ? { userMessage: userMessage.trim() } : {}),
+      statData: session.statData,
+    });
+    return {
+      content: [{ type: 'text', text: `appended turn #${turn.index}` }],
       structuredContent: buildBootstrapPayload(),
     };
   },

@@ -6,6 +6,8 @@ import type { SandboxExportHandler } from './export-bridge';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
+  normalizeSandboxMessageOps,
+  type SandboxMessageMutator,
   type SandboxRegexScript,
   type SandboxScopedVariables,
   type SandboxWorldbookEntry,
@@ -38,6 +40,7 @@ interface MvuZodRuntimeHostProps {
   onSettlementPreview?: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
+  onMutateMessages?: SandboxMessageMutator;
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string) => void;
   onNotice?: (text: string) => void;
@@ -67,6 +70,7 @@ export function MvuZodRuntimeHost({
   onSettlementPreview,
   onGetWorldbook,
   onReplaceWorldbook,
+  onMutateMessages,
   onSchemaCountChange,
   onScriptError,
   onNotice,
@@ -200,6 +204,28 @@ export function MvuZodRuntimeHost({
         }
       } else if (msg.type === 'tavern:worldbookReplace' && typeof msg.bookName === 'string' && Array.isArray(msg.entries)) {
         onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
+      } else if (msg.type === 'tavern:mutateMessages' && typeof msg.requestId === 'string') {
+        const requestId = msg.requestId;
+        const ops = normalizeSandboxMessageOps(msg.ops);
+        const reply = (results: Array<{ ok: boolean; reason?: string }>) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { widgetId, type: 'tavern:mutateMessagesResult', requestId, results },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (!onMutateMessages) {
+          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+        } else if (ops.length === 0) {
+          reply([]);
+        } else {
+          void onMutateMessages(ops).then(reply, (error) => {
+            reply(ops.map(() => ({ ok: false, reason: String(error) })));
+          });
+        }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
         onScriptError?.(typeof msg.scriptName === 'string' ? msg.scriptName : 'script', msg.message);
       }
@@ -213,7 +239,7 @@ export function MvuZodRuntimeHost({
       }
       pendingPreparesRef.current.clear();
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
 
   useEffect(() => {
     if (!scriptsSignature || !iframeLoadedRef.current) return;

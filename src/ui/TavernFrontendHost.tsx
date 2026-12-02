@@ -4,8 +4,10 @@ import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
 import type { SandboxExportHandler } from './export-bridge';
 import {
   buildSandboxedSrcDoc,
+  normalizeSandboxMessageOps,
   parseSlashCommandToMessage,
   type SandboxCharData,
+  type SandboxMessageMutator,
   type SandboxRegexScript,
   type SandboxScopedVariables,
   type SandboxStatUpdate,
@@ -51,6 +53,7 @@ interface TavernFrontendHostProps {
   onUpdateStatData: SandboxStatUpdate;
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
+  onMutateMessages?: SandboxMessageMutator;
   onScriptError?: (scriptName: string, message: string) => void;
 }
 
@@ -72,6 +75,7 @@ export function TavernFrontendHost({
   onUpdateStatData,
   onGetWorldbook,
   onReplaceWorldbook,
+  onMutateMessages,
   onScriptError,
 }: TavernFrontendHostProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
@@ -138,6 +142,28 @@ export function TavernFrontendHost({
         }
       } else if (msg.type === 'tavern:worldbookReplace' && typeof msg.bookName === 'string' && Array.isArray(msg.entries)) {
         onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
+      } else if (msg.type === 'tavern:mutateMessages' && typeof msg.requestId === 'string') {
+        const requestId = msg.requestId;
+        const ops = normalizeSandboxMessageOps(msg.ops);
+        const reply = (results: Array<{ ok: boolean; reason?: string }>) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: 'tavern:mutateMessagesResult', requestId, results },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (!onMutateMessages) {
+          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+        } else if (ops.length === 0) {
+          reply([]);
+        } else {
+          void onMutateMessages(ops).then(reply, (error) => {
+            reply(ops.map(() => ({ ok: false, reason: String(error) })));
+          });
+        }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
         const name = typeof msg.scriptName === 'string' ? msg.scriptName : 'script';
         setHostLog(`脚本异常 [${name}]：${msg.message}`);
@@ -148,7 +174,7 @@ export function TavernFrontendHost({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onScriptError, onApiProxy, onExportFile]);
+  }, [widgetId, onSendSlashOrMessage, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onScriptError, onApiProxy, onExportFile]);
 
   // Push live stat updates to mounted iframe without remounting
   useEffect(() => {

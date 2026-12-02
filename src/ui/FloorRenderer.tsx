@@ -12,7 +12,9 @@ import { extractMemorySummary, stripMemorySummaryTags } from '../core/memory-eng
 import {
   buildProseBeautifierSrcDoc,
   buildSandboxedSrcDoc,
+  normalizeSandboxMessageOps,
   parseSlashCommandAction,
+  type SandboxMessageMutator,
   type SandboxScopedVariables,
   proseTextToStMesHtml,
   type SandboxWorldbookEntry,
@@ -55,6 +57,7 @@ interface FloorRendererProps {
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onSelectGreeting?: (index: number) => void;
+  onMutateMessages?: SandboxMessageMutator;
 }
 
 function renderProseText(text: string, keyPrefix: string) {
@@ -115,6 +118,7 @@ function InlineRegexWidget({
   onGetWorldbook,
   onReplaceWorldbook,
   onSelectGreeting,
+  onMutateMessages,
 }: {
   cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
@@ -202,11 +206,33 @@ function InlineRegexWidget({
         }
       } else if (msg.type === 'tavern:worldbookReplace' && typeof msg.bookName === 'string' && Array.isArray(msg.entries)) {
         onReplaceWorldbook?.(msg.bookName, msg.entries as SandboxWorldbookEntry[], Boolean(msg.allowEmpty));
+      } else if (msg.type === 'tavern:mutateMessages' && typeof msg.requestId === 'string') {
+        const requestId = msg.requestId;
+        const ops = normalizeSandboxMessageOps(msg.ops);
+        const reply = (results: Array<{ ok: boolean; reason?: string }>) => {
+          try {
+            iframeRef.current?.contentWindow?.postMessage(
+              { type: 'tavern:mutateMessagesResult', requestId, results },
+              '*',
+            );
+          } catch {
+            // ignore
+          }
+        };
+        if (!onMutateMessages) {
+          reply(ops.map(() => ({ ok: false, reason: '宿主暂不支持楼层写回' })));
+        } else if (ops.length === 0) {
+          reply([]);
+        } else {
+          void onMutateMessages(ops).then(reply, (error) => {
+            reply(ops.map(() => ({ ok: false, reason: String(error) })));
+          });
+        }
       }
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onApiProxy, onExportFile]);
+  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onExportFile]);
 
   // Push live stat updates into the mounted iframe without rebuilding srcDoc
   useEffect(() => {
@@ -439,6 +465,7 @@ export function FloorRenderer({
   onGetWorldbook,
   onReplaceWorldbook,
   onSelectGreeting,
+  onMutateMessages,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
     const healed = closeDanglingCotTags(narrative);
@@ -577,6 +604,7 @@ export function FloorRenderer({
             onGetWorldbook={onGetWorldbook}
             onReplaceWorldbook={onReplaceWorldbook}
             onSelectGreeting={onSelectGreeting}
+            onMutateMessages={onMutateMessages}
           />
         );
       })}

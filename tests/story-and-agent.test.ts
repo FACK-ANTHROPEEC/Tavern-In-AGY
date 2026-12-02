@@ -58,6 +58,39 @@ describe('StoryLogStore (JSONL story log & rollback)', () => {
     expect(store.rollbackToTurn('card-1', t1.turnId, false)).toHaveLength(0);
   });
 
+  it('edits and clears a turn user message without touching the narrative', () => {
+    const dir = makeTmpDir();
+    const store = new StoryLogStore(dir);
+    const turn = store.appendTurn('card-user-message', {
+      userMessage: 'Original ask.',
+      narrative: 'Original reply.',
+    });
+
+    store.editTurnUserMessage('card-user-message', turn.turnId, 'Rewritten ask.');
+    const edited = store.readTurns('card-user-message')[0];
+    expect(edited.userMessage).toBe('Rewritten ask.');
+    expect(edited.narrative).toBe('Original reply.');
+
+    store.editTurnUserMessage('card-user-message', turn.turnId, '   ');
+    const cleared = store.readTurns('card-user-message')[0];
+    expect(cleared.userMessage).toBeUndefined();
+    expect(cleared.narrative).toBe('Original reply.');
+
+    // Unknown turn ids are a no-op rather than an exception.
+    expect(store.editTurnUserMessage('card-user-message', 'missing', 'x')).toHaveLength(1);
+  });
+
+  it('keeps script-appended floors indexed and stat-snapshot aware', () => {
+    const dir = makeTmpDir();
+    const store = new StoryLogStore(dir);
+    const first = store.appendTurn('card-append', { narrative: 'First.' });
+    const second = store.appendTurn('card-append', { narrative: 'Second.', statData: { hp: 5 } });
+    const turns = store.readTurns('card-append');
+    expect(turns.map((t) => t.index)).toEqual([1, 2]);
+    expect(turns.map((t) => t.turnId)).toEqual([first.turnId, second.turnId]);
+    expect(turns[1].statData).toEqual({ hp: 5 });
+  });
+
   it('supports non-destructive multi-playthrough chat slots per card', () => {
     const dir = makeTmpDir();
     const store = new StoryLogStore(dir);

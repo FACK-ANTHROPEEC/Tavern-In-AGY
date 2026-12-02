@@ -103,6 +103,42 @@ export interface StatWriteScope {
 }
 export type SandboxStatUpdate = (statData: Record<string, unknown>, scope?: StatWriteScope) => void;
 
+/** A single cross-frame floor mutation requested by card scripts (setChatMessages & friends). */
+export interface SandboxMessageOp {
+  kind: 'edit' | 'create' | 'delete';
+  message_id?: number;
+  message?: string;
+  role?: 'user' | 'assistant' | 'system';
+  message_ids?: number[];
+}
+export interface SandboxMessageResult {
+  ok: boolean;
+  reason?: string;
+}
+export type SandboxMessageMutator = (ops: SandboxMessageOp[]) => Promise<SandboxMessageResult[]>;
+
+const MAX_SCRIPT_MESSAGE_CHARS = 200_000;
+
+/** Validates postMessage payloads coming from card iframes before they reach the MCP tools. */
+export function normalizeSandboxMessageOps(raw: unknown): SandboxMessageOp[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SandboxMessageOp[] = [];
+  for (const item of raw.slice(0, 50)) {
+    if (!item || typeof item !== 'object') continue;
+    const op = item as Record<string, unknown>;
+    if (op.kind === 'edit' && Number.isInteger(op.message_id) && typeof op.message === 'string') {
+      out.push({ kind: 'edit', message_id: op.message_id as number, message: op.message.slice(0, MAX_SCRIPT_MESSAGE_CHARS) });
+    } else if (op.kind === 'create' && typeof op.message === 'string'
+      && (op.role === 'user' || op.role === 'assistant' || op.role === 'system')) {
+      out.push({ kind: 'create', role: op.role, message: op.message.slice(0, MAX_SCRIPT_MESSAGE_CHARS) });
+    } else if (op.kind === 'delete' && Array.isArray(op.message_ids)) {
+      const ids = op.message_ids.filter((value): value is number => Number.isInteger(value)).slice(0, 200);
+      if (ids.length > 0) out.push({ kind: 'delete', message_ids: ids });
+    }
+  }
+  return out;
+}
+
 export interface SandboxShimOptions {
   widgetId: string;
   cardId?: string;
@@ -518,6 +554,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const CHAT = ${safeJsonForInlineScript(chatMessages)};
   const CURRENT_ID = ${safeJsonForInlineScript(currentId)};
   let LAST_MESSAGE_ID = CHAT.length > 0 ? CHAT[CHAT.length - 1].message_id : CURRENT_ID;
+  // Text handed to the composer by createChatMessages()/\/setinput, so a following /trigger can send it.
+  let STAGED_INPUT = '';
   const FIXED_STAT_FLOOR = ${safeJsonForInlineScript(opts.currentMessageId === undefined ? false : statFloorId)};
   let writeTurnId = ${safeJsonForInlineScript(opts.storyTurns?.at(-1)?.turnId ?? null)};
   let writeGreetingIndex = ${safeJsonForInlineScript(opts.activeGreetingIndex ?? null)};
@@ -553,7 +591,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   )};
   const WORLDBOOK_CACHE = new Map();
   const PENDING_WB_REQS = new Map();
+  const PENDING_MSG_REQS = new Map();
   let wbReqSeq = 0;
+  let msgReqSeq = 0;
   if (Array.isArray(WORLDBOOKS)) {
     for (let i = 0; i < WORLDBOOKS.length; i++) {
       const b = WORLDBOOKS[i];
@@ -1270,20 +1310,44 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (range === undefined || range === null || range === '') {
       return messages;
     }
-    const raw = String(range).trim();
-    if (raw === '-1' || raw === '{{lastMessageId}}') {
-      return messages.length > 0 ? [messages[messages.length - 1]] : [];
-    }
+    const tail = () => (messages.length > 0 ? [messages[messages.length - 1]] : []);
+    let raw = String(range).trim();
+    if (raw === '-1') return tail();
+    // A bare currentMessageId macro must keep the "fall back to the newest floor" behaviour,
+    // so it is resolved before generic macro substitution.
     if (raw === '{{currentMessageId}}') {
       const cur = messages.find(function(m){ return m.message_id === CURRENT_ID; });
-      return cur ? [cur] : (messages.length > 0 ? [messages[messages.length - 1]] : []);
+      return cur ? [cur] : tail();
     }
+    // SillyTavern ranges routinely embed macros, e.g. '0-{{lastMessageId}}' or '{{n}}-{{lastMessageId}}'.
+    // Resolve them first so the numeric patterns below actually match instead of falling back to "all".
+    if (raw.indexOf('{{') >= 0) {
+      raw = raw.replace(/\\{\\{\\s*([^{}]+?)\\s*\\}\\}/g, function(full, key){
+        const name = String(key).toLowerCase();
+        if (name === 'lastmessageid') return String(messages.length > 0 ? messages[messages.length - 1].message_id : -1);
+        if (name === 'currentmessageid') return String(CURRENT_ID);
+        return full;
+      }).trim();
+    }
+    if (raw.indexOf('{{') >= 0) return messages;
+    if (raw === '-1') return tail();
+    const asMessageId = value => value < 0 ? messages.at(value)?.message_id : value;
+    const sliceByRange = function(startValue, endValue){
+      const start = asMessageId(startValue);
+      const end = asMessageId(endValue);
+      if (start === undefined || end === undefined || start > end) return [];
+      return messages.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
+    };
     const rangeMatch = raw.match(/^(-?\\d+)\\s*-\\s*(-?\\d+)$/);
     if (rangeMatch) {
-      const asMessageId = value => value < 0 ? messages.at(value)?.message_id : value;
-      const start = asMessageId(Number(rangeMatch[1]));
-      const end = asMessageId(Number(rangeMatch[2]));
-      return messages.filter(function(m){ return m.message_id >= start && m.message_id <= end; });
+      return sliceByRange(Number(rangeMatch[1]), Number(rangeMatch[2]));
+    }
+    // Open-ended ranges such as '0-' or '-5-' run through the newest floor.
+    const openEndMatch = raw.match(/^(-?\\d+)\\s*-\\s*$/);
+    if (openEndMatch) {
+      const lastId = messages.length > 0 ? messages[messages.length - 1].message_id : undefined;
+      if (lastId === undefined) return [];
+      return sliceByRange(Number(openEndMatch[1]), lastId);
     }
     const num = Number(raw);
     if (!Number.isNaN(num)) {
@@ -1297,7 +1361,43 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return messages;
   }
 
-  function setChatMessages(messages){
+  // Floor text/hide/swipe edits and floor creation/deletion live in the host: the true chat is
+  // derived from the JSONL story log, never from sandbox memory. This bridge mirrors the
+  // worldbook request/response pattern so scripts still get a promise they can await.
+  function requestMessageMutation(ops){
+    if (!Array.isArray(ops) || ops.length === 0) return Promise.resolve([]);
+    if (!window.parent || window.parent === window) {
+      console.warn('[TavernHelper] 楼层写回不可用：当前 iframe 没有宿主桥接。');
+      return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
+    }
+    return new Promise(function(resolve){
+      const reqId = 'msg-' + (++msgReqSeq) + '-' + Date.now();
+      // Never reject: a timeout in a decorative iframe must not break the card script.
+      const timer = setTimeout(function(){
+        PENDING_MSG_REQS.delete(reqId);
+        console.warn('[TavernHelper] 楼层写回超时，宿主未响应。');
+        resolve(ops.map(function(){ return { ok: false, reason: 'timeout' }; }));
+      }, 15000);
+      PENDING_MSG_REQS.set(reqId, {
+        resolve: function(results){
+          clearTimeout(timer);
+          PENDING_MSG_REQS.delete(reqId);
+          resolve(Array.isArray(results) ? results : []);
+        },
+      });
+      try {
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:mutateMessages', requestId: reqId, ops: ops }, '*');
+      } catch(e){
+        clearTimeout(timer);
+        PENDING_MSG_REQS.delete(reqId);
+        console.warn('[TavernHelper] 楼层写回不可用：' + String(e));
+        resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
+      }
+    });
+  }
+
+  function setChatMessages(messages, options){
+    const ops = [];
     if (Array.isArray(messages)) {
       // Check the entire batch before sending even a greeting selection or a stat write.
       for (const item of messages) {
@@ -1331,8 +1431,68 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (data?.stat_data && typeof data.stat_data === 'object') {
           replaceVariables(data.stat_data, { type: 'message', message_id: item.message_id, swipe_id: item.swipe_id });
         }
+        if (typeof item.message !== 'string' || item.message_id === undefined || item.message_id === null) continue;
+        let current;
+        try {
+          const resolved = resolveMessage(item.message_id);
+          const vars = messageVariables(resolved.row, resolved.fromHost)[resolved.row.swipe_id ?? 0] ?? {};
+          current = typeof resolved.row.mes === 'string' ? resolved.row.mes : (typeof resolved.row.message === 'string' ? resolved.row.message : String(vars.message ?? ''));
+        } catch(e){
+          continue;
+        }
+        if (item.message !== current) {
+          ops.push({ kind: 'edit', message_id: Number(item.message_id), message: item.message });
+        }
       }
     }
+    if (ops.length === 0) return Promise.resolve();
+    return requestMessageMutation(ops).then(function(results){
+      warnMutationFailures('setChatMessages', results);
+      return undefined;
+    });
+  }
+
+  function warnMutationFailures(label, results){
+    if (!Array.isArray(results)) return;
+    for (let i = 0; i < results.length; i++){
+      const res = results[i];
+      if (res && res.ok === false && res.reason && res.reason !== 'timeout' && res.reason !== 'no-host') {
+        console.warn('[TavernHelper] ' + label + ' 未生效：' + res.reason);
+      }
+    }
+  }
+
+  function createChatMessages(messages, options){
+    const ops = [];
+    if (Array.isArray(messages)) {
+      for (const item of messages) {
+        if (!item || typeof item !== 'object') continue;
+        if (typeof item.message !== 'string') continue;
+        const role = item.role === 'user' ? 'user' : item.role === 'assistant' ? 'assistant' : 'system';
+        if (role === 'user') STAGED_INPUT = item.message;
+        ops.push({ kind: 'create', role: role, message: item.message });
+      }
+    }
+    if (ops.length === 0) return Promise.resolve();
+    return requestMessageMutation(ops).then(function(results){
+      warnMutationFailures('createChatMessages', results);
+      return undefined;
+    });
+  }
+
+  function deleteChatMessages(ids, options){
+    const list = (Array.isArray(ids) ? ids : [ids])
+      .map(function(value){ return Number(value); })
+      .filter(function(value){ return Number.isInteger(value); });
+    if (list.length === 0) return Promise.resolve();
+    return requestMessageMutation([{ kind: 'delete', message_ids: list }]).then(function(results){
+      warnMutationFailures('deleteChatMessages', results);
+      return undefined;
+    });
+  }
+
+  function rotateChatMessages(){
+    console.warn('[TavernHelper] rotateChatMessages 未支持：TavernInAGY 的楼层顺序由 JSONL 故事日志决定。');
     return Promise.resolve();
   }
 
@@ -1646,10 +1806,30 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         continue;
       }
+      const setInputMatch = part.match(/^\\/setinput\\s+([\\s\\S]+)$/i);
+      if (setInputMatch) STAGED_INPUT = substitudeMacros(setInputMatch[1].trim());
       if (/^\\/(?:send|sendas)\\b/i.test(part)) {
         hasSendCommand = true;
       } else if (/^\\/trigger\\b/i.test(part) && hasSendCommand) {
         // Our /send already triggers generation; swallow trailing /trigger in the same chain cleanly.
+        continue;
+      } else if (/^\\/trigger\\b/i.test(part)) {
+        // SillyTavern's /trigger sends whatever is currently in the composer. Card scripts almost
+        // always reach here right after createChatMessages() or /setinput, so replay that text.
+        const staged = String(STAGED_INPUT || '');
+        if (!staged.trim()) {
+          console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
+          continue;
+        }
+        const waitForReply = /\\bawait\\s*=\\s*true\\b/i.test(part);
+        if (waitForReply) console.warn('[TavernSlash] /trigger await=true 暂无法等待生成结束，已按非等待方式发送。');
+        // A preceding /setinput would win the host's first-match dispatch, so fold it into this send.
+        for (let f = forwarded.length - 1; f >= 0; f--){
+          if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
+        }
+        forwarded.push('/send ' + staged);
+        STAGED_INPUT = '';
+        hasSendCommand = true;
         continue;
       }
       if (part.startsWith('/') && !/^\\/(?:send|sendas|setinput|swipes-go|trigger)\\b/i.test(part)) {
@@ -1962,6 +2142,142 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     };
   }
 
+  // ---- Script-driven completion (TavernHelper.generate / generateRaw) ----
+  // TavernInAGY has no default backend completion channel, so both functions require the card to
+  // supply an OpenAI-compatible endpoint via custom_api (opt-in: 设置 → 允许外部模型 API 转发).
+  function pickFirstString(){
+    for (let i = 0; i < arguments.length; i++){
+      const value = arguments[i];
+      if (typeof value === 'string' && value.trim()) return value.trim();
+    }
+    return '';
+  }
+  function resolveCustomApi(customApi, params){
+    const src = (customApi && typeof customApi === 'object') ? customApi : {};
+    const raw = (params && typeof params === 'object') ? params : {};
+    return {
+      custom_url: pickFirstString(src.apiurl, src.api_url, src.url, src.custom_url, raw.custom_url, raw.reverse_proxy),
+      proxy_password: pickFirstString(src.key, src.apiKey, src.api_key, src.password, src.proxy_password, raw.proxy_password),
+      model: pickFirstString(src.model, raw.model),
+    };
+  }
+  function generationHistory(maxHistory){
+    let rows = [];
+    try { rows = getChatMessages('0-{{lastMessageId}}'); } catch(e){ rows = []; }
+    const limit = typeof maxHistory === 'number' && maxHistory >= 0 ? Math.floor(maxHistory) : rows.length;
+    const selected = limit >= rows.length ? rows : rows.slice(rows.length - limit);
+    const out = [];
+    for (let i = 0; i < selected.length; i++){
+      const row = selected[i];
+      const content = typeof row.message === 'string' ? row.message : '';
+      if (!content) continue;
+      out.push({ role: row.role === 'user' ? 'user' : row.role === 'system' ? 'system' : 'assistant', content: content });
+    }
+    return out;
+  }
+  function buildGenerationMessages(params){
+    const ordered = Array.isArray(params.ordered_prompts) ? params.ordered_prompts : null;
+    const out = [];
+    const push = function(role, content){
+      const text = substitudeMacros(String(content == null ? '' : content));
+      if (!text) return;
+      out.push({ role: role === 'user' || role === 'assistant' ? role : 'system', content: text });
+    };
+    if (!ordered || ordered.length === 0){
+      if (typeof params.user_input === 'string' && params.user_input.trim()) {
+        push('user', params.user_input);
+      } else {
+        const history = generationHistory(params.max_chat_history);
+        for (let i = 0; i < history.length; i++) out.push(history[i]);
+      }
+      return out;
+    }
+    for (let i = 0; i < ordered.length; i++){
+      const item = ordered[i];
+      if (typeof item === 'string'){
+        const key = item.trim().toLowerCase();
+        if (key === 'chat_history') {
+          const history = generationHistory(params.max_chat_history);
+          for (let h = 0; h < history.length; h++) out.push(history[h]);
+        } else if (key === 'user_input') {
+          push('user', params.user_input);
+        } else if (key === 'char_description') {
+          push('system', CHAR_DATA.description);
+        } else if (key === 'char_personality') {
+          push('system', CHAR_DATA.personality);
+        } else if (key === 'scenario') {
+          push('system', CHAR_DATA.scenario);
+        } else if (key === 'world_info_before' || key === 'world_info_after' || key === 'persona_description' || key === 'dialogue_examples') {
+          // Not assembled here: TavernInAGY injects world info through its own prompt pipeline.
+        } else {
+          console.warn('[TavernHelper] generate: 未支持的 ordered_prompts 标识 ' + item);
+        }
+        continue;
+      }
+      if (item && typeof item === 'object' && typeof item.content === 'string') push(item.role, item.content);
+    }
+    return out;
+  }
+  async function runScriptGeneration(params, isRaw){
+    const request = (params && typeof params === 'object') ? params : {};
+    const generationId = pickFirstString(request.generation_id) || ('gen-' + Date.now());
+    const api = resolveCustomApi(request.custom_api, request);
+    const label = isRaw ? 'generateRaw' : 'generate';
+    if (!api.custom_url) {
+      const reason = label + ' 需要卡片在 custom_api.apiurl 中填写外部模型地址；TavernInAGY 不提供默认补全通道。';
+      console.warn('[TavernHelper] ' + reason);
+      throw new Error(reason);
+    }
+    const messages = buildGenerationMessages(request);
+    const injects = (!isRaw && Array.isArray(request.injects)) ? request.injects : [];
+    for (let i = 0; i < injects.length; i++){
+      const injection = injects[i];
+      if (!injection || typeof injection.content !== 'string' || !injection.content.trim()) continue;
+      const depth = typeof injection.depth === 'number' && injection.depth >= 0 ? Math.floor(injection.depth) : 0;
+      const index = Math.max(0, messages.length - depth);
+      messages.splice(index, 0, {
+        role: injection.role === 'user' || injection.role === 'assistant' ? injection.role : 'system',
+        content: substitudeMacros(injection.content),
+      });
+    }
+    if (messages.length === 0) throw new Error(label + ' 没有可发送的消息');
+    try { await emitPairAndWait(iframe_events.GENERATION_STARTED, null, generationId); } catch(e){}
+    let text = '';
+    let failure = '';
+    try {
+      const payload = { messages: messages, model: api.model || '', stream: false, custom_url: api.custom_url };
+      if (api.proxy_password) payload.proxy_password = api.proxy_password;
+      const response = await fetch('/api/backends/chat-completions/generate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      let body = null;
+      try { body = await response.json(); } catch(e){ body = null; }
+      if (!response.ok) {
+        failure = (body && body.error && body.error.message) || ('HTTP ' + response.status);
+      } else {
+        const choice = body && Array.isArray(body.choices) ? body.choices[0] : null;
+        let content = choice ? (choice.message ? choice.message.content : choice.text) : (body ? body.text : '');
+        if (Array.isArray(content)) content = content.map(function(part){ return part && typeof part.text === 'string' ? part.text : ''; }).join('');
+        text = typeof content === 'string' ? content : '';
+      }
+    } catch(e){
+      failure = String(e && e.message ? e.message : e);
+    }
+    if (request.should_stream) {
+      try { await emitPairAndWait(iframe_events.STREAM_TOKEN_RECEIVED_FULLY, null, text, generationId); } catch(e){}
+    }
+    try { await emitPairAndWait(iframe_events.GENERATION_ENDED, null, text, generationId); } catch(e){}
+    if (failure) {
+      console.warn('[TavernHelper] ' + label + ' 失败：' + failure);
+      throw new Error(failure);
+    }
+    return text;
+  }
+  function generate(params){ return runScriptGeneration(params, false); }
+  function generateRaw(params){ return runScriptGeneration(params, true); }
+
   const TavernHelper = {
     getVariables,
     getAllVariables,
@@ -1973,6 +2289,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     updateVariablesWith,
     getChatMessages,
     setChatMessages,
+    createChatMessages,
+    deleteChatMessages,
+    rotateChatMessages,
     getCurrentMessageId,
     getLastMessageId,
     initializeGlobal,
@@ -1993,6 +2312,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     eventClearAll,
     injectPrompts,
     uninjectPrompts,
+    generate,
+    generateRaw,
     formatAsTavernRegexedString,
     getWorldbookNames,
     getCharWorldbookNames,
@@ -2648,6 +2969,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.updateVariablesWith = updateVariablesWith;
   window.getChatMessages = getChatMessages;
   window.setChatMessages = setChatMessages;
+  window.createChatMessages = createChatMessages;
+  window.deleteChatMessages = deleteChatMessages;
+  window.rotateChatMessages = rotateChatMessages;
   window.getCurrentMessageId = getCurrentMessageId;
   window.getLastMessageId = getLastMessageId;
   window.substitudeMacros = substitudeMacros;
@@ -2665,6 +2989,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.eventClearAll = eventClearAll;
   window.injectPrompts = injectPrompts;
   window.uninjectPrompts = uninjectPrompts;
+  window.generate = generate;
+  window.generateRaw = generateRaw;
   window.getWorldbookNames = getWorldbookNames;
   window.getCharWorldbookNames = getCharWorldbookNames;
   window.getCharLorebooks = getCharLorebooks;
@@ -2827,6 +3153,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         PENDING_WB_REQS.delete(msg.requestId);
         pending.resolve(Array.isArray(msg.entries) ? msg.entries : [], Boolean(msg.found));
       }
+      return;
+    }
+    if (msg.type === 'tavern:mutateMessagesResult' && typeof msg.requestId === 'string') {
+      const pending = PENDING_MSG_REQS.get(msg.requestId);
+      if (pending) pending.resolve(Array.isArray(msg.results) ? msg.results : []);
       return;
     }
     if (msg.type === 'tavern:worldbookSync') {

@@ -17,11 +17,20 @@ import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import {
   isProseBeautifierScript,
+  type SandboxMessageMutator,
+  type SandboxMessageOp,
+  type SandboxMessageResult,
   type SandboxScopedVariables,
   type SandboxStatUpdate,
   type SandboxWorldbookEntry,
 } from './sandbox-shim';
 import { unpackCharacterCardPng } from './png-unpack';
+
+/** Where a visible chat row actually lives in the JSONL story log. */
+type ChatRowTarget =
+  | { kind: 'greeting'; greetingIndex: number }
+  | { kind: 'assistant'; turnId: string; index: number }
+  | { kind: 'user'; turnId: string; index: number };
 
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
@@ -986,30 +995,43 @@ export function AppView() {
   const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
   const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
   const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
-  const storedChat = useMemo(() => {
+  const chatView = useMemo(() => {
     const user = data?.config.userName || 'User', character = activeCard?.name || 'Character';
     const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
     const turns = data?.storyTurns ?? [];
     const openingSwipe = activeCard?.activeGreetingIndex ?? 0;
     const greetings = activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''];
-    return [
-      ...(opening !== undefined ? [{
+    const rows: Array<Record<string, unknown>> = [];
+    const targets: Array<ChatRowTarget | null> = [];
+    if (opening !== undefined) {
+      rows.push({
         ...row(character, opening, false), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
         variables: greetings.map((_, i) => i === openingSwipe && turns.length === 0 ? { stat_data: data?.statData ?? {} } : {}),
-      }] : []),
-      ...turns.flatMap((turn, i) => [
-        ...(turn.userMessage ? [{ ...row(user, turn.userMessage, true), variables: [{}] }] : []),
-        { ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
-          get variables() {
-            const stat = i === turns.length - 1 ? data?.statData : savedSnapshots.has(turn.turnId)
-              ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);
-            return [stat == null ? {} : { stat_data: stat }];
-          },
+      });
+      targets.push({ kind: 'greeting', greetingIndex: openingSwipe });
+    }
+    turns.forEach((turn, i) => {
+      if (turn.userMessage) {
+        rows.push({ ...row(user, turn.userMessage, true), variables: [{}] });
+        targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
+      }
+      rows.push({
+        ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
+        get variables() {
+          const stat = i === turns.length - 1 ? data?.statData : savedSnapshots.has(turn.turnId)
+            ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);
+          return [stat == null ? {} : { stat_data: stat }];
         },
-      ]),
-    ];
+      });
+      targets.push({ kind: 'assistant', turnId: turn.turnId, index: turn.index });
+    });
+    return { rows, targets, lastTurnIndex: turns.at(-1)?.index ?? null };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
     data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
+  const storedChat = chatView.rows as unknown as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>;
+  const chatTargetsRef = useRef<Array<ChatRowTarget | null>>([]);
+  chatTargetsRef.current = chatView.targets;
   function readWorldbookCached(name: string, format: 'native' | 'helper') {
     const app = appRef.current;
     if (!app) return Promise.reject(new Error('酒馆面板尚未连接'));
@@ -1475,6 +1497,81 @@ export function AppView() {
     [cardKey, eventSource],
   );
 
+  /**
+   * Applies floor mutations requested by card scripts (TavernHelper.setChatMessages /
+   * createChatMessages / deleteChatMessages). The real chat is derived from the JSONL story log,
+   * so every write goes through an MCP tool and then a bootstrap refresh.
+   */
+  const handleMutateMessages = useCallback<SandboxMessageMutator>(async (ops: SandboxMessageOp[]) => {
+    const results: SandboxMessageResult[] = [];
+    for (const op of ops) {
+      results.push(await applySandboxMessageOp(op));
+    }
+    return results;
+
+    async function applySandboxMessageOp(op: SandboxMessageOp): Promise<SandboxMessageResult> {
+      const targets = chatTargetsRef.current;
+      try {
+        if (op.kind === 'edit') {
+          const messageId = op.message_id;
+          const target = typeof messageId === 'number' ? targets[messageId] : null;
+          if (!target) return { ok: false, reason: '楼层不存在或尚未加载' };
+          const text = op.message ?? '';
+          if (target.kind === 'greeting') {
+            const res = await callTool('story_app_edit_greeting', { index: target.greetingIndex, content: text });
+            if (!res) return { ok: false, reason: '开场白写入失败' };
+          } else if (target.kind === 'assistant') {
+            const res = await callTool('story_app_edit_turn', { turnId: target.turnId, narrative: text });
+            if (!res) return { ok: false, reason: '正文写入失败' };
+          } else {
+            const res = await callTool('story_app_edit_turn', { turnId: target.turnId, userMessage: text });
+            if (!res) return { ok: false, reason: '用户消息写入失败' };
+          }
+          if (typeof messageId === 'number') emitHostEvent(ST_EVENT_TYPES.MESSAGE_EDITED, [messageId]);
+          return { ok: true };
+        }
+        if (op.kind === 'create') {
+          const text = op.message ?? '';
+          if (op.role === 'user') {
+            // Matches SillyTavern: the text only lands in the input box, no generation is started.
+            composerTextRef.current = text;
+            setComposerText(text);
+            return { ok: true };
+          }
+          if (op.role === 'assistant') {
+            const res = await callTool('story_app_append_turn', { narrative: text });
+            return res ? { ok: true } : { ok: false, reason: '追加楼层失败' };
+          }
+          return { ok: false, reason: '暂不支持插入 system 楼层' };
+        }
+        if (op.kind === 'delete') {
+          const ids = op.message_ids ?? [];
+          const lastIndex = chatView.lastTurnIndex;
+          const removable: ChatRowTarget[] = [];
+          for (const id of ids) {
+            const target = targets[id];
+            if (!target) return { ok: false, reason: '楼层不存在或尚未加载' };
+            if (target.kind === 'greeting') return { ok: false, reason: '开场白楼层不可删除' };
+            if (lastIndex === null || target.index !== lastIndex) {
+              return { ok: false, reason: '仅支持删除最新楼层，历史楼层请用回滚' };
+            }
+            removable.push(target);
+          }
+          for (const target of removable) {
+            if (target.kind !== 'assistant') continue;
+            const res = await callTool('story_app_rollback_turn', { turnId: target.turnId, inclusive: true });
+            if (!res) return { ok: false, reason: '删除楼层失败' };
+          }
+          return { ok: true };
+        }
+        return { ok: false, reason: '未知操作' };
+      } catch (err) {
+        return { ok: false, reason: String(err) };
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [cardKey, chatView]);
+
   const handleScriptError = useCallback((scriptName: string, message: string) => {
     setScriptErrors((prev) => {
       const exists = prev.some((e) => e.scriptName === scriptName && e.message === message);
@@ -1633,6 +1730,7 @@ export function AppView() {
         onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
+        onMutateMessages={handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
@@ -1871,6 +1969,7 @@ export function AppView() {
                       onUpdateStatData={handleSilentStatUpdate}
                       onGetWorldbook={handleGetWorldbook}
                       onReplaceWorldbook={handleReplaceWorldbook}
+                      onMutateMessages={handleMutateMessages}
                       onSelectGreeting={selectGreeting}
                     />
                   )}
@@ -2063,6 +2162,7 @@ export function AppView() {
                         onUpdateStatData={handleSilentStatUpdate}
                         onGetWorldbook={handleGetWorldbook}
                         onReplaceWorldbook={handleReplaceWorldbook}
+                        onMutateMessages={handleMutateMessages}
                       />
                     )}
                   </div>
@@ -3134,6 +3234,7 @@ export function AppView() {
                     onUpdateStatData={handleSilentStatUpdate}
                     onGetWorldbook={handleGetWorldbook}
                     onReplaceWorldbook={handleReplaceWorldbook}
+                    onMutateMessages={handleMutateMessages}
                     onScriptError={handleScriptError}
                   />
                 ) : (
