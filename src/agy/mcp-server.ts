@@ -33,6 +33,8 @@ const __dirname = path.dirname(__filename);
 
 const APP_URI = 'ui://story-studio/app.html';
 const DEFAULT_SESSION_ID = 'default';
+/** Keep in sync with MAX_SCOPED_VARS_JSON_CHARS in src/ui/App.tsx (front-end pre-check). */
+const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 
 const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
@@ -423,7 +425,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
 
 const server = new McpServer({
   name: 'tavern-in-agy',
-  version: '0.8.4',
+  version: '0.8.5',
 });
 
 // UI Resource (SEP-1865 MCP App) with dynamic image-host CSP resourceDomains
@@ -1895,6 +1897,28 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ scope, scriptId, data }) => {
+    // Defence in depth: the side-pane drops oversized payloads before calling, but any other
+    // caller could still hand us something that would bloat sessions/default.json.
+    let serializedChars = 0;
+    try {
+      serializedChars = JSON.stringify(data ?? {}).length;
+    } catch {
+      return {
+        content: [{ type: 'text', text: `scoped_vars(${scope}) rejected: payload is not serializable` }],
+        isError: true,
+      };
+    }
+    if (serializedChars > MAX_SCOPED_VARS_JSON_CHARS) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: `scoped_vars(${scope}) rejected: ${serializedChars} chars exceeds limit ${MAX_SCOPED_VARS_JSON_CHARS}`,
+          },
+        ],
+        isError: true,
+      };
+    }
     const config = storage.getConfig();
     const cardId = config.activeCardId || 'default';
     const presetId = config.activePresetId || 'default';

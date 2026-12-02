@@ -2,7 +2,7 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.4+（`dev` 分支，待切 v0.8.5）**，已合并社区 PR #3–#7，并完成酒馆助手兼容 Phase 1、跨楼层作用域变量热同步与持久化（C-lite）、前端/美化渲染通用修复；全量 16 套件 / 114 用例全绿，本地插件已同步最新构建。
+- **当前阶段**：**v0.8.5**（`main` 与 `dev` 同步），已合并社区 PR #3–#7，并完成酒馆助手兼容 Phase 1、跨楼层作用域变量热同步与持久化（C-lite）、前端/美化渲染通用修复；全量 16 套件 / 114 用例全绿，本地插件已同步最新构建。
 - **最近完成**：
   - **跨楼层作用域变量热同步与持久化（C-lite，`types.ts` / `mcp-server.ts` / `sandbox-shim.ts` / `App.tsx` / `FloorRenderer.tsx` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx`）**：
     - `SessionRuntime.scopedVariables` 在现有 `session.json` 中按 `storyKey`/`cardId`/`presetId` 分桶持久化 `chat`/`script`/`character`/`preset`/`global`，零新增文件、不污染 `stat_data`；`buildBootstrapPayload` 仅下发当前激活槽位快照，新增 `story_app_set_scoped_vars` 工具；

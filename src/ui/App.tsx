@@ -196,6 +196,16 @@ interface BootstrapData {
 
 type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 
+/**
+ * Hard cap for a single persisted scoped-variable bucket. Protects `sessions/default.json`
+ * from being inflated by base64 blobs, battle logs, or runaway tick state. 256 KB is far above
+ * anything a normal card stores in chat/script scope, and far below anything that would make the
+ * full-file `saveSession` rewrite hurt.
+ */
+const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
+/** Warn once per bucket so a per-tick writer cannot flood the console. */
+const scopedOversizeWarned = new Set<string>();
+
 export function AppView() {
   const appRef = useRef<App | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<number, Record<string, unknown>>>>(new Map());
@@ -268,7 +278,7 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
 
   useEffect(() => {
-    const app = new App({ name: 'TavernInAGY', version: '0.8.4' }, {});
+    const app = new App({ name: 'TavernInAGY', version: '0.8.5' }, {});
     appRef.current = app;
 
     app.ontoolresult = (result) => {
@@ -803,6 +813,19 @@ export function AppView() {
     ) => {
       const app = appRef.current;
       if (!app) return;
+      // Oversized payloads are dropped BEFORE they reach the MCP tool: the tool call would be
+      // rejected server-side anyway, but marking it persisted here stops the 1500ms debounce from
+      // retrying (and re-warning) forever while a card keeps ticking.
+      if (entry.json.length > MAX_SCOPED_VARS_JSON_CHARS) {
+        scopedPersistedJsonRef.current.set(bucketKey, entry.json);
+        if (!scopedOversizeWarned.has(bucketKey)) {
+          scopedOversizeWarned.add(bucketKey);
+          console.warn(
+            `[TavernInAGY] scoped variables "${bucketKey}" are ${entry.json.length} chars (limit ${MAX_SCOPED_VARS_JSON_CHARS}); kept in memory only, not persisted.`,
+          );
+        }
+        return;
+      }
       scopedPersistedJsonRef.current.set(bucketKey, entry.json);
       app
         .callServerTool({
