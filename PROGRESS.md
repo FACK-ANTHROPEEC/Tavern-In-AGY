@@ -2,8 +2,13 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.6+ · 酒馆助手 P0 兼容清零（第二轮）**。基于 `N0VI028/JS-Slash-Runner` 全量 API 表 + 1058 张真实卡（345 张带脚本、848 个脚本、28 MB）的实测统计，补齐三条"脚本主动写回"链路：楼层文本/新建/删除写回（`tavern:mutateMessages`）、`generate`/`generateRaw` 外部模型补全、`getChatMessages` range 宏与开区间解析；全量 **25 套件 / 219 用例全绿**。
+- **当前阶段**：**v0.8.7 · 安全沙箱化（QuickJS WASM EJS）+ 核心数据一致性修复 + 长对话性能优化 + 酒馆助手 P0 写回闭环**。全量 **26 套件 / 232 用例全绿**。
 - **最近完成**：
+  - **v0.8.7 安全加固、核心修 Bug 与长对话性能优化**：
+    - **QuickJS WASM EJS 沙箱（根治本地 RCE）**：`ejs-engine.ts` 彻底移除宿主 `ejs.render`，将 `lodash.min.js` + `ejs.min.js` 载入 QuickJS WASM 沙箱，走 JSON 单进单出（零宿主回调桥接）、200ms 超时 / 16MB 内存 / 128KB 栈限制与原型链污染递归过滤，未初始化不回退宿主执行；`hook-session-start.ts` / `hook-pre-invocation.ts` 通过 `hasEjsInAssets()` 按需懒加载预热；仅当模板含 `getwi` 时序列化传入 `wiMap` 避免大世界书 OOM；新增 `vitest.config.ts` 预热配置与 `tests/ejs-sandbox-security.test.ts`（9 用例）；
+    - **CSP `connectDomains` 收敛 & 插件升级依赖同步**：`mcp-server.ts` 将 `connectDomains` 收敛为静态可信公共 CDN 白名单 `TRUSTED_CONNECT_DOMAINS`（`resourceDomains` 仍保持动态图床）；`scripts/install-plugin.mjs` 修复实目录拷贝模式下旧 `node_modules` 跳过新增依赖的升级坑；
+    - **4 项高危状态/数据 Bug 修复**：`App.tsx` 修复 `deleteChatMessages` 误传 `inclusive: true` 导致删楼永远无操作；`mcp-server.ts` / `App.tsx` 修复切卡/切槽位 1.5s 防抖 `scopedVariables` 跨存档覆写（携带源 `cardId`/`chatSlot`/`presetId` 精确落盘）；`MvuZodRuntimeHost.tsx` / `App.tsx` 将 `pendingPreparesRef` 清理移至仅卸载 `useEffect`，修复战前 `prepareGeneration` 被依赖抖动掐断；`floorStatCacheRef` 改为按唯一 `turnId` 缓存并自动裁剪，修复回滚/重 Roll 复活旧分支状态；
+    - **长对话 Hook 性能优化**：`transcript-reader.ts` 改为 `openSync`/`readSync` 尾部定长 O(1) 读取（默认 1 MiB，`readLastUserInputStamp` 未命中自动扩至 4 MiB），告别几十 MB 轨迹文件全量双读卡顿。
   - **酒馆助手 P0 兼容（楼层写回 / 脚本补全 / range 解析）**：
     - **楼层写回通道**：`sandbox-shim.ts` 新增 `requestMessageMutation()`（沿用世界书写回 requestId + 15s 兜底 resolve，永不 reject）+ `PENDING_MSG_REQS`；`setChatMessages` 现在把 `message` 文本差异转成 `{kind:'edit'}` 上抛，`createChatMessages`（user→写入输入框、assistant→追加楼层）、`deleteChatMessages`（仅最新楼层，回滚）、`rotateChatMessages`（显式 warn 空实现）全部落地；`triggerSlash` 补齐裸 `/trigger`（回放 `createChatMessages`/`/setinput` 暂存文本为 `/send`，并把同链 `/setinput` 折叠掉以免宿主首个匹配吃掉发送），使「建楼→触发生成」这条卡组主流链路真正闭环；`MvuZodRuntimeHost` / `TavernFrontendHost` / `FloorRenderer` 三处宿主统一 `tavern:mutateMessages` → `normalizeSandboxMessageOps()` 校验（50 op / 20 万字 / 整数 ID）→ 回 `tavern:mutateMessagesResult`；
     - **App 侧解析**：`storedChat` 重构为 `chatView{rows,targets,lastTurnIndex}`，`chatTargetsRef` 把可见楼层号映射到 `greeting | assistant turn | user turn`，`handleMutateMessages` 分别走 `story_app_edit_greeting` / `story_app_edit_turn`（新增 `userMessage` 入参）/ `story_app_append_turn`（新工具）/ `story_app_rollback_turn`；`story-log.ts` 新增 `editTurnUserMessage()`（空串=清除）；失败原因回传脚本侧统一 `console.warn`，不再静默；
@@ -86,7 +91,7 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` 通过；`npm test` **23 套件 / 195 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,418.82 kB / gzip 390.47 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **26 套件 / 232 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,439.68 kB / gzip 396.50 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
