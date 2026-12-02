@@ -1366,6 +1366,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // worldbook request/response pattern so scripts still get a promise they can await.
   function requestMessageMutation(ops){
     if (!Array.isArray(ops) || ops.length === 0) return Promise.resolve([]);
+    // The prose beautifier runs in an isolated (cross-origin) iframe with no host bridge; fail fast
+    // instead of leaving the script waiting on the 15s fallback timer.
+    if (${Boolean(opts.liteProseMode)}) {
+      console.warn('[TavernHelper] 正文美化沙箱不支持楼层写回，请改在卡片脚本中调用。');
+      return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
+    }
     if (!window.parent || window.parent === window) {
       console.warn('[TavernHelper] 楼层写回不可用：当前 iframe 没有宿主桥接。');
       return Promise.resolve(ops.map(function(){ return { ok: false, reason: 'no-host' }; }));
@@ -3059,6 +3065,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (msg.type === 'tavern:hostEvent' && typeof msg.event === 'string' && msg.event) {
       if (evt.source !== window.parent && evt.source !== window) return;
       if (typeof msg.originWidgetId === 'string' && msg.originWidgetId && msg.originWidgetId === WID) return;
+      // Once any floor is sent (by a script or by the user typing), the staged /trigger text is
+      // consumed; keeping it would let a later bare /trigger resend an old line.
+      if (msg.event === tavern_events.MESSAGE_SENT) STAGED_INPUT = '';
       const done = emitLocal(msg.event, Array.isArray(msg.args) ? msg.args : []);
       postH();
       if (done && typeof done.then === 'function') done.then(postH, postH);

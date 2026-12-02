@@ -32,6 +32,61 @@ type ChatRowTarget =
   | { kind: 'assistant'; turnId: string; index: number }
   | { kind: 'user'; turnId: string; index: number };
 
+export interface ChatRowSourceTurn {
+  turnId: string;
+  index: number;
+  userMessage?: string;
+  narrative: string;
+}
+
+export interface ChatRowBuildInput {
+  opening?: string;
+  characterName: string;
+  userName: string;
+  activeGreetingIndex: number;
+  greetings: string[];
+  turns: ChatRowSourceTurn[];
+  statData?: Record<string, unknown>;
+  savedSnapshots: Map<string, Record<string, unknown> | null>;
+  recentSnapshots: Map<string, Record<string, unknown> | null>;
+}
+
+/**
+ * Builds the SillyTavern-shaped chat array plus a row-index -> story-log target map.
+ * `rows[i]` and `targets[i]` must always describe the same floor, otherwise a helper script's
+ * setChatMessages(message_id) would rewrite the wrong turn.
+ */
+export function buildChatRows(input: ChatRowBuildInput) {
+  const { opening, characterName: character, userName: user, activeGreetingIndex: openingSwipe,
+    greetings, turns, statData, savedSnapshots, recentSnapshots } = input;
+  const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
+  const rows: Array<Record<string, unknown>> = [];
+  const targets: Array<ChatRowTarget | null> = [];
+  if (opening !== undefined) {
+    rows.push({
+      ...row(character, opening, false), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
+      variables: greetings.map((_, i) => i === openingSwipe && turns.length === 0 ? { stat_data: statData ?? {} } : {}),
+    });
+    targets.push({ kind: 'greeting', greetingIndex: openingSwipe });
+  }
+  turns.forEach((turn, i) => {
+    if (turn.userMessage) {
+      rows.push({ ...row(user, turn.userMessage, true), variables: [{}] });
+      targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
+    }
+    rows.push({
+      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
+      get variables() {
+        const stat = i === turns.length - 1 ? statData : savedSnapshots.has(turn.turnId)
+          ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);
+        return [stat == null ? {} : { stat_data: stat }];
+      },
+    });
+    targets.push({ kind: 'assistant', turnId: turn.turnId, index: turn.index });
+  });
+  return { rows, targets, lastTurnIndex: turns.at(-1)?.index ?? null };
+}
+
 if (typeof window !== 'undefined') {
   const w = window as unknown as Record<string, unknown>;
   w.__TAVERN_ZOD4__ = zod4;
@@ -995,39 +1050,18 @@ export function AppView() {
   const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
   const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
   const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
-  const chatView = useMemo(() => {
-    const user = data?.config.userName || 'User', character = activeCard?.name || 'Character';
-    const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
-    const turns = data?.storyTurns ?? [];
-    const openingSwipe = activeCard?.activeGreetingIndex ?? 0;
-    const greetings = activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''];
-    const rows: Array<Record<string, unknown>> = [];
-    const targets: Array<ChatRowTarget | null> = [];
-    if (opening !== undefined) {
-      rows.push({
-        ...row(character, opening, false), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
-        variables: greetings.map((_, i) => i === openingSwipe && turns.length === 0 ? { stat_data: data?.statData ?? {} } : {}),
-      });
-      targets.push({ kind: 'greeting', greetingIndex: openingSwipe });
-    }
-    turns.forEach((turn, i) => {
-      if (turn.userMessage) {
-        rows.push({ ...row(user, turn.userMessage, true), variables: [{}] });
-        targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
-      }
-      rows.push({
-        ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0,
-        get variables() {
-          const stat = i === turns.length - 1 ? data?.statData : savedSnapshots.has(turn.turnId)
-            ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);
-          return [stat == null ? {} : { stat_data: stat }];
-        },
-      });
-      targets.push({ kind: 'assistant', turnId: turn.turnId, index: turn.index });
-    });
-    return { rows, targets, lastTurnIndex: turns.at(-1)?.index ?? null };
+  const chatView = useMemo(() => buildChatRows({
+    opening,
+    characterName: activeCard?.name || 'Character',
+    userName: data?.config.userName || 'User',
+    activeGreetingIndex: activeCard?.activeGreetingIndex ?? 0,
+    greetings: activeCard?.allGreetings?.length ? activeCard.allGreetings : [opening ?? ''],
+    turns: data?.storyTurns ?? [],
+    statData: data?.statData,
+    savedSnapshots,
+    recentSnapshots,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
+  }), [opening, activeCard?.name, activeCard?.activeGreetingIndex, activeCard?.allGreetings,
     data?.config.userName, data?.storyTurns, data?.statData, savedSnapshots, recentSnapshots]);
   const storedChat = chatView.rows as unknown as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>;
   const chatTargetsRef = useRef<Array<ChatRowTarget | null>>([]);

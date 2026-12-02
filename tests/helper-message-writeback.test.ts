@@ -103,7 +103,13 @@ async function runShim(options: BootOptions) {
   const reply = (data: Record<string, unknown>) => {
     for (const listener of boot.listeners) listener({ data });
   };
-  return { TH, posted: boot.posted, reply, fetchCalls: boot.fetchCalls };
+  const hostEvent = (event: string, args: unknown[] = []) => {
+    const data = { type: 'tavern:hostEvent', event, args };
+    for (const listener of boot.listeners) {
+      listener({ data, source: (boot.context.window as unknown as MessageEventSource) });
+    }
+  };
+  return { TH, posted: boot.posted, reply, hostEvent, fetchCalls: boot.fetchCalls };
 }
 
 const CHAT = [
@@ -241,6 +247,14 @@ describe('/trigger plumbing', () => {
     const { TH, posted } = await runShim({ chat: CHAT });
     await TH.triggerSlash('/trigger');
     expect(slashCmds(posted)).toEqual([]);
+  });
+
+  it('drops staged text once a floor is actually sent, so a later /trigger never resends it', async () => {
+    const { TH, posted, hostEvent } = await runShim({ chat: CHAT });
+    await TH.triggerSlash('/setinput 旧的一句');
+    hostEvent('message_sent', [3]);
+    await TH.triggerSlash('/trigger');
+    expect(slashCmds(posted)).toEqual(['/setinput 旧的一句']);
   });
 });
 
