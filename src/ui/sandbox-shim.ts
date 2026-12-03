@@ -30,6 +30,7 @@ function sandboxJQueryScript(opaque: boolean): string {
 
 export interface SandboxWorldbookEntry {
   uid: string | number;
+  entryKey?: string;
   name?: string;
   comment?: string;
   enabled?: boolean;

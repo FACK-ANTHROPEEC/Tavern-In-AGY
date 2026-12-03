@@ -1,4 +1,6 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
+import type { RegexScript } from '../core/types';
+import { RegexRuleEditor, type RegexRulePatch } from './RegexRuleEditor';
 
 export interface RegexSummary {
   index: number;
@@ -27,6 +29,8 @@ interface Props {
   onImport: (mode: RegexImportMode) => void;
   onCancelImport: () => void;
   onManage: (mutation: RegexMutation) => void;
+  loadRule: (index: number, revision: string) => Promise<RegexScript>;
+  saveRule: (index: number, revision: string, patch: RegexRulePatch) => Promise<void>;
 }
 
 interface Confirmation {
@@ -36,13 +40,14 @@ interface Confirmation {
 }
 
 export function RegexManager({
-  title, rules, disabled, revision, pendingImport, onPickFile, onImport, onCancelImport, onManage,
+  title, rules, disabled, revision, pendingImport, onPickFile, onImport, onCancelImport, onManage, loadRule, saveRule,
 }: Props) {
   const fileInput = useRef<HTMLInputElement>(null);
   const dialog = useRef<HTMLDialogElement>(null);
   const listId = useId();
   const [open, setOpen] = useState(false);
   const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
+  const [editing, setEditing] = useState<{ index: number; title: string; revision: string } | null>(null);
 
   useEffect(() => {
     if (confirmation && confirmation.revision === revision) dialog.current?.showModal();
@@ -120,7 +125,7 @@ export function RegexManager({
                 : rule.promptOnly && !rule.markdownOnly ? '仅注入' : '双向';
               const hasDepth = rule.minDepth !== null || rule.maxDepth !== null;
               return (
-                <div key={rule.index} className={`st-prompt-row${rule.isSectionHeader ? ' regex-section-row' : rule.disabled ? ' disabled' : ''}`}>
+                <div key={rule.index} className={`st-prompt-row regex-rule-row${rule.isSectionHeader ? ' regex-section-row' : rule.disabled ? ' disabled' : ''}`}>
                   <div className="st-prompt-left">
                     {!rule.isSectionHeader && <span className="st-star" aria-hidden="true">⌘</span>}
                     <span className="st-prompt-name" title={rule.scriptName}>{rule.scriptName}</span>
@@ -146,6 +151,18 @@ export function RegexManager({
                     )}
                     <button
                       type="button"
+                      className="btn btn-xs"
+                      aria-label={`编辑 ${rule.scriptName || `正则 #${rule.index + 1}`}`}
+                      aria-haspopup="dialog"
+                      disabled={disabled || !revision}
+                      onClick={() => {
+                        if (revision) setEditing({ index: rule.index, title: rule.scriptName || `正则 #${rule.index + 1}`, revision });
+                      }}
+                    >
+                      编辑
+                    </button>
+                    <button
+                      type="button"
                       className="btn btn-xs btn-danger"
                       aria-label={`删除 ${rule.scriptName}`}
                       disabled={disabled}
@@ -164,6 +181,17 @@ export function RegexManager({
           </div>
         )}
       </div>
+
+      {editing && (
+        <RegexRuleEditor
+          {...editing}
+          currentRevision={revision}
+          disabled={disabled}
+          loadRule={loadRule}
+          saveRule={saveRule}
+          onClose={() => setEditing(null)}
+        />
+      )}
 
       <dialog ref={dialog} aria-label="确认正则操作" className="helper-notice regex-confirm-dialog" onClose={() => setConfirmation(null)}>
         <p>{confirmation?.message}</p>

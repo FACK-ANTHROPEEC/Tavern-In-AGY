@@ -634,6 +634,210 @@ body {
   padding: 12px;
 }
 
+.regex-rule-row {
+  flex-wrap: wrap;
+}
+
+.regex-rule-row .st-prompt-left {
+  flex-basis: 10rem;
+  gap: 5px;
+}
+
+.regex-rule-row .st-prompt-right {
+  margin-inline-start: auto;
+  gap: 5px;
+}
+
+.regex-rule-dialog {
+  width: min(34rem, 92vw);
+  font-size: 13px;
+}
+
+.regex-rule-dialog h2 {
+  margin: 0 0 10px;
+  font-size: 15px;
+  overflow-wrap: anywhere;
+}
+
+.regex-rule-fields,
+.regex-rule-group {
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.regex-rule-group legend {
+  margin-bottom: 4px;
+  padding: 0;
+}
+
+.regex-rule-fields > label:not(.regex-rule-check),
+.regex-rule-destination,
+.regex-rule-depths > label {
+  display: grid;
+  min-width: 0;
+  gap: 3px;
+}
+
+.regex-rule-options,
+.regex-rule-actions,
+.regex-trim-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+}
+
+.regex-rule-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.regex-rule-destination,
+.regex-trim-row textarea {
+  flex: 1 1 8rem;
+}
+
+.regex-find-field,
+.regex-trim-field {
+  min-height: 40px;
+}
+
+.regex-rule-depths {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.regex-rule-advanced {
+  padding-top: 6px;
+  border-top: 1px solid var(--ink-border);
+}
+
+.regex-rule-advanced > summary {
+  cursor: pointer;
+}
+
+.regex-rule-advanced > .regex-rule-fields,
+.regex-rule-feedback {
+  margin-top: 8px;
+}
+
+.regex-rule-feedback {
+  overflow-wrap: anywhere;
+}
+
+.regex-rule-feedback button {
+  margin-inline-start: 5px;
+}
+
+.regex-rule-actions {
+  justify-content: flex-end;
+}
+
+.regex-rule-footer {
+  position: sticky;
+  bottom: 0;
+  display: grid;
+  gap: 6px;
+  margin-top: 8px;
+  padding: 8px 0;
+  border-top: 1px solid var(--ink-border);
+  background: var(--ink-surface);
+}
+
+.regex-rule-footer .regex-rule-feedback {
+  margin: 0;
+}
+
+.worldbook-disclosure,
+.worldbook-entry-toggle {
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-align: start;
+}
+
+.worldbook-disclosure {
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+
+.worldbook-disclosure-text {
+  display: grid;
+  min-width: 0;
+}
+
+.st-prompt-row.disabled .worldbook-disclosure .st-prompt-name {
+  color: var(--ink-text);
+}
+
+.worldbook-disclosure:hover .st-prompt-name {
+  text-decoration: underline;
+}
+
+.worldbook-entry-list {
+  margin-block-start: 4px;
+  margin-inline-start: 10px;
+}
+
+.worldbook-entry-toggle {
+  width: 100%;
+}
+
+.worldbook-entry-fields {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.worldbook-entry-fields > label {
+  display: grid;
+  gap: 3px;
+  font-size: 12px;
+}
+
+.worldbook-keywords {
+  min-height: 46px;
+}
+
+.worldbook-checks,
+.worldbook-entry-actions,
+.worldbook-feedback {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 9px;
+  font-size: 12px;
+}
+
+.worldbook-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.worldbook-entry-actions {
+  justify-content: flex-end;
+}
+
+.worldbook-feedback {
+  overflow-wrap: anywhere;
+}
+
+.worldbook-editor button:disabled {
+  opacity: 0.65;
+  cursor: default;
+}
+
 /* --- Story Reading Typography (Screenshot 1 style) --- */
 .story-paper {
   background-color: var(--ink-bg);

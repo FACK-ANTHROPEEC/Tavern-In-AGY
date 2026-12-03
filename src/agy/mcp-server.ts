@@ -14,7 +14,14 @@ import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { readableMvuData } from '../core/mvu-data.js';
-import { nativeWorldInfo, applyNativeWorldInfo, worldInfoRevision } from '../core/world-info.js';
+import {
+  applyNativeWorldInfo,
+  applyNativeWorldInfoEntry,
+  nativeWorldInfo,
+  nativeWorldInfoEntry,
+  worldInfoEntryKey,
+  worldInfoRevision,
+} from '../core/world-info.js';
 import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
 import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
@@ -401,6 +408,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         embeddedLorebookEntries: isActiveCard
           ? (c.embeddedLorebook?.entries ?? []).map((e) => ({
               uid: e.uid,
+              entryKey: worldInfoEntryKey(e),
               comment: e.comment,
               keys: e.keys,
               constant: e.constant,
@@ -570,6 +578,26 @@ const regexTargetSchema = {
   targetId: z.string().optional(),
   revision: z.string(),
 };
+
+const regexRuleSchema = {
+  ...regexTargetSchema,
+  index: z.number().int().nonnegative(),
+};
+
+const regexEditSchema = z.object({
+  scriptName: z.string().refine(name => name.trim().length > 0, '正则名称不能为空'),
+  findRegex: z.string(),
+  replaceString: z.string(),
+  disabled: z.boolean(),
+  placement: z.array(z.number().int()),
+  trimStrings: z.array(z.string()),
+  markdownOnly: z.boolean(),
+  promptOnly: z.boolean(),
+  minDepth: z.number().int().nullable(),
+  maxDepth: z.number().int().nullable(),
+  substituteRegex: z.number().int().min(0).max(2),
+  runOnEdit: z.boolean(),
+}).partial().strict();
 
 function resolveRegexTarget(scope: z.infer<typeof regexTargetSchema.scope>, id: string | undefined, revision: string) {
   let scripts: RegexScript[];
@@ -973,6 +1001,7 @@ server.registerTool(
 function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
   return {
     uid: /^(0|[1-9]\d*)$/.test(e.uid) && Number.isSafeInteger(Number(e.uid)) ? Number(e.uid) : e.uid,
+    entryKey: worldInfoEntryKey(e),
     name: e.comment,
     comment: e.comment,
     enabled: e.enabled,
@@ -1310,6 +1339,55 @@ function findBoundWorldbook(name: string, expectedCardId?: string) {
   return book ? { book, save(next: Lorebook) { storage.saveLorebook(next); } } : null;
 }
 
+const worldbookSelectorSchema = {
+  bookId: z.string().optional(),
+  bookName: z.string().optional(),
+  cardId: z.string().optional(),
+  embeddedCardId: z.string().optional(),
+  entryKey: z.string().optional(),
+};
+
+function embeddedWorldInfoIndex(book: Lorebook, entryKey: string): number {
+  const index = book.entries.findIndex(entry => worldInfoEntryKey(entry) === entryKey);
+  if (index === -1) throw new Error('找不到内嵌世界书条目');
+  if (book.entries.some((entry, i) => i !== index && worldInfoEntryKey(entry) === entryKey)) {
+    throw new Error('内嵌世界书含有重复的条目键');
+  }
+  return index;
+}
+
+function resolveEmbeddedWorldInfoTarget({
+  embeddedCardId, entryKey, bookId, bookName, cardId,
+}: z.infer<z.ZodObject<typeof worldbookSelectorSchema>>) {
+  if (embeddedCardId === undefined && entryKey === undefined) return null;
+  if (!embeddedCardId || entryKey === undefined) throw new Error('请提供内嵌世界书的角色 ID 和条目键');
+  if (bookId !== undefined || bookName !== undefined || cardId !== undefined) {
+    throw new Error('内嵌世界书条目须使用独立的条目定位字段');
+  }
+  if (storage.getConfig().activeCardId !== embeddedCardId) throw new Error('角色已切换，请重新读取世界书');
+  const card = storage.getCard(embeddedCardId);
+  if (card?.id !== embeddedCardId || !card.embeddedLorebook) throw new Error('找不到角色的内嵌世界书');
+  const book = card.embeddedLorebook;
+  const index = embeddedWorldInfoIndex(book, entryKey);
+  return { card, book, index, entry: book.entries[index] };
+}
+
+function serializeEmbeddedWorldInfo(embeddedCardId: string, entry: Lorebook['entries'][number]) {
+  const json = JSON.stringify(nativeWorldInfoEntry(entry));
+  // Include the owner in the revision so identical entries on other cards cannot reuse it.
+  return { json, revision: worldInfoRevision(JSON.stringify([embeddedCardId, json])) };
+}
+
+function resolveWorldInfoTarget({ bookId, bookName, cardId }: { bookId?: string; bookName?: string; cardId?: string }) {
+  if (bookId !== undefined) {
+    if (!bookId.trim()) throw new Error('世界书 ID 不能为空');
+    const book = storage.getLorebook(bookId);
+    return book?.id === bookId ? { book, save(next: Lorebook) { storage.saveLorebook(next); } } : null;
+  }
+  if (!bookName?.trim()) throw new Error('请提供世界书 ID 或名称');
+  return findBoundWorldbook(bookName, cardId);
+}
+
 type WorldbookFormat = 'helper' | 'native';
 const worldbookPageCache = new WeakMap<
   Lorebook['entries'],
@@ -1332,31 +1410,48 @@ function getSerializedWorldbook(book: Lorebook, format: WorldbookFormat) {
   return entry;
 }
 
+function worldbookPage(
+  { json, revision }: { json: string; revision: string },
+  offset: number,
+  expectedRevision?: string,
+) {
+  if (expectedRevision !== undefined && expectedRevision !== revision) throw new Error('读取期间世界书已变更，请重新读取');
+  const next = Math.min(offset + 96 * 1024, json.length);
+  return { found: true, revision, chunk: json.slice(offset, next), next: next < json.length ? next : null };
+}
+
 server.registerTool(
   'story_app_get_worldbook',
   {
     title: 'Read Worldbook',
-    description: 'Read helper entries or a native World Info document. Paged reads stay within the side-pane transport limit.',
+    description: 'Read by standalone worldbook ID, bound name, or exact embedded entry. Paged reads stay within the side-pane transport limit.',
     inputSchema: {
-      bookName: z.string(), format: z.enum(['helper', 'native']).optional(),
-      offset: z.number().int().nonnegative().optional(), revision: z.string().optional(), cardId: z.string().optional(),
+      ...worldbookSelectorSchema,
+      format: z.enum(['helper', 'native']).optional(),
+      offset: z.number().int().nonnegative().optional(), revision: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, format, offset, revision, cardId }) => {
-    const target = findBoundWorldbook(bookName.trim(), cardId);
+  async ({ format, offset, revision, ...selector }) => {
+    const embedded = resolveEmbeddedWorldInfoTarget(selector);
+    if (embedded) {
+      if (format === 'helper') throw new Error('内嵌世界书条目编辑仅支持原生格式');
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: worldbookPage(serializeEmbeddedWorldInfo(embedded.card.id, embedded.entry), offset ?? 0, revision),
+      };
+    }
+    const { bookName, bookId, cardId } = selector;
+    const target = resolveWorldInfoTarget({ bookId, bookName: bookName?.trim(), cardId });
     const book = target?.book;
     const content = [{ type: 'text' as const, text: book ? 'ok' : 'not found' }];
-    if (!book) return { content, structuredContent: { found: false, bookName, entries: [] } };
+    if (!book) return { content, structuredContent: { found: false, bookName, bookId, entries: [] } };
     const resolvedFormat: WorldbookFormat = format === 'native' ? 'native' : 'helper';
     if (offset === undefined) {
       const value = resolvedFormat === 'native' ? nativeWorldInfo(book) : book.entries.map(serializeWorldbookEntryForSandbox);
       return { content, structuredContent: { found: true, bookName: book.name, entries: value } };
     }
-    const { json, revision: actualRevision } = getSerializedWorldbook(book, resolvedFormat);
-    if (revision && revision !== actualRevision) throw new Error('读取期间世界书已变更，请重新读取');
-    const next = Math.min(offset + 96 * 1024, json.length);
-    return { content, structuredContent: { found: true, revision: actualRevision, chunk: json.slice(offset, next), next: next < json.length ? next : null } };
+    return { content, structuredContent: worldbookPage(getSerializedWorldbook(book, resolvedFormat), offset, revision || undefined) };
   },
 );
 
@@ -1364,12 +1459,31 @@ server.registerTool(
   'story_app_save_worldinfo',
   {
     title: 'Save World Info',
-    description: 'Save the native worldbook document after checking its revision and the active card.',
-    inputSchema: { bookName: z.string(), cardId: z.string(), revision: z.string(), jsonText: z.string().optional(), uploadId: z.string().optional() },
+    description: 'Save the native worldbook document after checking its revision and any card binding.',
+    inputSchema: {
+      ...worldbookSelectorSchema,
+      revision: z.string(), jsonText: z.string().optional(), uploadId: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, cardId, revision, jsonText, uploadId }) => {
-    const target = findBoundWorldbook(bookName, cardId);
+  async ({ revision, jsonText, uploadId, ...selector }) => {
+    const embedded = resolveEmbeddedWorldInfoTarget(selector);
+    if (embedded) {
+      const { card, book, entry, index } = embedded;
+      if (serializeEmbeddedWorldInfo(card.id, entry).revision !== revision) throw new Error('世界书条目已被其他操作修改，请重新读取');
+      const document = JSON.parse(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '');
+      const updated = applyNativeWorldInfoEntry(book, entry, document);
+      const savedRevision = serializeEmbeddedWorldInfo(card.id, updated).revision;
+      if (savedRevision !== revision) {
+        const entries = [...book.entries];
+        entries[index] = updated;
+        storage.saveCard({ ...card, embeddedLorebook: { ...book, entries } });
+      }
+      return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: savedRevision } };
+    }
+    const { bookName, bookId, cardId } = selector;
+    const target = resolveWorldInfoTarget({ bookId, bookName, cardId });
+    if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
     if (!target) throw new Error('找不到要保存的世界书');
     if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
     const document = JSON.parse(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '');
@@ -1595,6 +1709,66 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: `已导入 ${imported.length} 条正则` }],
       structuredContent: importBootstrapPayload({ resourceOrigins: Array.from(regexResourceOrigins(imported)) }),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_get_regex',
+  {
+    title: 'Read Regex Script',
+    description: 'Read one stored regex script in pages at the supplied list revision.',
+    inputSchema: {
+      ...regexRuleSchema,
+      offset: z.number().int().nonnegative(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetId, revision, index, offset }) => {
+    const { scripts } = resolveRegexTarget(scope, targetId, revision);
+    const rule = scripts[index];
+    if (!rule) throw new Error('未找到此条正则');
+    const json = JSON.stringify(rule);
+    const next = Math.min(offset + 96 * 1024, json.length);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { chunk: json.slice(offset, next), next: next < json.length ? next : null },
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_edit_regex',
+  {
+    title: 'Edit Regex Script',
+    description: 'Update editable fields on one regex script at the supplied list revision.',
+    inputSchema: {
+      ...regexRuleSchema,
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetId, revision, index, jsonText, uploadId }) => {
+    const { scripts, save } = resolveRegexTarget(scope, targetId, revision);
+    const current = scripts[index];
+    if (!current) throw new Error('未找到此条正则');
+    const payload = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+    if (!payload) throw new Error('缺少正则修改内容');
+    const patch = regexEditSchema.parse(JSON.parse(payload.replace(/^\uFEFF/, '')));
+    const edited = { ...current, ...patch };
+    if (patch.placement && !isDeepStrictEqual(patch.placement, current.placement)) {
+      if (patch.placement.length === 0) edited.strictPlacement = true;
+      else delete edited.strictPlacement;
+    }
+    if (!isDeepStrictEqual(edited, current)) {
+      const next = [...scripts];
+      next[index] = edited;
+      save(next);
+    }
+    return {
+      content: [{ type: 'text', text: '正则已更新' }],
+      structuredContent: importBootstrapPayload({ resourceOrigins: Array.from(regexResourceOrigins([edited])) }),
     };
   },
 );
@@ -2563,15 +2737,21 @@ server.registerTool(
     description: 'Enable or disable a single entry inside a character card embedded lorebook.',
     inputSchema: {
       cardId: z.string(),
-      uid: z.string(),
+      uid: z.string().optional(),
+      entryKey: z.string().optional(),
       enabled: z.boolean(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ cardId, uid, enabled }) => {
+  async ({ cardId, uid, entryKey, enabled }) => {
     const card = storage.getCard(cardId);
     if (!card || !card.embeddedLorebook) throw new Error(`Embedded lorebook not found for card: ${cardId}`);
-    const entry = card.embeddedLorebook.entries.find((e) => e.uid === uid);
+    if (entryKey === undefined && uid === undefined) throw new Error('请提供条目键或 UID');
+    const book = card.embeddedLorebook;
+    if (entryKey !== undefined && card.id !== cardId) throw new Error('找不到角色卡');
+    const entry = entryKey === undefined
+      ? book.entries.find(e => e.uid === uid)
+      : book.entries[embeddedWorldInfoIndex(book, entryKey)];
     if (entry) {
       entry.enabled = enabled;
       storage.saveCard(card);

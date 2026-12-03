@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
@@ -6,7 +6,7 @@ import * as jsYaml from 'js-yaml';
 import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelperScript, TavernHelperScriptButton } from '../core/types';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
-import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo } from './world-info';
+import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
@@ -14,6 +14,8 @@ import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHo
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
 import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
+import { ExternalWorldbookEditor } from './ExternalWorldbookEditor';
+import { EmbeddedWorldbookEntryEditor } from './WorldbookEntryEditor';
 import { isRegexImportJson, parseRegexImportJson } from '../core/regex-parser';
 import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
@@ -41,6 +43,7 @@ if (typeof window !== 'undefined') {
 }
 
 interface EmbeddedLoreEntrySummary {
+  entryKey?: string;
   uid: string;
   comment: string;
   keys: string[];
@@ -374,6 +377,9 @@ export function AppView() {
   const [showPresetHelperList, setShowPresetHelperList] = useState<boolean>(false);
   const [showCardHelperList, setShowCardHelperList] = useState<boolean>(false);
   const [showEmbeddedLore, setShowEmbeddedLore] = useState<boolean>(true);
+  const embeddedEditorId = useId();
+  const [editingEmbeddedLore, setEditingEmbeddedLore] = useState<{ cardId: string; entryKey: string; locked: boolean } | null>(null);
+  const [openExternalBookId, setOpenExternalBookId] = useState<string | null>(null);
   const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
   const [editingPromptContent, setEditingPromptContent] = useState<string>('');
   const [editingPromptRole, setEditingPromptRole] = useState<'system' | 'user' | 'assistant'>('system');
@@ -604,9 +610,14 @@ export function AppView() {
     };
   }, [pendingSend]);
 
-  async function callTool(name: string, args: Record<string, unknown>): Promise<BootstrapData | undefined> {
+  async function callTool(
+    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
+  ): Promise<BootstrapData | undefined> {
     const app = appRef.current;
-    if (!app) return undefined;
+    if (!app) {
+      if (options?.throwOnError) throw new Error('酒馆面板尚未连接');
+      return undefined;
+    }
     const caps = app.getHostCapabilities();
     if (caps) {
       setHostCanMessage(Boolean(caps.message));
@@ -619,6 +630,7 @@ export function AppView() {
             .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
             .filter(Boolean)
             .join(' ') || '未知工具错误';
+        if (options?.throwOnError) throw new Error(errText);
         setStatusMsg(`操作失败: ${errText}`);
         return undefined;
       }
@@ -646,6 +658,7 @@ export function AppView() {
       }
       return sc;
     } catch (err) {
+      if (options?.throwOnError) throw err;
       setStatusMsg(`操作失败: ${String(err)}`);
       return undefined;
     }
@@ -892,6 +905,28 @@ export function AppView() {
     }
   }
 
+  async function loadRegexRule(target: RegexTarget, index: number, revision: string): Promise<RegexScript> {
+    const app = appRef.current;
+    if (!app) throw new Error('酒馆面板尚未连接');
+    let offset = 0;
+    const parts: string[] = [];
+    for (;;) {
+      const result = await app.callServerTool({
+        name: 'story_app_get_regex', arguments: { ...target, revision, index, offset },
+      });
+      if (result.isError) {
+        throw new Error(result.content?.flatMap(item => item.type === 'text' ? [item.text] : []).join(' ') || '读取正则失败');
+      }
+      const page = result.structuredContent as { chunk?: string; next?: number | null } | undefined;
+      if (!page || typeof page.chunk !== 'string' || !page.chunk.length) throw new Error('正则内容读取不完整');
+      parts.push(page.chunk);
+      if (page.next === null) break;
+      if (page.next !== offset + page.chunk.length) throw new Error('正则分页位置无效');
+      offset = page.next;
+    }
+    return JSON.parse(parts.join('')) as RegexScript;
+  }
+
   function renderRegexManager(
     title: string, target: RegexTarget, revision: string | undefined, rules: RegexSummary[] = [],
   ) {
@@ -907,6 +942,19 @@ export function AppView() {
         revision={revision}
         disabled={regexBusy || !revision}
         pendingImport={pending}
+        loadRule={(index, loadedRevision) => loadRegexRule(target, index, loadedRevision)}
+        saveRule={async (index, loadedRevision, patch) => {
+          if (regexBusyRef.current) throw new Error('另一项正则操作正在执行，请稍后重试');
+          await runRegexMutation(async () => {
+            const staged = await stageUploadText(JSON.stringify(patch), '正则修改');
+            if (!staged) throw new Error('正则修改上传未完成');
+            const result = await callTool('story_app_edit_regex', {
+              ...target, revision: loadedRevision, index, ...staged,
+            }, { throwOnError: true });
+            if (!result?.config) throw new Error('未收到正则保存确认，请刷新列表后重试');
+            setStatusMsg('正则脚本已保存。');
+          });
+        }}
         onPickFile={file => handleRegexFile(target, file)}
         onCancelImport={() => setPendingRegexImport(null)}
         onImport={(mode: RegexImportMode) => {
@@ -1004,6 +1052,7 @@ export function AppView() {
     if (!data?.config.activeCardId) return null;
     return data.cards.find((c) => c.id === data.config.activeCardId) ?? null;
   }, [data]);
+  const activeEmbeddedEdit = editingEmbeddedLore?.cardId === activeCard?.id ? editingEmbeddedLore : null;
 
   const activePreset = useMemo(() => {
     if (!data?.config.activePresetId) return null;
@@ -1113,7 +1162,7 @@ export function AppView() {
     if (existing) {
       return existing as Promise<Awaited<ReturnType<typeof readWorldbook>>>;
     }
-    const pending = readWorldbook(app, name, cardKey, format).then(
+    const pending = readWorldbook(app, { bookName: name, cardId: cardKey }, format).then(
       (result) => {
         if (!result) worldbookCacheRef.current.delete(cacheKey);
         return result;
@@ -1140,19 +1189,64 @@ export function AppView() {
     revisions.set(name, result.revision);
     return result.value as NativeWorldInfo;
   }
-  async function saveWorldInfo(name: string, document: NativeWorldInfo, _immediately = false) {
+  async function persistWorldbook(target: WorldbookTarget, name: string, document: NativeWorldInfo, revision: string) {
     const app = appRef.current;
     if (!app) throw new Error('酒馆面板尚未连接');
-    if (!revisions.has(name) && !await loadWorldInfo(name)) throw new Error('找不到要保存的世界书');
-    const revision = revisions.get(name);
     const payload = await stageUploadText(JSON.stringify(document), '世界书 ' + name);
     if (!payload) throw new Error('世界书上传未完成');
-    const result = await app.callServerTool({ name: 'story_app_save_worldinfo', arguments: { bookName: name, cardId: cardKey, revision, ...payload } });
+    const result = await app.callServerTool({ name: 'story_app_save_worldinfo', arguments: { ...target, revision, ...payload } });
     const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
     if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
-    revisions.set(name, receipt.revision);
+    return receipt.revision;
+  }
+  async function saveWorldInfo(name: string, document: NativeWorldInfo, _immediately = false) {
+    if (!revisions.has(name)) await loadWorldInfo(name);
+    const revision = revisions.get(name);
+    if (!revision) throw new Error('找不到要保存的世界书');
+    const savedRevision = await persistWorldbook({ bookName: name, cardId: cardKey }, name, document, revision);
+    revisions.set(name, savedRevision);
     invalidateWorldbookCache(name);
     await reloadWorldInfoEditor(name);
+  }
+  async function loadEditableWorldbook(target: WorldbookTarget) {
+    const app = appRef.current;
+    if (!app) throw new Error('酒馆面板尚未连接');
+    const result = await readWorldbook(app, target, 'native');
+    if (!result || Array.isArray(result.value)) throw new Error('找不到这本世界书');
+    return { document: result.value, revision: result.revision };
+  }
+  async function saveExternalWorldbook(book: LorebookSummary, document: NativeWorldInfo, revision: string) {
+    const savedRevision = await persistWorldbook({ bookId: book.id }, book.name, document, revision);
+    invalidateWorldbookCache();
+    const entries = Object.values(document.entries);
+    setData(current => current && {
+      ...current,
+      lorebooks: current.lorebooks.map(item => item.id === book.id ? {
+        ...item, entryCount: entries.length,
+        constantCount: entries.filter(entry => entry.constant === true && entry.disable !== true).length,
+      } : item),
+    });
+    return savedRevision;
+  }
+  async function saveEmbeddedWorldbookEntry(card: CardSummary, entryKey: string, document: NativeWorldInfo, revision: string) {
+    const edited = document.entries[entryKey];
+    if (!edited) throw new Error('找不到要保存的词条');
+    const savedRevision = await persistWorldbook({ embeddedCardId: card.id, entryKey }, card.embeddedLorebookName || card.name, document, revision);
+    invalidateWorldbookCache();
+    setData(current => current && {
+      ...current,
+      cards: current.cards.map(item => item.id === card.id && item.embeddedLorebookEntries ? {
+        ...item,
+        embeddedLorebookEntries: item.embeddedLorebookEntries.map(entry => (entry.entryKey ?? entry.uid) === entryKey ? {
+          ...entry,
+          comment: typeof edited.comment === 'string' ? edited.comment : entry.comment,
+          keys: Array.isArray(edited.key) ? edited.key.filter(value => typeof value === 'string') : entry.keys,
+          constant: typeof edited.constant === 'boolean' ? edited.constant : entry.constant,
+          enabled: typeof edited.disable === 'boolean' ? !edited.disable : entry.enabled,
+        } : entry),
+      } : item),
+    });
+    return savedRevision;
   }
   async function reloadWorldInfoEditor(name: string) {
     const fresh = await handleGetWorldbook(name);
@@ -1161,7 +1255,7 @@ export function AppView() {
       ...current,
       cards: current.cards.map(card => card.id === cardKey && [card.embeddedLorebookName, card.charWorldbookName].includes(name)
         ? { ...card, embeddedLorebookCount: fresh.entries.length, embeddedLorebookEntries: fresh.entries.map(entry => ({
-          uid: String(entry.uid), comment: entry.comment ?? entry.name ?? '', keys: entry.keys ?? [],
+          entryKey: entry.entryKey, uid: String(entry.uid), comment: entry.comment ?? entry.name ?? '', keys: entry.keys ?? [],
           constant: entry.constant ?? false, enabled: entry.enabled ?? !entry.disable, order: entry.order ?? 100,
         })) } : card),
       lorebooks: current.lorebooks.map(book => book.id === name || book.name === name ? { ...book, entryCount: fresh.entries.length } : book),
@@ -2601,7 +2695,7 @@ export function AppView() {
 
               {activePreset && (
                 <>
-                  <div className="muted">采样参数由 AGY 宿主托管；点击任意条目名称可展开在线编辑正文，下方亦可独立开关正则。</div>
+                  <div className="muted">采样参数由 AGY 宿主托管。点击提示词名称可编辑正文。</div>
 
                   {renderRegexManager(
                     `预设正则脚本（${activePreset.name}）`,
@@ -2838,9 +2932,15 @@ export function AppView() {
               </div>
               {activeCard && activeCard.hasEmbeddedLorebook && (
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div
+                  <button
+                    type="button"
                     className="section-header"
-                    onClick={() => setShowEmbeddedLore((v) => !v)}
+                    aria-expanded={showEmbeddedLore}
+                    disabled={activeEmbeddedEdit?.locked}
+                    onClick={() => {
+                      setShowEmbeddedLore(value => !value);
+                      setEditingEmbeddedLore(null);
+                    }}
                   >
                     <span>
                       {showEmbeddedLore ? '▾' : '▸'} 角色卡自带世界书：{activeCard.embeddedLorebookName || activeCard.name}
@@ -2848,45 +2948,68 @@ export function AppView() {
                     <span className="muted">
                       {(activeCard.embeddedLorebookEntries ?? []).filter((e) => e.enabled).length}/{activeCard.embeddedLorebookCount}
                     </span>
-                  </div>
+                  </button>
                   {showEmbeddedLore && (
                     <div className="st-prompt-list">
-                      {(activeCard.embeddedLorebookEntries ?? []).map((entry) => (
-                        <div
-                          key={entry.uid}
-                          className={`st-prompt-row ${entry.enabled ? '' : 'disabled'}`}
-                        >
-                          <div className="st-prompt-left">
-                            <span className="st-star">{entry.constant ? '📌' : '🔑'}</span>
-                            <div style={{ minWidth: 0 }}>
-                              <div className="st-prompt-name" title={entry.comment}>
-                                {entry.comment || `词条 #${entry.uid}`}
-                              </div>
-                              <div className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                                {entry.constant
-                                  ? '常驻词条（开局自动注入）'
-                                  : `关键词：${entry.keys.slice(0, 4).join('、') || '无'}`}
+                      {(activeCard.embeddedLorebookEntries ?? []).map(entry => {
+                        const entryKey = entry.entryKey ?? entry.uid;
+                        const entryName = entry.comment || `词条 #${entry.uid}`;
+                        const selected = activeEmbeddedEdit?.entryKey === entryKey;
+                        const target = { embeddedCardId: activeCard.id, entryKey };
+                        return (
+                          <div key={entryKey}>
+                            <div className={`st-prompt-row${entry.enabled ? '' : ' disabled'}`}>
+                              <button
+                                type="button"
+                                className="st-prompt-left worldbook-disclosure"
+                                aria-label={`${selected ? '收起' : '编辑'} ${entryName}`}
+                                aria-expanded={selected}
+                                aria-controls={selected ? embeddedEditorId : undefined}
+                                disabled={activeEmbeddedEdit?.locked}
+                                onClick={() => setEditingEmbeddedLore(current => {
+                                  if (current?.cardId === activeCard.id && current.locked) return current;
+                                  return selected ? null : { cardId: activeCard.id, entryKey, locked: false };
+                                })}
+                              >
+                                <span className="st-star" aria-hidden="true">{entry.constant ? '📌' : '🔑'}</span>
+                                <span className="worldbook-disclosure-text">
+                                  <span className="st-prompt-name" title={entryName}>{entryName}</span>
+                                  <span className="muted" style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                                    {entry.constant ? '常驻词条（开局自动注入）' : `关键词：${entry.keys.slice(0, 4).join('、') || '无'}`}
+                                  </span>
+                                </span>
+                                <span className="muted" aria-hidden="true" style={{ marginInlineStart: 'auto', flexShrink: 0 }}>{selected ? '收起' : '编辑'}</span>
+                              </button>
+                              <div className="st-prompt-right">
+                                <label className="st-switch">
+                                  <input
+                                    type="checkbox"
+                                    aria-label={`启用词条 ${entryName}`}
+                                    checked={entry.enabled}
+                                    disabled={selected}
+                                    onChange={event => callTool('story_app_toggle_card_lore_entry', {
+                                      cardId: activeCard.id, uid: entry.uid, entryKey, enabled: event.currentTarget.checked,
+                                    })}
+                                  />
+                                  <span className="st-slider" />
+                                </label>
                               </div>
                             </div>
-                          </div>
-                          <div className="st-prompt-right">
-                            <label className="st-switch">
-                              <input
-                                type="checkbox"
-                                checked={entry.enabled}
-                                onChange={(e) =>
-                                  callTool('story_app_toggle_card_lore_entry', {
-                                    cardId: activeCard.id,
-                                    uid: entry.uid,
-                                    enabled: e.target.checked,
-                                  })
-                                }
+                            {selected && (
+                              <EmbeddedWorldbookEntryEditor
+                                key={`${activeCard.id}:${entryKey}`}
+                                id={embeddedEditorId}
+                                entryKey={entryKey}
+                                load={() => loadEditableWorldbook(target)}
+                                save={(document, revision) => saveEmbeddedWorldbookEntry(activeCard, entryKey, document, revision)}
+                                onClose={() => setEditingEmbeddedLore(null)}
+                                onDraftStateChange={locked => setEditingEmbeddedLore(current => current?.cardId === activeCard.id &&
+                                  current.entryKey === entryKey && current.locked !== locked ? { ...current, locked } : current)}
                               />
-                              <span className="st-slider" />
-                            </label>
+                            )}
                           </div>
-                        </div>
-                      ))}
+                        );
+                      })}
                     </div>
                   )}
                 </div>
@@ -2898,38 +3021,37 @@ export function AppView() {
               {data.lorebooks.map((book) => {
                 const active = data.config.activeLorebookIds.includes(book.id);
                 return (
-                  <div key={book.id} className={`st-prompt-row ${active ? '' : 'disabled'}`}>
-                    <div className="st-prompt-left">
-                      <span className="st-star">📖</span>
-                      <div>
-                        <div className="st-prompt-name">{book.name}</div>
-                        <div className="muted">
-                          共 {book.entryCount} 条 · 常驻 {book.constantCount} 条 · 深度 {book.scanDepth}
-                        </div>
-                      </div>
-                    </div>
-                    <div className="st-prompt-right">
-                      <label className="st-switch">
-                        <input
-                          type="checkbox"
-                          checked={active}
-                          onChange={(e) => {
-                            const next = e.target.checked
-                              ? [...data.config.activeLorebookIds, book.id]
-                              : data.config.activeLorebookIds.filter((x) => x !== book.id);
-                            callTool('story_app_update_config', { activeLorebookIds: next });
-                          }}
-                        />
-                        <span className="st-slider" />
-                      </label>
-                      <button
-                        className="btn btn-danger"
-                        onClick={() => callTool('story_app_delete_asset', { kind: 'lorebook', id: book.id })}
-                      >
-                        删
-                      </button>
-                    </div>
-                  </div>
+                  <ExternalWorldbookEditor
+                    key={book.id}
+                    bookName={book.name}
+                    summary={`共 ${book.entryCount} 条 · 常驻 ${book.constantCount} 条 · 深度 ${book.scanDepth}`}
+                    active={active}
+                    open={openExternalBookId === book.id}
+                    onToggle={() => setOpenExternalBookId(id => id === book.id ? null : book.id)}
+                    load={() => loadEditableWorldbook({ bookId: book.id })}
+                    save={(document, revision) => saveExternalWorldbook(book, document, revision)}
+                  >
+                    <label className="st-switch">
+                      <input
+                        type="checkbox"
+                        aria-label={`启用世界书 ${book.name}`}
+                        checked={active}
+                        onChange={(e) => {
+                          const next = e.target.checked
+                            ? [...data.config.activeLorebookIds, book.id]
+                            : data.config.activeLorebookIds.filter((x) => x !== book.id);
+                          callTool('story_app_update_config', { activeLorebookIds: next });
+                        }}
+                      />
+                      <span className="st-slider" />
+                    </label>
+                    <button
+                      className="btn btn-danger"
+                      onClick={() => callTool('story_app_delete_asset', { kind: 'lorebook', id: book.id })}
+                    >
+                      删
+                    </button>
+                  </ExternalWorldbookEditor>
                 );
               })}
             </div>
