@@ -9,6 +9,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { parseCharacterCardJson } from '../src/core/card-parser.js';
 import { parsePresetJson } from '../src/core/preset-parser.js';
+import { applyRegexScripts } from '../src/core/regex-engine.js';
 import { withHelperScriptIds } from '../src/core/helper-scripts.js';
 import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
 import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
@@ -889,5 +890,64 @@ describe('MCP App compatibility through the registered tools and resource', () =
     });
     expect((backToA.structuredContent as { scopedVariables: { chat: Record<string, unknown> } }).scopedVariables.chat)
       .toEqual({ owner: 'A-flushed' });
+  });
+
+  it('manages standalone regex packs per scope and renders them in global, preset, then card order', async () => {
+    const globalRule = { scriptName: 'Global', findRegex: 'seed', replaceString: 'middle', placement: [2] };
+    const header = { ...globalRule, scriptName: '🐑', findRegex: '', replaceString: '', disabled: true };
+    const presetRule = { ...globalRule, scriptName: 'Preset', findRegex: 'middle', replaceString: 'tail' };
+    const origin = 'https://regex-scope.example';
+    const cardRule = { ...globalRule, scriptName: 'Card', findRegex: 'tail', replaceString: `${origin}/panel.png` };
+    const current = await call('story_app_import_card', {
+      filename: 'regex-target.json', jsonText: JSON.stringify({ name: 'Regex target' }),
+    });
+    const cardId = current.config.activeCardId;
+    const invalidPreset = await client.callTool({ name: 'story_app_import_preset', arguments: {
+      filename: 'wrong-tab.json', jsonText: JSON.stringify([globalRule]),
+    } });
+    expect(invalidPreset.isError).toBe(true);
+    expect((await call('story_app_bootstrap')).config.activePresetId).toBe(current.config.activePresetId);
+
+    const start = await call('story_app_import_preset', { filename: 'empty-regex.json', jsonText: '{"prompts":[]}' });
+    const presetId = start.config.activePresetId;
+    const presetRevision = start.presets.find((preset) => preset.id === presetId).regexRevision;
+    const cardRevision = start.cards.find((card) => card.id === cardId).regexRevision;
+    const globalTarget = { scope: 'global', revision: start.globalRegexRevision };
+    const presetTarget = { scope: 'preset', targetId: presetId, revision: presetRevision };
+    const cardTarget = { scope: 'card', targetId: cardId, revision: cardRevision };
+    const global = await call('story_app_import_regex', { ...globalTarget, mode: 'replace', jsonText: JSON.stringify([header, globalRule]) });
+    expect(global.globalRegexScripts[0]).toMatchObject({ scriptName: '🐑', isSectionHeader: true });
+    const presetImported = await call('story_app_import_regex', { ...presetTarget, mode: 'append', jsonText: JSON.stringify(presetRule) });
+    const filledPresetTarget = { ...presetTarget, revision: presetImported.presets.find((preset) => preset.id === presetId).regexRevision };
+    const badPack = await client.callTool({ name: 'story_app_import_regex', arguments: {
+      ...filledPresetTarget, mode: 'replace', jsonText: JSON.stringify([presetRule, null]),
+    } });
+    expect(badPack.isError).toBe(true);
+
+    const json = JSON.stringify(cardRule);
+    const uploadId = 'regex-upload';
+    await call('story_app_upload_chunk', { uploadId, chunkIndex: 0, totalChunks: 2, data: json.slice(0, 20) });
+    await call('story_app_upload_chunk', { uploadId, chunkIndex: 1, totalChunks: 2, data: json.slice(20) });
+    const imported = await call('story_app_import_regex', { ...cardTarget, mode: 'replace', uploadId });
+    expect(imported.addedResourceOrigins).toContain(origin);
+    expect(await listedDomains()).toContain(origin);
+    expect(applyRegexScripts('seed', imported.activeDisplayRegexScripts, { target: 'display', placement: 2, depth: 0 }))
+      .toBe(`${origin}/panel.png`);
+    expect((await call('story_app_get_card_frontend')).htmlTemplates).toEqual([]);
+
+    const stale = await client.callTool({ name: 'story_app_manage_regex', arguments: { ...globalTarget, action: 'clear' } });
+    expect(stale.isError).toBe(true);
+    const deleted = await call('story_app_manage_regex', { ...globalTarget, revision: global.globalRegexRevision, action: 'delete', index: 0 });
+    const toggled = await call('story_app_manage_regex', { ...globalTarget, revision: deleted.globalRegexRevision, action: 'toggle', index: 0, disabled: true });
+    expect(toggled.globalRegexScripts).toMatchObject([{ scriptName: 'Global', disabled: true }]);
+    expect(toggled.activeDisplayRegexScripts.map((rule) => rule.scriptName)).toEqual(['Preset', 'Card']);
+
+    const latestCardRevision = imported.cards.find((card) => card.id === cardId).regexRevision;
+    await call('story_app_manage_regex', { ...cardTarget, revision: latestCardRevision, action: 'clear' });
+    expect(await listedDomains()).not.toContain(origin);
+    await call('story_app_import_preset', { filename: 'other-regex.json', jsonText: '{"prompts":[]}' });
+    const fresh = await call('story_app_bootstrap');
+    expect(fresh.globalRegexScripts).toEqual(toggled.globalRegexScripts);
+    expect(fresh.activeDisplayRegexScripts).toEqual([]);
   });
 });

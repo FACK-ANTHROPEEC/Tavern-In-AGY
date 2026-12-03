@@ -1,7 +1,15 @@
-import type { RegexScript } from './types.js';
+import type { CharacterCard, Preset, RegexScript } from './types.js';
 import { evaluateMacros, type MacroContext } from './macro-engine.js';
 import { findMvuBlocks } from './mvu-engine.js';
 import { blankSpans, findProtectedSpans, removeSpans } from './text-ranges.js';
+
+export function resolveRegexScripts(
+  globalScripts: readonly RegexScript[],
+  preset?: Pick<Preset, 'regexScripts'> | null,
+  card?: Pick<CharacterCard, 'regexScripts'> | null,
+): RegexScript[] {
+  return [...globalScripts, ...(preset?.regexScripts ?? []), ...(card?.regexScripts ?? [])];
+}
 
 export interface RegexRunOptions {
   /** SillyTavern regex placement id (1 = User Input, 2 = AI Output, etc.) */
@@ -110,10 +118,8 @@ function shouldRunScript(script: RegexScript, opts: RegexRunOptions): boolean {
   if (script.disabled) return false;
   if (!script.findRegex || !script.findRegex.trim()) return false;
 
-  // Placement check (if placement is non-empty, must include opts.placement)
-  if (Array.isArray(script.placement) && script.placement.length > 0) {
-    if (!script.placement.includes(opts.placement)) return false;
-  }
+  // Standalone ST imports can explicitly select no placements. Legacy assets use [] as a wildcard.
+  if ((script.strictPlacement || script.placement?.length) && !script.placement?.includes(opts.placement)) return false;
 
   // Target check: ST semantics
   // - markdownOnly=true, promptOnly=false -> display only

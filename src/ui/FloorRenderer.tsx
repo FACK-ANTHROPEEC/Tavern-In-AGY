@@ -88,7 +88,7 @@ function renderProseText(text: string, keyPrefix: string) {
 }
 
 /**
- * Sandboxed inline iframe for preset/card HTML+CSS+JS regex widgets
+ * Sandboxed inline iframe for HTML+CSS+JS regex widgets
  * (e.g. preset option cards, styled CoT panels, MVU status bars).
  * Strictly isolates CSS & JS per floor, auto-resizes height, bridges `triggerSlash` to side-pane direct chat,
  * and syncs `replaceVariables` / `insertOrAssignVariables` back to MVU state.
@@ -487,8 +487,7 @@ export function FloorRenderer({
     }
     let readsVariables = false;
 
-    // 1. Run preset & card display regex scripts FIRST (strict SillyTavern order)
-    //    so every preset's own option cards, CoT panels, and card status bars render faithfully.
+    // 1. Run display regexes in the supplied Global → Preset → Card order before generic tag handling.
     const afterRegex =
       regexScripts.length > 0
         ? applyRegexScripts(cleanNarrative, regexScripts, {
@@ -510,7 +509,7 @@ export function FloorRenderer({
 
     // 2. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
-    //    unseen custom XML tag not matched by preset/card regexes according to unknownTagMode.
+    //    unseen custom XML tag not matched by regexes according to unknownTagMode.
     const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode, displayNarrative !== undefined);
     if (unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
       const stripped = afterRegex.match(/<[A-Z][\w:-]*\s*\/>/g);

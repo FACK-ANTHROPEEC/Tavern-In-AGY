@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -10,6 +11,7 @@ import { proxyChatApi } from './external-api-proxy.js';
 import { TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
+import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
 import { withHelperScriptIds } from '../core/helper-scripts.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { nativeWorldInfo, applyNativeWorldInfo, worldInfoRevision } from '../core/world-info.js';
@@ -23,13 +25,15 @@ import {
   extractInitVarFromText,
   mergeInitVarDefaults,
 } from '../core/mvu-engine.js';
-import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.js';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine.js';
 import {
   createDefaultState,
   type CharacterCard,
   type Lorebook,
   type MvuCommand,
+  type Preset,
+  type RegexScript,
   type ScopedVariablesSnapshot,
   type SessionRuntime,
   type TavernConfig,
@@ -65,7 +69,9 @@ function loadAppHtml(): string {
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
 }
 
-export function collectDynamicResourceDomains(store: Pick<TavernStorage, 'listCards' | 'listPresets'> = storage): string[] {
+export function collectDynamicResourceDomains(
+  store: Pick<TavernStorage, 'listCards' | 'listPresets'> & Partial<Pick<TavernStorage, 'getGlobalRegexScripts'>> = storage,
+): string[] {
   // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
   const origins = new Set<string>([
     // Global image hosts
@@ -143,11 +149,12 @@ export function collectDynamicResourceDomains(store: Pick<TavernStorage, 'listCa
   ]);
   const cards = store.listCards();
   const presets = store.listPresets();
+  regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
   // Older assets were saved before lorebooks, extension strings and presets were indexed.
   for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
   for (const preset of presets) {
     if (preset.resourceOrigins) continue;
-    for (const regex of preset.regexScripts ?? []) extractOriginsFromText(regex.replaceString, origins);
+    regexResourceOrigins(preset.regexScripts ?? [], origins);
     for (const helper of preset.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
   }
   for (const asset of [...cards, ...presets]) {
@@ -297,10 +304,29 @@ function summarizeHelperScript(script: TavernHelperScript, index: number) {
   };
 }
 
+function summarizeRegexScript(script: RegexScript, index: number) {
+  return {
+    index,
+    scriptName: script.scriptName,
+    disabled: script.disabled,
+    placement: script.placement,
+    markdownOnly: Boolean(script.markdownOnly),
+    promptOnly: Boolean(script.promptOnly),
+    minDepth: script.minDepth ?? null,
+    maxDepth: script.maxDepth ?? null,
+    isSectionHeader: isRegexSection(script),
+  };
+}
+
+function regexRevision(scripts: RegexScript[]): string {
+  return createHash('sha256').update(JSON.stringify(scripts)).digest('hex');
+}
+
 function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?: boolean }) {
   const config = storage.getConfig();
   const cards = storage.listCards();
   const presets = storage.listPresets();
+  const globalScripts = storage.getGlobalRegexScripts();
   const lorebooks = storage.listLorebooks();
   const snapshots = opts?.slimForPanelOpen ? [] : storage.listSnapshots();
   const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -322,10 +348,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const activeHelpers = withHelperScriptIds([...presetHelpers, ...(activeCardObj?.tavernHelperScripts ?? [])]);
   const activeDisplayRegexScripts = opts?.omitAvatars
     ? undefined
-    : [
-        ...(activePresetObj?.regexScripts ?? []),
-        ...(activeCardObj?.regexScripts ?? []),
-      ].filter((r) => !r.disabled && (r.markdownOnly || !r.promptOnly));
+    : resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
+        .filter((r) => !r.disabled && !isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
 
   let remainingAvatarBudget = 1_200_000;
   return {
@@ -388,18 +412,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
         ),
         hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
-        regexScripts: isActiveCard
-          ? (c.regexScripts ?? []).map((r, idx) => ({
-              index: idx,
-              scriptName: r.scriptName,
-              disabled: r.disabled,
-              placement: r.placement,
-              markdownOnly: Boolean(r.markdownOnly),
-              promptOnly: Boolean(r.promptOnly),
-              minDepth: r.minDepth ?? null,
-              maxDepth: r.maxDepth ?? null,
-            }))
-          : undefined,
+        regexScripts: isActiveCard ? (c.regexScripts ?? []).map(summarizeRegexScript) : undefined,
+        regexRevision: isActiveCard ? regexRevision(c.regexScripts ?? []) : undefined,
         helperScripts: isActiveCard
           ? activeHelpers.slice(presetHelpers.length).map(summarizeHelperScript)
           : undefined,
@@ -427,21 +441,15 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
           charLength: effectiveChars,
         };
       }),
-      regexScripts: p.regexScripts.map((r, idx) => ({
-        index: idx,
-        scriptName: r.scriptName,
-        disabled: r.disabled,
-        placement: r.placement,
-        markdownOnly: Boolean(r.markdownOnly),
-        promptOnly: Boolean(r.promptOnly),
-        minDepth: r.minDepth ?? null,
-        maxDepth: r.maxDepth ?? null,
-      })),
+      regexScripts: p.regexScripts.map(summarizeRegexScript),
+      regexRevision: regexRevision(p.regexScripts),
       helperScripts: (p.id === config.activePresetId
         ? activeHelpers.slice(0, presetHelpers.length)
         : withHelperScriptIds(p.tavernHelperScripts ?? [])).map(summarizeHelperScript),
       importedAt: p.importedAt,
     })),
+    globalRegexScripts: globalScripts.map(summarizeRegexScript),
+    globalRegexRevision: regexRevision(globalScripts),
     activeDisplayRegexScripts,
     lorebooks: lorebooks.map((b) => ({
       id: b.id,
@@ -538,6 +546,53 @@ function importBootstrapPayload(asset: { resourceOrigins?: string[] }) {
     (origin) => !isOriginCoveredByResourceDomains(origin, lastServedResourceDomains),
   );
   return { ...buildBootstrapPayload(), addedResourceOrigins };
+}
+
+function regexResourceOrigins(scripts: readonly RegexScript[], origins = new Set<string>()): Set<string> {
+  for (const script of scripts) extractOriginsFromText(script.replaceString, origins);
+  return origins;
+}
+
+function withRegexScripts<T extends CharacterCard | Preset>(asset: T, regexScripts: RegexScript[]): T {
+  // Rebuild the media index from the current rules and the asset's other media sources.
+  const origins = regexResourceOrigins(regexScripts);
+  for (const helper of asset.tavernHelperScripts ?? []) extractOriginsFromText(helper.content, origins);
+  if ('firstMessage' in asset) {
+    extractOriginsFromText(asset.firstMessage, origins);
+    for (const greeting of asset.alternateGreetings ?? []) extractOriginsFromText(greeting, origins);
+    addCardMediaOrigins(asset.embeddedLorebook, asset.customExtensions, origins);
+  }
+  return { ...asset, regexScripts, resourceOrigins: Array.from(origins) };
+}
+
+const regexTargetSchema = {
+  scope: z.enum(['global', 'preset', 'card']),
+  targetId: z.string().optional(),
+  revision: z.string(),
+};
+
+function resolveRegexTarget(scope: z.infer<typeof regexTargetSchema.scope>, id: string | undefined, revision: string) {
+  let scripts: RegexScript[];
+  let save: (next: RegexScript[]) => void;
+  if (scope === 'global') {
+    scripts = storage.getGlobalRegexScripts();
+    save = (next) => storage.saveGlobalRegexScripts(next);
+  } else {
+    if (!id) throw new Error('请先选择正则的导入目标');
+    if (scope === 'preset') {
+      const preset = storage.getPreset(id);
+      if (!preset || preset.id !== id) throw new Error('目标预设已不存在');
+      scripts = preset.regexScripts;
+      save = (next) => storage.savePreset(withRegexScripts(preset, next));
+    } else {
+      const card = storage.getCard(id);
+      if (!card || card.id !== id) throw new Error('目标角色卡已不存在');
+      scripts = card.regexScripts ?? [];
+      save = (next) => storage.saveCard(withRegexScripts(card, next));
+    }
+  }
+  if (regexRevision(scripts) !== revision) throw new Error('正则列表已经变更，请刷新后重试');
+  return { scripts, save };
 }
 
 // Side-pane & Global Entrypoint Tool
@@ -1414,7 +1469,7 @@ server.registerTool(
   'story_app_upload_chunk',
   {
     title: 'Upload Asset Chunk',
-    description: 'Upload a single chunk of a large card, preset, or lorebook payload.',
+    description: 'Upload a single chunk of a large card, preset, lorebook, or regex payload.',
     inputSchema: {
       uploadId: z.string(),
       chunkIndex: z.number().int().min(0),
@@ -1514,6 +1569,66 @@ server.registerTool(
     return {
       content: [{ type: 'text', text: `Imported preset ${preset.name}` }],
       structuredContent: importBootstrapPayload(preset),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_import_regex',
+  {
+    title: 'Import Regex Scripts',
+    description: 'Append or replace regex scripts in the global, preset, or character scope.',
+    inputSchema: {
+      ...regexTargetSchema,
+      mode: z.enum(['append', 'replace']),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetId, revision, mode, jsonText, uploadId }) => {
+    const target = resolveRegexTarget(scope, targetId, revision);
+    const payload = uploadId ? consumeUploadPayload(uploadId) : jsonText;
+    if (!payload) throw new Error('缺少正则 JSON 文件内容');
+    const imported = parseRegexImportJson(JSON.parse(payload.replace(/^\uFEFF/, '')));
+    target.save(mode === 'append' ? [...target.scripts, ...imported] : imported);
+    return {
+      content: [{ type: 'text', text: `已导入 ${imported.length} 条正则` }],
+      structuredContent: importBootstrapPayload({ resourceOrigins: Array.from(regexResourceOrigins(imported)) }),
+    };
+  },
+);
+
+server.registerTool(
+  'story_app_manage_regex',
+  {
+    title: 'Manage Regex Scripts',
+    description: 'Clear a scope or remove, enable or disable one regex at the specified revision.',
+    inputSchema: {
+      ...regexTargetSchema,
+      action: z.enum(['clear', 'delete', 'toggle']),
+      index: z.number().int().nonnegative().optional(),
+      disabled: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ scope, targetId, revision, action, index, disabled }) => {
+    const { scripts, save } = resolveRegexTarget(scope, targetId, revision);
+    const next = action === 'clear' ? [] : [...scripts];
+    if (action !== 'clear') {
+      if (index === undefined || !scripts[index]) throw new Error('未找到此条正则');
+      if (action === 'delete') {
+        next.splice(index, 1);
+      } else {
+        if (disabled === undefined || isRegexSection(scripts[index])) throw new Error('无法切换此条正则');
+        next[index] = { ...scripts[index], disabled };
+      }
+    }
+    save(next);
+    if (action !== 'toggle') syncAppResourceMetadata();
+    return {
+      content: [{ type: 'text', text: '正则列表已更新' }],
+      structuredContent: buildBootstrapPayload(),
     };
   },
 );

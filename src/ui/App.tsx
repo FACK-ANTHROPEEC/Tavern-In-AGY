@@ -13,6 +13,8 @@ import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
 import { FloorRenderer } from './FloorRenderer';
+import { RegexManager, type RegexImportMode, type RegexMutation, type RegexSummary } from './RegexManager';
+import { isRegexImportJson, parseRegexImportJson } from '../core/regex-parser';
 import { StoryFloor } from './StoryFloor';
 import { preferredPanelHeight } from './panel-height';
 import { buildChatRows, type ChatRowTarget } from './chat-rows';
@@ -75,7 +77,8 @@ interface CardSummary {
   embeddedLorebookEntries?: EmbeddedLoreEntrySummary[];
   hasFrontendHtml?: boolean;
   hasHelperScripts?: boolean;
-  regexScripts?: PresetRegexSummary[];
+  regexScripts?: RegexSummary[];
+  regexRevision?: string;
   helperScripts?: HelperScriptSummary[];
 }
 
@@ -89,24 +92,14 @@ interface PresetPromptSummary {
   charLength: number;
 }
 
-interface PresetRegexSummary {
-  index: number;
-  scriptName: string;
-  disabled: boolean;
-  placement: number[];
-  markdownOnly: boolean;
-  promptOnly: boolean;
-  minDepth: number | null;
-  maxDepth: number | null;
-}
-
 interface PresetSummary {
   id: string;
   name: string;
   regexCount: number;
   samplingMeta: Record<string, unknown>;
   prompts: PresetPromptSummary[];
-  regexScripts?: PresetRegexSummary[];
+  regexScripts?: RegexSummary[];
+  regexRevision?: string;
   helperScripts?: HelperScriptSummary[];
 }
 
@@ -208,11 +201,25 @@ interface BootstrapData {
   storyTurns: StoryTurnItem[];
   chatSlots?: ChatSlotSummary[];
   activeChatSlot?: string;
+  globalRegexScripts?: RegexSummary[];
+  globalRegexRevision?: string;
   activeDisplayRegexScripts?: RegexScript[];
   dataDir: string;
 }
 
 type TabKey = 'chat' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
+type RegexScope = 'global' | 'preset' | 'card';
+
+interface RegexTarget {
+  scope: RegexScope;
+  targetId?: string;
+}
+
+interface PendingRegexImport extends RegexTarget {
+  fileName: string;
+  jsonText: string;
+  count: number;
+}
 
 /**
  * Hard cap for a single persisted scoped-variable bucket. Protects `sessions/default.json`
@@ -360,9 +367,11 @@ export function AppView() {
   const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
   const [jumpGreetingInput, setJumpGreetingInput] = useState<string>('');
-  const [showPresetRegexList, setShowPresetRegexList] = useState<boolean>(false);
+  const [pendingRegexImport, setPendingRegexImport] = useState<PendingRegexImport | null>(null);
+  const [regexBusy, setRegexBusy] = useState(false);
+  const regexBusyRef = useRef(false);
+  const regexFileRequestRef = useRef(0);
   const [showPresetHelperList, setShowPresetHelperList] = useState<boolean>(false);
-  const [showCardRegexList, setShowCardRegexList] = useState<boolean>(false);
   const [showCardHelperList, setShowCardHelperList] = useState<boolean>(false);
   const [showEmbeddedLore, setShowEmbeddedLore] = useState<boolean>(true);
   const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
@@ -819,12 +828,20 @@ export function AppView() {
   }
 
   async function handlePresetUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
+    const file = e.currentTarget.files?.[0];
     if (!file) return;
+    e.currentTarget.value = '';
+    const targetId = activePreset?.id;
+    const request = ++regexFileRequestRef.current;
     setStatusMsg(`正在解析社区预设 ${file.name}...`);
     try {
       const jsonText = await file.text();
-      JSON.parse(jsonText);
+      if (request !== regexFileRequestRef.current) return;
+      const raw: unknown = JSON.parse(jsonText);
+      if (isRegexImportJson(raw)) {
+        stageRegexImport({ scope: 'preset', targetId }, file.name, jsonText, raw);
+        return;
+      }
       const staged = await stageUploadText(jsonText, `预设 ${file.name}`);
       if (!staged) return;
       const ok = await callTool('story_app_import_preset', {
@@ -836,10 +853,86 @@ export function AppView() {
         setStatusMsg(`已导入并启用预设: ${file.name}`);
       }
     } catch (err) {
-      setStatusMsg(`导入预设失败: ${err instanceof Error ? err.message : String(err)}`);
-    } finally {
-      e.target.value = '';
+      if (request === regexFileRequestRef.current) {
+        setStatusMsg(`导入预设失败: ${err instanceof Error ? err.message : String(err)}`);
+      }
     }
+  }
+
+  function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
+    const count = parseRegexImportJson(raw).length;
+    setPendingRegexImport({ ...target, fileName, jsonText, count });
+    setStatusMsg(target.scope === 'preset' && !target.targetId
+      ? '已识别正则 JSON。请先激活要导入的预设。'
+      : '已识别正则 JSON。请选择追加合并或覆盖替换。');
+  }
+
+  async function handleRegexFile(target: RegexTarget, file: File) {
+    const request = ++regexFileRequestRef.current;
+    try {
+      const jsonText = await file.text();
+      if (request !== regexFileRequestRef.current) return;
+      stageRegexImport(target, file.name, jsonText, JSON.parse(jsonText));
+    } catch (error) {
+      if (request === regexFileRequestRef.current) {
+        setStatusMsg(`读取正则失败: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  async function runRegexMutation(operation: () => Promise<void>) {
+    if (regexBusyRef.current) return;
+    regexBusyRef.current = true;
+    setRegexBusy(true);
+    try {
+      await operation();
+    } finally {
+      regexBusyRef.current = false;
+      setRegexBusy(false);
+    }
+  }
+
+  function renderRegexManager(
+    title: string, target: RegexTarget, revision: string | undefined, rules: RegexSummary[] = [],
+  ) {
+    const pending = pendingRegexImport?.scope === target.scope &&
+      (pendingRegexImport.targetId === target.targetId ||
+        (target.scope === 'preset' && pendingRegexImport.targetId === undefined))
+      ? pendingRegexImport : undefined;
+    return (
+      <RegexManager
+        key={`${target.scope}:${target.targetId ?? ''}`}
+        title={title}
+        rules={rules}
+        revision={revision}
+        disabled={regexBusy || !revision}
+        pendingImport={pending}
+        onPickFile={file => handleRegexFile(target, file)}
+        onCancelImport={() => setPendingRegexImport(null)}
+        onImport={(mode: RegexImportMode) => {
+          if (!pending || !revision) return;
+          void runRegexMutation(async () => {
+            const staged = await stageUploadText(pending.jsonText, `正则 ${pending.fileName}`);
+            if (!staged) return;
+            setStatusMsg(`正在导入正则 ${pending.fileName}...`);
+            const ok = await callTool('story_app_import_regex', { ...target, revision, mode, ...staged });
+            if (!ok) return;
+            setPendingRegexImport(current => current === pending ? null : current);
+            setStatusMsg(`已${mode === 'replace' ? '覆盖导入' : '追加导入'} ${pending.count} 条正则到${title}。`);
+          });
+        }}
+        onManage={(mutation: RegexMutation) => {
+          if (!revision) return;
+          void runRegexMutation(async () => {
+            const ok = await callTool('story_app_manage_regex', { ...target, revision, ...mutation });
+            if (!ok) return;
+            const action = mutation.action === 'clear' ? '清空'
+              : mutation.action === 'delete' ? '删除' : mutation.disabled ? '停用' : '启用';
+            setStatusMsg(`已${action}${title}${mutation.action === 'clear' ? '' : '中的一条规则'}。`);
+          });
+        }}
+      />
+    );
   }
 
   async function handleLorebookUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -1136,7 +1229,7 @@ export function AppView() {
   const enabledHelperSig = useMemo(() => {
     return JSON.stringify([activeCard?.id, activePreset?.id, activeCard?.helperScripts, activePreset?.helperScripts]);
   }, [activeCard, activePreset]);
-  const cardRegexSignature = JSON.stringify(activeCard?.regexScripts?.map(rule => [rule.scriptName, rule.disabled]));
+  const cardRegexRevision = activeCard?.regexRevision;
 
   useEffect(() => {
     setCardFrontend(null);
@@ -1170,6 +1263,7 @@ export function AppView() {
       Boolean(activeCard?.hasFrontendHtml) ||
       Boolean(activePreset?.helperScripts?.some((s) => s.enabled));
     if (!needsFrontend || data?.panelPreview) {
+      if (!needsFrontend) setCardFrontend(current => current?.htmlTemplates.length ? null : current);
       setMvuSchemaCount(0);
       return;
     }
@@ -1193,7 +1287,7 @@ export function AppView() {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [enabledHelperSig, cardRegexSignature, activeCard?.hasFrontendHtml, data?.panelPreview]);
+  }, [enabledHelperSig, cardRegexRevision, activeCard?.hasFrontendHtml, data?.panelPreview]);
 
   const statWriteQueue = useRef(Promise.resolve());
   const statWriteVersion = useRef(0);
@@ -2322,7 +2416,7 @@ export function AppView() {
                       enableRegexBeautify: !enableRegexBeautify,
                     })
                   }
-                  title="切换预设/角色卡正则美化与原始正文（已持久化）"
+                  title="切换全局、预设和角色卡的正则美化（已持久化）"
                 >
                   {enableRegexBeautify ? '正则：开' : '正则：关'}
                 </button>
@@ -2372,6 +2466,7 @@ export function AppView() {
                       <div className="row">
                         <button
                           className={`btn ${isActive ? 'btn-primary' : ''}`}
+                          disabled={regexBusy}
                           onClick={() =>
                             callTool('story_app_update_config', {
                               activeCardId: isActive ? null : card.id,
@@ -2382,6 +2477,7 @@ export function AppView() {
                         </button>
                         <button
                           className="btn btn-danger"
+                          disabled={regexBusy}
                           onClick={() => callTool('story_app_delete_asset', { kind: 'card', id: card.id })}
                         >
                           删
@@ -2393,67 +2489,11 @@ export function AppView() {
                 );
               })}
 
-              {activeCard && activeCard.regexScripts && activeCard.regexScripts.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                  <div
-                    className="section-header"
-                    onClick={() => setShowCardRegexList((v) => !v)}
-                  >
-                    <span>
-                      {showCardRegexList ? '▾' : '▸'} 角色卡正则脚本（{activeCard.name}）
-                    </span>
-                    <span className="muted">
-                      {activeCard.regexScripts.filter((r) => !r.disabled).length}/{activeCard.regexScripts.length}
-                    </span>
-                  </div>
-                  {showCardRegexList && (
-                    <div className="st-prompt-list">
-                      {activeCard.regexScripts.map((r) => {
-                        const modeTag =
-                          r.markdownOnly && !r.promptOnly
-                            ? '仅显示'
-                            : r.promptOnly && !r.markdownOnly
-                              ? '仅注入'
-                              : '双向';
-                        const depthTag =
-                          r.minDepth !== null || r.maxDepth !== null
-                            ? `深度 ${r.minDepth ?? 0}~${r.maxDepth ?? '∞'}`
-                            : '';
-                        return (
-                          <div
-                            key={r.index}
-                            className={`st-prompt-row ${r.disabled ? 'disabled' : ''}`}
-                          >
-                            <div className="st-prompt-left">
-                              <span className="st-star">⌘</span>
-                              <span className="st-prompt-name" title={r.scriptName}>
-                                {r.scriptName}
-                              </span>
-                              <span className="badge">{modeTag}</span>
-                              {depthTag && <span className="badge">{depthTag}</span>}
-                            </div>
-                            <div className="st-prompt-right">
-                              <label className="st-switch">
-                                <input
-                                  type="checkbox"
-                                  checked={!r.disabled}
-                                  onChange={(e) =>
-                                    callTool('story_app_toggle_card_regex', {
-                                      cardId: activeCard.id,
-                                      index: r.index,
-                                      disabled: !e.target.checked,
-                                    })
-                                  }
-                                />
-                                <span className="st-slider" />
-                              </label>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
+              {activeCard && renderRegexManager(
+                `角色卡正则脚本（${activeCard.name}）`,
+                { scope: 'card', targetId: activeCard.id },
+                activeCard.regexRevision,
+                activeCard.regexScripts,
               )}
 
               {activeCard && activeCard.helperScripts && activeCard.helperScripts.length > 0 && (
@@ -2514,7 +2554,7 @@ export function AppView() {
                 <strong>社区预设（Prompt Manager）</strong>
                 <label className="btn btn-primary">
                   + 导入 JSON
-                  <input type="file" accept=".json" hidden onChange={handlePresetUpload} />
+                  <input type="file" accept=".json" hidden disabled={regexBusy} onChange={handlePresetUpload} />
                 </label>
               </div>
               {data.presets.length > 0 && (
@@ -2522,6 +2562,7 @@ export function AppView() {
                   <select
                     className="input"
                     value={data.config.activePresetId ?? ''}
+                    disabled={regexBusy}
                     onChange={(e) =>
                       callTool('story_app_update_config', {
                         activePresetId: e.target.value || null,
@@ -2538,6 +2579,7 @@ export function AppView() {
                   {activePreset && (
                     <button
                       className="btn btn-danger"
+                      disabled={regexBusy}
                       onClick={() => callTool('story_app_delete_asset', { kind: 'preset', id: activePreset.id })}
                     >
                       删
@@ -2546,71 +2588,26 @@ export function AppView() {
                 </div>
               )}
 
+              {pendingRegexImport?.scope === 'preset' && !pendingRegexImport.targetId && !activePreset && (
+                <div className="regex-import-choice">
+                  <div>已识别 <strong>{pendingRegexImport.fileName}</strong> 中的 {pendingRegexImport.count} 条正则。请先导入或激活一个预设，再选择导入方式。</div>
+                  <div className="regex-manager-actions">
+                    <button type="button" className="btn btn-xs" onClick={() => setPendingRegexImport(null)}>取消</button>
+                  </div>
+                </div>
+              )}
+
+              {renderRegexManager('全局正则脚本', { scope: 'global' }, data.globalRegexRevision, data.globalRegexScripts)}
+
               {activePreset && (
                 <>
                   <div className="muted">采样参数由 AGY 宿主托管；点击任意条目名称可展开在线编辑正文，下方亦可独立开关正则。</div>
 
-                  {activePreset.regexScripts && activePreset.regexScripts.length > 0 && (
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div
-                        className="section-header"
-                        onClick={() => setShowPresetRegexList((v) => !v)}
-                      >
-                        <span>
-                          {showPresetRegexList ? '▾' : '▸'} 预设正则脚本（Regex）
-                        </span>
-                        <span className="muted">
-                          {activePreset.regexScripts.filter((r) => !r.disabled).length}/{activePreset.regexScripts.length}
-                        </span>
-                      </div>
-                      {showPresetRegexList && (
-                        <div className="st-prompt-list">
-                          {activePreset.regexScripts.map((r) => {
-                            const modeTag =
-                              r.markdownOnly && !r.promptOnly
-                                ? '仅显示'
-                                : r.promptOnly && !r.markdownOnly
-                                  ? '仅注入'
-                                  : '双向';
-                            const depthTag =
-                              r.minDepth !== null || r.maxDepth !== null
-                                ? `深度 ${r.minDepth ?? 0}~${r.maxDepth ?? '∞'}`
-                                : '';
-                            return (
-                              <div
-                                key={r.index}
-                                className={`st-prompt-row ${r.disabled ? 'disabled' : ''}`}
-                              >
-                                <div className="st-prompt-left">
-                                  <span className="st-star">⌘</span>
-                                  <span className="st-prompt-name" title={r.scriptName}>
-                                    {r.scriptName}
-                                  </span>
-                                  <span className="badge">{modeTag}</span>
-                                  {depthTag && <span className="badge">{depthTag}</span>}
-                                </div>
-                                <div className="st-prompt-right">
-                                  <label className="st-switch">
-                                    <input
-                                      type="checkbox"
-                                      checked={!r.disabled}
-                                      onChange={(e) =>
-                                        callTool('story_app_toggle_preset_regex', {
-                                          presetId: activePreset.id,
-                                          index: r.index,
-                                          disabled: !e.target.checked,
-                                        })
-                                      }
-                                    />
-                                    <span className="st-slider" />
-                                  </label>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
+                  {renderRegexManager(
+                    `预设正则脚本（${activePreset.name}）`,
+                    { scope: 'preset', targetId: activePreset.id },
+                    activePreset.regexRevision,
+                    activePreset.regexScripts,
                   )}
 
                   {activePreset.helperScripts && activePreset.helperScripts.length > 0 && (
