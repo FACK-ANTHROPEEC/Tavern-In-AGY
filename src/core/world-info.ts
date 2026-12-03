@@ -4,6 +4,10 @@ import type { Lorebook, LorebookEntry } from './types.js';
 
 export type WorldInfoDocument = Record<string, unknown> & { entries: Record<string, Record<string, unknown>> };
 
+export function worldInfoEntryKey(entry: LorebookEntry): string {
+  return entry.nativeKey ?? entry.uid;
+}
+
 function nativeEntry(entry: LorebookEntry): Record<string, unknown> {
   const original = entry.nativeFields ?? {};
   const uid = /^(0|[1-9]\d*)$/.test(entry.uid) && Number.isSafeInteger(Number(entry.uid)) ? Number(entry.uid) : entry.uid;
@@ -26,8 +30,12 @@ export function nativeWorldInfo(book: Lorebook): WorldInfoDocument {
   return {
     ...(book.nativeFields ?? { name: book.name, description: book.description, scan_depth: book.scanDepth,
       token_budget: book.tokenBudget, recursive_scanning: book.recursiveScanning, max_recursion_steps: book.maxRecursionSteps }),
-    entries: Object.fromEntries(book.entries.map(entry => [entry.nativeKey ?? entry.uid, nativeEntry(entry)])),
+    entries: Object.fromEntries(book.entries.map(entry => [worldInfoEntryKey(entry), nativeEntry(entry)])),
   };
+}
+
+export function nativeWorldInfoEntry(entry: LorebookEntry): WorldInfoDocument {
+  return { entries: { [worldInfoEntryKey(entry)]: nativeEntry(entry) } };
 }
 
 export function worldInfoRevision(json: string): string {
@@ -42,4 +50,23 @@ export function applyNativeWorldInfo(book: Lorebook, data: WorldInfoDocument) {
   const parsed = parseLorebookJson(data, book.name, book.id);
   if (new Set(parsed.entries.map(entry => entry.uid)).size !== parsed.entries.length) throw new Error('世界书含重复 UID');
   return { ...book, ...parsed, name: book.name, importedAt: book.importedAt };
+}
+
+export function applyNativeWorldInfoEntry(book: Lorebook, current: LorebookEntry, data: WorldInfoDocument): LorebookEntry {
+  const key = worldInfoEntryKey(current);
+  const entries = data?.entries;
+  if (!entries || Array.isArray(entries) || typeof entries !== 'object'
+    || Object.keys(data).length !== 1 || Object.keys(entries).length !== 1 || !Object.hasOwn(entries, key)) {
+    throw new Error('只能保存选中的一条内嵌世界书条目');
+  }
+  const draft = entries[key];
+  if (!draft || typeof draft !== 'object' || Array.isArray(draft)) throw new Error('世界书条目格式无效');
+  const original = nativeEntry(current);
+  if (['uid', 'id'].some(field => Object.hasOwn(draft, field) && draft[field] !== original[field])) {
+    throw new Error('不能更改内嵌世界书条目的 UID 或 ID');
+  }
+  const document = { entries: { [key]: { ...original, ...draft } } };
+  const [parsed] = parseLorebookJson(document, book.name, book.id).entries;
+  if (parsed.uid !== current.uid) throw new Error('不能更改内嵌世界书条目的 UID 或 ID');
+  return { ...current, ...parsed, nativeKey: current.nativeKey };
 }

@@ -410,6 +410,173 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect(stale.isError).toBe(true);
   });
 
+  it('reads and saves an inactive standalone worldbook by exact ID independently of a same-name embedded book', async () => {
+    const bookName = 'Shared worldbook';
+    const card = await call('story_app_import_card', {
+      filename: 'same-name-worldinfo-card.json',
+      setActive: true,
+      jsonText: JSON.stringify({
+        name: 'Shared book card',
+        character_book: { name: bookName, entries: [{ id: 12, content: 'embedded content' }] },
+      }),
+    });
+    const cardId = card.config.activeCardId;
+    const imported = await call('story_app_import_lorebook', {
+      filename: 'standalone-worldinfo.json',
+      activate: false,
+      jsonText: JSON.stringify({
+        name: bookName,
+        customMeta: { edition: 2 },
+        entries: {
+          external: {
+            uid: 51, role: 2, position: 4, depth: 3, key: ['draft'], content: 'standalone content',
+            probability: 40, extensions: { customFlag: true },
+          },
+        },
+      }),
+    });
+    const bookId = imported.lorebooks.find((book) => book.name === bookName).id;
+    expect(imported.config.activeLorebookIds).not.toContain(bookId);
+
+    const nativeRead = { bookId, format: 'native', offset: 0 };
+    const embedded = await call('story_app_get_worldbook', { bookName, cardId, format: 'native' });
+    expect(embedded.entries.entries['12'].content).toBe('embedded content');
+    const embeddedPage = await call('story_app_get_worldbook', { bookName, format: 'native', offset: 0 });
+    const unboundSave = await client.callTool({ name: 'story_app_save_worldinfo', arguments: {
+      bookName, revision: embeddedPage.revision, jsonText: embeddedPage.chunk,
+    } });
+    expect(unboundSave).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('当前角色 ID') }] });
+    expect((await call('story_app_get_worldbook', {
+      ...nativeRead, bookId: bookId.toUpperCase(), bookName,
+    })).found).toBe(false);
+    for (const [name, args] of [
+      ['story_app_get_worldbook', { format: 'native', offset: 0 }],
+      ['story_app_save_worldinfo', { revision: 'unused', jsonText: '{}' }],
+    ] as const) {
+      const missing = await client.callTool({ name, arguments: args });
+      expect(missing).toMatchObject({ isError: true, content: [{ text: expect.stringContaining('世界书 ID 或名称') }] });
+    }
+
+    const first = await call('story_app_get_worldbook', nativeRead);
+    expect(first).toMatchObject({ found: true, next: null });
+    const edited = JSON.parse(first.chunk);
+    expect(edited).toMatchObject({
+      customMeta: { edition: 2 },
+      entries: { external: {
+        uid: 51, role: 2, position: 4, depth: 3, key: ['draft'], content: 'standalone content',
+        probability: 40, extensions: { customFlag: true },
+      } },
+    });
+    edited.entries.external.content = 'edited standalone content';
+
+    await call('story_app_update_config', { activeCardId: null });
+    const staleBinding = await client.callTool({ name: 'story_app_get_worldbook', arguments: { bookName, cardId } });
+    expect(staleBinding.isError).toBe(true);
+    const save = { bookId, revision: first.revision, jsonText: JSON.stringify(edited) };
+    const saved = await call('story_app_save_worldinfo', save);
+    expect(saved.revision).not.toBe(first.revision);
+    const stale = await client.callTool({ name: 'story_app_save_worldinfo', arguments: save });
+    expect(stale.isError).toBe(true);
+    const readback = await call('story_app_get_worldbook', { ...nativeRead, revision: saved.revision });
+    expect(JSON.parse(readback.chunk)).toEqual(edited);
+
+    await call('story_app_update_config', { activeCardId: cardId });
+    const embeddedAfter = await call('story_app_get_worldbook', { bookName, cardId, format: 'native' });
+    expect(embeddedAfter.entries).toEqual(embedded.entries);
+  });
+
+  it('pages and saves one entry in a 941-row embedded worldbook without modifying adjacent entries', async () => {
+    const bookName = 'Embedded edition';
+    const largeContent = '章'.repeat(100 * 1024);
+    const entries = {
+      'chapter-a': {
+        uid: '041', id: 'source-a', content: largeContent, comment: 'First',
+        extensions: { position: 4, depth: 3, role: 2, reserved: { marker: 'keep' } },
+      },
+      'chapter-b': { uid: '041', content: 'Second' },
+      ...Object.fromEntries(Array.from({ length: 939 }, (_, i) => [`entry-${i}`, { uid: i + 100, content: `Off target ${i}` }])),
+    };
+    const imported = await call('story_app_import_card', {
+      filename: 'per-entry-worldinfo.json',
+      jsonText: JSON.stringify({ name: 'Long book card', character_book: { name: bookName, customMeta: 'keep', entries } }),
+    });
+    const embeddedCardId = imported.config.activeCardId;
+    const summary = imported.cards.find(card => card.id === embeddedCardId);
+    expect(summary.embeddedLorebookCount).toBe(941);
+    expect(summary.embeddedLorebookEntries.slice(0, 2)).toMatchObject([
+      { uid: '041', entryKey: 'chapter-a' }, { uid: '041', entryKey: 'chapter-b' },
+    ]);
+    const standalone = await call('story_app_import_lorebook', {
+      filename: 'same-name-worldinfo.json',
+      activate: false,
+      jsonText: JSON.stringify({ name: bookName, entries: { 'chapter-a': { uid: '041', content: 'External' } } }),
+    });
+    const bookId = standalone.lorebooks.find(book => book.name === bookName).id;
+    const store = new TavernStorage(dataDir);
+    const { embeddedLorebook: originalBook, ...originalCard } = store.getCard(embeddedCardId)!;
+    const targetA = { embeddedCardId, entryKey: 'chapter-a' };
+    const targetB = { embeddedCardId, entryKey: 'chapter-b' };
+    const firstA = await call('story_app_get_worldbook', { ...targetA, format: 'native', offset: 0 });
+    const firstB = await call('story_app_get_worldbook', { ...targetB, format: 'native', offset: 0 });
+    expect(firstA.next).toBeGreaterThan(0);
+    expect(firstB.next).toBeNull();
+    const lastA = await call('story_app_get_worldbook', { ...targetA, format: 'native', offset: firstA.next, revision: firstA.revision });
+    const nativeA = JSON.parse(firstA.chunk + lastA.chunk);
+    expect(Object.keys(nativeA.entries)).toEqual(['chapter-a']);
+    expect(nativeA.entries['chapter-a']).toMatchObject({ uid: '041', id: 'source-a', role: 2, depth: 3, content: largeContent });
+
+    const forbidden = await client.callTool({ name: 'story_app_save_worldinfo', arguments: {
+      ...targetA, revision: firstA.revision, jsonText: JSON.stringify({ entries: { 'chapter-a': { uid: 41 } } }),
+    } });
+    expect(forbidden.isError).toBe(true);
+    const wrongKey = await client.callTool({ name: 'story_app_save_worldinfo', arguments: {
+      ...targetA, revision: firstA.revision, jsonText: JSON.stringify({ entries: { 'chapter-b': { content: 'mismatch' } } }),
+    } });
+    expect(wrongKey.isError).toBe(true);
+
+    const saveA = {
+      ...targetA, revision: firstA.revision, jsonText: JSON.stringify({ entries: { 'chapter-a': { content: 'Updated first' } } }),
+    };
+    const uploadId = 'embedded-entry-patch';
+    await call('story_app_upload_chunk', { uploadId, chunkIndex: 0, totalChunks: 1, data: '{"entries":{"chapter-b":{"content":"Updated second"}}}' });
+    const [savedA, savedB] = await Promise.all([
+      call('story_app_save_worldinfo', saveA),
+      call('story_app_save_worldinfo', { ...targetB, revision: firstB.revision, uploadId }),
+    ]);
+    const stale = await client.callTool({ name: 'story_app_save_worldinfo', arguments: saveA });
+    expect(stale.isError).toBe(true);
+    const stalePage = await client.callTool({ name: 'story_app_get_worldbook', arguments: {
+      ...targetA, format: 'native', offset: firstA.next, revision: firstA.revision,
+    } });
+    expect(stalePage.isError).toBe(true);
+    const readyA = await call('story_app_get_worldbook', { ...targetA, offset: 0, revision: savedA.revision });
+    const readyB = await call('story_app_get_worldbook', { ...targetB, offset: 0, revision: savedB.revision });
+    expect(JSON.parse(readyA.chunk).entries['chapter-a']).toEqual({ ...nativeA.entries['chapter-a'], content: 'Updated first' });
+    expect(JSON.parse(readyB.chunk).entries['chapter-b']).toMatchObject({ uid: '041', content: 'Updated second' });
+
+    const updated = await call('story_app_toggle_card_lore_entry', { cardId: embeddedCardId, entryKey: 'chapter-b', enabled: false });
+    expect(updated.cards.find(card => card.id === embeddedCardId).embeddedLorebookEntries.slice(0, 2)).toMatchObject([
+      { entryKey: 'chapter-a', enabled: true }, { entryKey: 'chapter-b', enabled: false },
+    ]);
+    const helper = await call('story_app_get_worldbook', { bookName, cardId: embeddedCardId, format: 'helper' });
+    expect(helper.entries.slice(0, 2)).toMatchObject([
+      { uid: '041', entryKey: 'chapter-a' }, { uid: '041', entryKey: 'chapter-b' },
+    ]);
+    const external = await call('story_app_get_worldbook', { bookId, format: 'native' });
+    expect(external.entries.entries['chapter-a'].content).toBe('External');
+    const { embeddedLorebook: updatedBook, ...updatedCard } = store.getCard(embeddedCardId)!;
+    expect(updatedCard).toEqual(originalCard);
+    expect(updatedBook).toMatchObject({ id: originalBook?.id, name: bookName, nativeFields: { customMeta: 'keep' } });
+    expect(updatedBook?.entries.slice(2)).toEqual(originalBook?.entries.slice(2));
+
+    await call('story_app_update_config', { activeCardId: null });
+    const switchedRead = await client.callTool({ name: 'story_app_get_worldbook', arguments: { ...targetA, offset: 0 } });
+    const switchedSave = await client.callTool({ name: 'story_app_save_worldinfo', arguments: { ...saveA, revision: savedA.revision } });
+    expect(switchedRead.isError).toBe(true);
+    expect(switchedSave.isError).toBe(true);
+    await call('story_app_update_config', { activeCardId: embeddedCardId });
+  });
+
   it('awaits both chat-completion events and stages an appended chapter only once even when a preceding message is inserted', async () => {
     const stage = runStage([{ id: 'chapters', name: 'Chapters', enabled: true, content: `
       eventOn(tavern_events.CHAT_COMPLETION_PROMPT_READY, async payload => {
@@ -949,5 +1116,91 @@ describe('MCP App compatibility through the registered tools and resource', () =
     const fresh = await call('story_app_bootstrap');
     expect(fresh.globalRegexScripts).toEqual(toggled.globalRegexScripts);
     expect(fresh.activeDisplayRegexScripts).toEqual([]);
+  });
+
+  it('pages and edits individual rules across scopes without replacing the list or its metadata', async () => {
+    const baseRule = {
+      id: 'legacy-id', scriptName: 'Legacy rule', findRegex: 'seed', replaceString: 'tail',
+      disabled: false, placement: [2],
+    };
+    const legacyRule = { ...baseRule, placement: [], runOnEdit: true, futureMetadata: { note: 'keep' } };
+    const header = { ...baseRule, id: 'header-id', scriptName: 'Group', findRegex: '', disabled: true };
+    new TavernStorage(dataDir).saveGlobalRegexScripts([header, legacyRule]);
+    const oldOrigin = 'https://previous-regex-edit.example';
+    const newOrigin = 'https://updated-regex-edit.example';
+    const largeReplacement = `${oldOrigin}/image.png ${'x'.repeat(100 * 1024)}`;
+    const card = await call('story_app_import_card', {
+      filename: 'regex-editor-card.json',
+      jsonText: JSON.stringify({
+        name: 'Regex editor card',
+        extensions: { regex_scripts: [{
+          ...baseRule, id: 'card-id', scriptName: 'Card rule', promptOnly: true, replaceString: largeReplacement,
+        }] },
+      }),
+    });
+    const preset = await call('story_app_import_preset', {
+      filename: 'regex-editor-preset.json',
+      jsonText: JSON.stringify({
+        extensions: { regex_scripts: [{ ...baseRule, id: 'preset-id', scriptName: 'Preset rule' }] },
+      }),
+    });
+    const cardId = card.config.activeCardId;
+    const presetId = preset.config.activePresetId;
+    const cardTarget = {
+      scope: 'card', targetId: cardId, index: 0, revision: preset.cards.find(item => item.id === cardId).regexRevision,
+    };
+    const presetTarget = {
+      scope: 'preset', targetId: presetId, index: 0, revision: preset.presets.find(item => item.id === presetId).regexRevision,
+    };
+    const globalTarget = { scope: 'global', revision: preset.globalRegexRevision, index: 0 };
+
+    const firstPage = await call('story_app_get_regex', { ...cardTarget, offset: 0 });
+    expect(firstPage.next).toBeGreaterThan(0);
+    const secondPage = await call('story_app_get_regex', { ...cardTarget, offset: firstPage.next });
+    expect(secondPage.next).toBeNull();
+    expect(JSON.parse(firstPage.chunk + secondPage.chunk)).toMatchObject({ id: 'card-id', replaceString: largeReplacement });
+    expect(await listedDomains()).toContain(oldOrigin);
+
+    const blockedPatch = await client.callTool({ name: 'story_app_edit_regex', arguments: {
+      ...globalTarget, jsonText: JSON.stringify({ scriptName: 'Should not save', id: 'forged-id' }),
+    } });
+    expect(blockedPatch.isError).toBe(true);
+    const renamed = await call('story_app_edit_regex', { ...globalTarget, jsonText: '{"scriptName":"Renamed group"}' });
+    expect(renamed.globalRegexScripts.map(item => item.scriptName)).toEqual(['Renamed group', 'Legacy rule']);
+    expect(renamed.globalRegexScripts[0].isSectionHeader).toBe(true);
+    const legacyEdit = await call('story_app_edit_regex', {
+      ...globalTarget, revision: renamed.globalRegexRevision, index: 1, jsonText: '{"scriptName":"Legacy renamed","placement":[]}',
+    });
+    const legacyRead = await call('story_app_get_regex', {
+      ...globalTarget, revision: legacyEdit.globalRegexRevision, index: 1, offset: 0,
+    });
+    expect(JSON.parse(legacyRead.chunk)).toEqual({ ...legacyRule, scriptName: 'Legacy renamed' });
+
+    const unchecked = await call('story_app_edit_regex', { ...presetTarget, jsonText: '{"placement":[]}' });
+    const uncheckedTarget = { ...presetTarget, revision: unchecked.presets.find(item => item.id === presetId).regexRevision };
+    const uncheckedRule = JSON.parse((await call('story_app_get_regex', { ...uncheckedTarget, offset: 0 })).chunk);
+    expect(uncheckedRule).toMatchObject({ id: 'preset-id', placement: [], strictPlacement: true });
+    const rechecked = await call('story_app_edit_regex', { ...uncheckedTarget, jsonText: '{"placement":[1,2,-1,99]}' });
+    const recheckedTarget = { ...presetTarget, revision: rechecked.presets.find(item => item.id === presetId).regexRevision };
+    const recheckedRule = JSON.parse((await call('story_app_get_regex', { ...recheckedTarget, offset: 0 })).chunk);
+    expect(recheckedRule).toMatchObject({ id: 'preset-id', placement: [1, 2, -1, 99] });
+    expect(recheckedRule).not.toHaveProperty('strictPlacement');
+
+    const uploadId = 'edit-regex-patch';
+    const patch = JSON.stringify({ replaceString: `${newOrigin}/image.png`, runOnEdit: true });
+    await call('story_app_upload_chunk', { uploadId, chunkIndex: 0, totalChunks: 1, data: patch });
+    const edited = await call('story_app_edit_regex', { ...cardTarget, uploadId });
+    expect(edited.addedResourceOrigins).toEqual([newOrigin]);
+    expect(await listedDomains()).toContain(newOrigin);
+    expect(await listedDomains()).not.toContain(oldOrigin);
+    const cardRevision = edited.cards.find(item => item.id === cardId).regexRevision;
+    const cardRead = await call('story_app_get_regex', { ...cardTarget, revision: cardRevision, offset: 0 });
+    expect(JSON.parse(cardRead.chunk)).toMatchObject({
+      id: 'card-id', scriptName: 'Card rule', promptOnly: true, replaceString: `${newOrigin}/image.png`, runOnEdit: true,
+    });
+    const staleRead = await client.callTool({ name: 'story_app_get_regex', arguments: { ...cardTarget, offset: firstPage.next } });
+    const staleEdit = await client.callTool({ name: 'story_app_edit_regex', arguments: { ...cardTarget, jsonText: '{"disabled":true}' } });
+    expect(staleRead.isError).toBe(true);
+    expect(staleEdit.isError).toBe(true);
   });
 });

@@ -6,12 +6,14 @@ export interface NativeWorldInfo {
   [field: string]: unknown;
 }
 
-export async function readWorldbook(app: App, bookName: string, cardId: string, format: 'helper' | 'native') {
+export type WorldbookTarget = { bookName: string; cardId: string } | { bookId: string } | { embeddedCardId: string; entryKey: string };
+
+export async function readWorldbook(app: App, target: WorldbookTarget, format: 'helper' | 'native') {
   let offset = 0;
   let revision: string | undefined;
   const parts: string[] = [];
   for (;;) {
-    const result = await app.callServerTool({ name: 'story_app_get_worldbook', arguments: { bookName, cardId, format, offset, revision } });
+    const result = await app.callServerTool({ name: 'story_app_get_worldbook', arguments: { ...target, format, offset, revision } });
     if (result.isError) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' '));
     const page = result.structuredContent as { found?: boolean; entries?: SandboxWorldbookEntry[]; chunk?: string; next?: number | null; revision?: string } | undefined;
     if (!page?.found) return null;
