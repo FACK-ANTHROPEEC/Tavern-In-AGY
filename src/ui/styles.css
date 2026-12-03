@@ -571,6 +571,69 @@ body {
   background: var(--ink-toggle-knob);
 }
 
+.regex-manager {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.regex-manager-header,
+.regex-manager-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.regex-manager-title {
+  flex: 1 1 12rem;
+  min-width: 0;
+  gap: 8px;
+  font-family: inherit;
+  text-align: left;
+}
+
+.regex-import-choice {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 10px;
+  border: 1px solid var(--ink-border);
+  border-radius: 2px;
+  background: var(--ink-surface);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.regex-section-row {
+  background: var(--ink-surface-2);
+}
+
+.regex-section-row .st-prompt-left::after {
+  content: '';
+  flex: 1;
+  min-width: 10px;
+  border-top: 1px solid var(--ink-border-strong);
+}
+
+.regex-manager button:disabled,
+.regex-manager .st-switch:has(input:disabled) {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.regex-manager .st-switch input:focus-visible + .st-slider {
+  outline: 1px solid var(--ink-accent);
+  outline-offset: 3px;
+}
+
+.regex-confirm-dialog {
+  background: var(--ink-surface);
+  border: 1px solid var(--ink-border-strong);
+  border-radius: 3px;
+  padding: 12px;
+}
+
 /* --- Story Reading Typography (Screenshot 1 style) --- */
 .story-paper {
   background-color: var(--ink-bg);

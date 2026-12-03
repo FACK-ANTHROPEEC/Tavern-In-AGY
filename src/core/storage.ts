@@ -8,6 +8,7 @@ import {
   type Lorebook,
   type PendingForkContext,
   type Preset,
+  type RegexScript,
   type SessionRuntime,
   type SessionSnapshot,
   type TavernConfig,
@@ -146,6 +147,18 @@ export class TavernStorage {
     const merged = { ...this.getConfig(), ...patch };
     writeJsonAtomic(this.subPath('config.json'), merged);
     return merged;
+  }
+
+  // --- Global Regex Scripts ---
+  getGlobalRegexScripts(): RegexScript[] {
+    const scripts = this.readJsonCached<RegexScript[]>(this.subPath('global-regex.json'));
+    return Array.isArray(scripts) ? scripts : [];
+  }
+
+  saveGlobalRegexScripts(scripts: RegexScript[]): void {
+    const filePath = this.subPath('global-regex.json');
+    writeJsonAtomic(filePath, scripts);
+    this.invalidateCache(filePath);
   }
 
   // --- Character Cards ---

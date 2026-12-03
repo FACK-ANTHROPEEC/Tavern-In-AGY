@@ -97,9 +97,12 @@ export interface RegexScript {
   replaceString: string;
   disabled: boolean;
   placement: number[];
+  /** Preserve a standalone import's explicit empty source list. */
+  strictPlacement?: boolean;
   trimStrings?: string[];
   markdownOnly?: boolean;
   promptOnly?: boolean;
+  runOnEdit?: boolean;
   minDepth?: number | null;
   maxDepth?: number | null;
   /** 0 = NONE, 1 = RAW, 2 = ESCAPED */

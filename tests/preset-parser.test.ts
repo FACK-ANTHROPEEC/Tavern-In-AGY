@@ -1,8 +1,79 @@
 import { describe, it, expect } from 'vitest';
 import { compilePreset, parsePresetJson } from '../src/core/preset-parser.js';
+import { isRegexImportJson, isRegexSection, parseRegexImportJson } from '../src/core/regex-parser.js';
 import { parseLorebookJson } from '../src/core/lorebook-engine.js';
 import { assembleSessionStart } from '../src/core/prompt-assembler.js';
 import { createDefaultConfig, createDefaultState, type CharacterCard, type SessionRuntime } from '../src/core/types.js';
+
+describe('standalone regex imports', () => {
+  const native = {
+    id: 'section-id',
+    scriptName: 'Formatting',
+    findRegex: '',
+    replaceString: '',
+    disabled: true,
+    placement: [2],
+    runOnEdit: true,
+  };
+  const helper = {
+    id: 'helper-id',
+    script_name: 'Aside',
+    find_regex: '/aside/gi',
+    replace_string: '<details>$&</details>',
+    enabled: true,
+    source: { user_input: true, ai_output: true, slash_command: true, world_info: true, reasoning: true },
+    destination: { display: true, prompt: false },
+    run_on_edit: true,
+    trim_strings: ['aside'],
+    min_depth: 0,
+    max_depth: 3,
+  };
+
+  it('normalizes native and Helper rules in file order and recognizes disabled group headings', () => {
+    expect(isRegexImportJson(native)).toBe(true);
+    expect(isRegexImportJson(helper)).toBe(true);
+    const [section, rule] = parseRegexImportJson([native, helper]);
+    expect(section).toMatchObject(native);
+    expect(isRegexSection(section)).toBe(true);
+    expect(isRegexSection(rule)).toBe(false);
+    expect(rule).toMatchObject({
+      id: helper.id,
+      scriptName: helper.script_name,
+      findRegex: helper.find_regex,
+      replaceString: helper.replace_string,
+      disabled: false,
+      placement: [1, 2, 3, 5, 6],
+      markdownOnly: true,
+      promptOnly: false,
+      runOnEdit: true,
+      trimStrings: ['aside'],
+      minDepth: 0,
+      maxDepth: 3,
+      substituteRegex: 0,
+    });
+  });
+
+  it('preserves explicitly unselected sources and reports invalid files as a whole', () => {
+    expect(parseRegexImportJson({ ...helper, source: {} })[0]).toMatchObject({ placement: [], strictPlacement: true });
+    expect(parseRegexImportJson({ ...native, placement: [] })[0]).toMatchObject({ placement: [], strictPlacement: true });
+    expect(parseRegexImportJson({ ...native, placement: undefined })[0].strictPlacement).toBeUndefined();
+    expect(isRegexImportJson([native, {}])).toBe(true);
+    expect(() => parseRegexImportJson([native, {}])).toThrow('第 2 条');
+    expect(() => parseRegexImportJson([])).toThrow('没有规则');
+  });
+
+  it('rejects standalone regex files and arbitrary arrays before creating a preset', () => {
+    for (const raw of [native, helper, [native], [helper]]) {
+      expect(() => parsePresetJson(raw)).toThrow('导入正则 JSON');
+    }
+    for (const raw of [[], [1, 2]]) {
+      expect(() => parsePresetJson(raw)).toThrow('Preset JSON must be an object');
+    }
+    const preset = { extensions: { regex_scripts: [native] } };
+    expect(isRegexImportJson(preset)).toBe(false);
+    expect(parsePresetJson(preset).regexScripts).toHaveLength(1);
+  });
+});
 
 describe('preset-parser', () => {
   it('splits static vs postHistory around chatHistory and flows setvar/getvar across', () => {

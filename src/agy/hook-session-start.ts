@@ -3,6 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
+import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import type { Lorebook, ScriptInjectedPrompt } from '../core/types.js';
 
@@ -130,10 +131,7 @@ export function handleSessionStart(
   let resumedStoryBlock = '';
   const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
-  const activeRegexScripts = [
-    ...(preset?.regexScripts ?? []),
-    ...(card.regexScripts ?? []),
-  ];
+  const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
   // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
   const pendingForkNow = storage.peekPendingFork();
