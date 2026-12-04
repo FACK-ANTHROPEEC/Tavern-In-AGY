@@ -832,13 +832,32 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     }
   }
-  function emitLocal(evt, args){
+  let mvuUpdateEndedDepth = 0;
+  function isMvuUpdateEndedEvent(evt){
+    return evt === 'mag_variable_update_ended' || evt === 'mvu_variable_update_ended';
+  }
+  function emitLocalTracked(evt, args){
     const aliases = MVU_ALIASES.get(evt);
     const seen = aliases ? new Set() : null;
     const pending = [];
     dispatchListeners(evt, args, seen, pending);
     for (const alias of aliases || []) {
       if (LISTENERS.get(alias)?.length) dispatchListeners(alias, args, seen, pending);
+    }
+    return pending;
+  }
+  function emitLocal(evt, args){
+    const trackMvu = isMvuUpdateEndedEvent(evt);
+    if (trackMvu) mvuUpdateEndedDepth += 1;
+    let pending = [];
+    try {
+      pending = emitLocalTracked(evt, args);
+    } finally {
+      if (trackMvu) {
+        const release = () => { mvuUpdateEndedDepth = Math.max(0, mvuUpdateEndedDepth - 1); };
+        if (pending.length > 0) Promise.allSettled(pending).then(release);
+        else release();
+      }
     }
     return pending.length > 0 ? Promise.all(pending).then(() => undefined) : Promise.resolve();
   }
@@ -861,11 +880,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return done;
   }
   async function emitLocalAsync(evt, args){
-    const aliases = MVU_ALIASES.get(evt);
-    const seen = new Set();
-    await dispatchListenersAsync(evt, args, seen);
-    for (const alias of aliases || []) {
-      if (LISTENERS.get(alias)?.length) await dispatchListenersAsync(alias, args, seen);
+    const trackMvu = isMvuUpdateEndedEvent(evt);
+    if (trackMvu) mvuUpdateEndedDepth += 1;
+    try {
+      const aliases = MVU_ALIASES.get(evt);
+      const seen = new Set();
+      await dispatchListenersAsync(evt, args, seen);
+      for (const alias of aliases || []) {
+        if (LISTENERS.get(alias)?.length) await dispatchListenersAsync(alias, args, seen);
+      }
+    } finally {
+      if (trackMvu) mvuUpdateEndedDepth = Math.max(0, mvuUpdateEndedDepth - 1);
     }
   }
   async function eventEmitAndWait(evt, ...args){
@@ -1144,7 +1169,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         scope: { ...statWriteScope(), messageVariables: option?.type === 'message' } }, '*');
     } catch(e){}
     eventEmit('VARIABLES_UPDATED', STAT);
-    if (notifyMvu) emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
+    if (notifyMvu && mvuUpdateEndedDepth === 0) emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, makeMvuSnapshot(STAT), prevSnap);
   }
   function replaceVariables(next, option){
     const target = readScopeTarget(option);
@@ -2482,12 +2507,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   function emitMvuEvent(evtName, detailObj){
     const extra = Array.prototype.slice.call(arguments, 1);
-    emitLocal(evtName, extra);
+    const trackMvu = isMvuUpdateEndedEvent(evtName);
+    if (trackMvu) mvuUpdateEndedDepth += 1;
+    let pending = [];
     try {
-      if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
-        document.dispatchEvent(new CustomEvent(evtName, { detail: detailObj }));
+      pending = emitLocalTracked(evtName, extra);
+      try {
+        if (typeof document !== 'undefined' && typeof CustomEvent !== 'undefined') {
+          document.dispatchEvent(new CustomEvent(evtName, { detail: detailObj }));
+        }
+      } catch(e){}
+    } finally {
+      if (trackMvu) {
+        const release = () => { mvuUpdateEndedDepth = Math.max(0, mvuUpdateEndedDepth - 1); };
+        if (pending.length > 0) Promise.allSettled(pending).then(release);
+        else release();
       }
-    } catch(e){}
+    }
   }
 
   let mvuInitEmitted = false;
