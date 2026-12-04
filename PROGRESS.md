@@ -2,8 +2,14 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.7 · 安全沙箱化（QuickJS WASM EJS）+ 核心数据一致性修复 + 长对话性能优化 + 酒馆助手 P0 写回闭环**。全量 **26 套件 / 232 用例全绿**。
+- **当前阶段**：**v0.8.7+ (dev) · 统一侧栏 MCP 网关（48→7 工具收口）+ 三层正则管理 & 世界书编辑（PR #9/#10）+ QuickJS WASM EJS 沙箱**。全量 **27 套件 / 242 用例全绿**。
 - **最近完成**：
+  - **统一侧栏 MCP 网关与 64 字符上限根治（dev）**：
+    - `mcp-server.ts` 将全部 42 个 `APP_ONLY_META` 侧边栏工具收口为唯一网关工具 `story_app_call`（`{ action, params }`，经 `registerAppAction` 路由表保留全部 `zod` 校验与 `AbortSignal` 透传），插件暴露 MCP 工具总数从 **48 个压降至 7 个**，彻底根治 Antigravity 64 字符工具名上限禁用与 100 工具总配额问题；
+    - 新增 `src/ui/app-rpc.ts`（`callAppTool`）统一转发 `App.tsx`/`world-info.ts` 全部调用；新增 `tests/helpers/mcp-client.ts` 与工具总数 = 7 / 64 字符上限防回归断言；
+  - **社区 PR #9 & #10 合入（`4f6258a`）**：
+    - 支持全局 / 预设 / 角色三层正则作用域（`global-regex.json`、全局→预设→角色统一顺序、ST/Tavern Helper 独立正则包追加/覆盖导入、乐观锁 revision 与单条编辑）；
+    - 补齐独立世界书与角色卡内嵌世界书的词条可视化编辑与保存（内嵌单条按 `entryKey` 精准锁定、防篡改 UID/ID）。
   - **v0.8.7 安全加固、核心修 Bug 与长对话性能优化**：
     - **QuickJS WASM EJS 沙箱（根治本地 RCE）**：`ejs-engine.ts` 彻底移除宿主 `ejs.render`，将 `lodash.min.js` + `ejs.min.js` 载入 QuickJS WASM 沙箱，走 JSON 单进单出（零宿主回调桥接）、200ms 超时 / 16MB 内存 / 128KB 栈限制与原型链污染递归过滤，未初始化不回退宿主执行；`hook-session-start.ts` / `hook-pre-invocation.ts` 通过 `hasEjsInAssets()` 按需懒加载预热；仅当模板含 `getwi` 时序列化传入 `wiMap` 避免大世界书 OOM；新增 `vitest.config.ts` 预热配置与 `tests/ejs-sandbox-security.test.ts`（9 用例）；
     - **CSP `connectDomains` 收敛 & 插件升级依赖同步**：`mcp-server.ts` 将 `connectDomains` 收敛为静态可信公共 CDN 白名单 `TRUSTED_CONNECT_DOMAINS`（`resourceDomains` 仍保持动态图床）；`scripts/install-plugin.mjs` 修复实目录拷贝模式下旧 `node_modules` 跳过新增依赖的升级坑；
@@ -91,13 +97,13 @@
     - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
   - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
   - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **26 套件 / 232 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,439.68 kB / gzip 396.50 kB）& `npm run install:plugin` 通过。
+- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **27 套件 / 242 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,524.66 kB / gzip 416.59 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
   - `src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定不随宿主覆盖。
 - **核心契约**：
-  - `mcp-server.ts`：外链图床 CSP 必须挂在 `resources/read` 的 `contents[0]._meta.ui.csp.resourceDomains`；`story_open_panel`/`story_commit_turn` 保持轻载荷遵守 1 MiB 轨迹限制；
+  - `mcp-server.ts`：对外仅暴露 **7 个** MCP 工具（6 个公开工具 + 1 个 `APP_ONLY_META` 统一网关 `story_app_call`），所有工具拼接前缀 `mcp_tavern-in-agy_tavern-in-agy_` 后严守 ≤ 64 字符；外链图床 CSP 挂在 `resources/read` 的 `contents[0]._meta.ui.csp.resourceDomains`，`connectDomains` 收敛为 `TRUSTED_CONNECT_DOMAINS`；`story_open_panel`/`story_commit_turn` 保持轻载荷遵守 1 MiB 轨迹限制；
   - `sandbox-shim.ts` + `MvuZodRuntimeHost.tsx`：前端沙箱使用真实 `zod4`、`lodash-es` 与 `js-yaml`（`window.YAML`），iframe 高度按 `body` 实际可见子元素底部计算以支持折叠缩高；每楼 `statData` 走前端内存缓存，严禁塞回 MCP `storyTurns` 载荷；
   - 严禁提及不存在的 `/agents` 命令；严禁提交私人角色卡/预设文件。
 - **环境约束**：Windows PowerShell 5.1 不支持 `&&`（使用 `; if ($LASTEXITCODE -eq 0) { ... }`）。

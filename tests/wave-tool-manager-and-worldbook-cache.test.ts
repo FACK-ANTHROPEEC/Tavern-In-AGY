@@ -4,6 +4,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { createContextEventSource, createFunctionToolRegistry } from '../src/ui/st-context';
 import { buildHelperScriptsStageHtml, buildSandboxedSrcDoc } from '../src/ui/sandbox-shim';
 
@@ -139,6 +140,7 @@ describe('MCP paged worldbook serialization cache', () => {
     const [host, app] = InMemoryTransport.createLinkedPair();
     await serverModule.server.connect(host);
     await client.connect(app);
+    routeAppToolCalls(client);
   });
 
   afterAll(async () => {

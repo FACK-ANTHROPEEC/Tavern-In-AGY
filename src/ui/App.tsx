@@ -7,6 +7,7 @@ import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelpe
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
+import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { MvuTreeView } from './MvuTreeView';
@@ -320,10 +321,14 @@ export function AppView() {
     if (sequence !== undefined) setGenerationReceipt(null);
     let response: SandboxProxyResult | undefined;
     try {
-      const result = await appRef.current?.callServerTool(
-        { name: 'story_app_proxy_chat_api', arguments: { mode, payload } },
-        { timeout: mode === 'generate' ? 185_000 : 35_000, signal },
-      );
+      const result = appRef.current
+        ? await callAppTool(
+            appRef.current,
+            'story_app_proxy_chat_api',
+            { mode, payload },
+            { timeout: mode === 'generate' ? 185_000 : 35_000, signal },
+          )
+        : undefined;
       const value = result?.structuredContent as SandboxProxyResult | undefined;
       if (!result?.isError && value && Number.isInteger(value.status)) response = value;
     } finally {
@@ -346,14 +351,11 @@ export function AppView() {
     const app = appRef.current;
     if (!app) return;
     try {
-      const res = await app.callServerTool({
-        name: 'story_app_save_export',
-        arguments: {
-          filename: payload.filename,
-          content: payload.content,
-          encoding: payload.encoding ?? 'utf8',
-          mimeType: payload.mimeType,
-        },
+      const res = await callAppTool(app, 'story_app_save_export', {
+        filename: payload.filename,
+        content: payload.content,
+        encoding: payload.encoding ?? 'utf8',
+        mimeType: payload.mimeType,
       });
       const sc = res?.structuredContent as { ok?: boolean; savedPath?: string; filename?: string; bytes?: number } | undefined;
       if (!res?.isError && sc?.savedPath) {
@@ -579,7 +581,7 @@ export function AppView() {
       const app = appRef.current;
       if (app) {
         try {
-          const res = await app.callServerTool({ name: 'story_app_bootstrap', arguments: {} });
+          const res = await callAppTool(app, 'story_app_bootstrap', {});
           const sc = res?.structuredContent as BootstrapData | undefined;
           if (!cancelled && sc && sc.config) {
             const turns = sc.storyTurns ?? [];
@@ -623,7 +625,7 @@ export function AppView() {
       setHostCanMessage(Boolean(caps.message));
     }
     try {
-      const res = await app.callServerTool({ name, arguments: args });
+      const res = await callAppTool(app, name, args);
       if (res?.isError) {
         const errText =
           (res.content ?? [])
@@ -680,9 +682,11 @@ export function AppView() {
       setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
       const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
       try {
-        const res = await app.callServerTool({
-          name: 'story_app_upload_chunk',
-          arguments: { uploadId, chunkIndex: i, totalChunks, data: slice },
+        const res = await callAppTool(app, 'story_app_upload_chunk', {
+          uploadId,
+          chunkIndex: i,
+          totalChunks,
+          data: slice,
         });
         if (res?.isError) {
           const errText =
@@ -741,10 +745,7 @@ export function AppView() {
       let outboundText = text;
       if (useDirector) {
         try {
-          const stageRes = await app.callServerTool({
-            name: 'story_app_stage_director_input',
-            arguments: { text, injectedPrompts },
-          });
+          const stageRes = await callAppTool(app, 'story_app_stage_director_input', { text, injectedPrompts });
           if (!stageRes?.isError) {
             const nextFloor = currentTurns.length + 1;
             outboundText = `第 #${nextFloor} 楼 · 开始演绎`;
@@ -754,10 +755,7 @@ export function AppView() {
         }
       } else if (injectedPrompts.length > 0) {
         try {
-          await app.callServerTool({
-            name: 'story_app_stage_director_input',
-            arguments: { promptsOnly: true, injectedPrompts },
-          });
+          await callAppTool(app, 'story_app_stage_director_input', { promptsOnly: true, injectedPrompts });
         } catch {
           // Ignore non-fatal prompt staging failure
         }
@@ -911,9 +909,7 @@ export function AppView() {
     let offset = 0;
     const parts: string[] = [];
     for (;;) {
-      const result = await app.callServerTool({
-        name: 'story_app_get_regex', arguments: { ...target, revision, index, offset },
-      });
+      const result = await callAppTool(app, 'story_app_get_regex', { ...target, revision, index, offset });
       if (result.isError) {
         throw new Error(result.content?.flatMap(item => item.type === 'text' ? [item.text] : []).join(' ') || '读取正则失败');
       }
@@ -1091,9 +1087,7 @@ export function AppView() {
     async function preload() {
       for (let start = 0; start < missing.length && !cancelled;) {
         const turnIds = missing.slice(start, start + 16);
-        const result = await app.callServerTool({
-          name: 'story_app_get_turn_stat_data', arguments: { cardId: cardKey, chatSlot: slotKey, turnIds },
-        });
+        const result = await callAppTool(app, 'story_app_get_turn_stat_data', { cardId: cardKey, chatSlot: slotKey, turnIds });
         const snapshots = result.structuredContent?.snapshots as Record<string, Record<string, unknown> | null> | undefined;
         if (result.isError || !snapshots) throw new Error('读取历史楼层变量失败');
         const received = turnIds.filter(id => Object.hasOwn(snapshots, id));
@@ -1126,9 +1120,9 @@ export function AppView() {
     floorCharacter?.first_mes, JSON.stringify(floorCharacter?.tags)]);
   const loadFloorSnapshot = useCallback(async (turnId: string) => {
     if (savedSnapshots.has(turnId)) return savedSnapshots.get(turnId) ?? null;
-    const result = await appRef.current?.callServerTool({
-      name: 'story_app_get_turn_stat_data', arguments: { cardId: cardKey, chatSlot: slotKey, turnId },
-    });
+    const result = appRef.current
+      ? await callAppTool(appRef.current, 'story_app_get_turn_stat_data', { cardId: cardKey, chatSlot: slotKey, turnId })
+      : undefined;
     const snapshot = result?.structuredContent as { found: boolean; statData?: Record<string, unknown> } | undefined;
     if (result?.isError || !snapshot) throw new Error('读取楼层变量失败');
     const value = snapshot.found ? snapshot.statData ?? {} : null;
@@ -1194,7 +1188,7 @@ export function AppView() {
     if (!app) throw new Error('酒馆面板尚未连接');
     const payload = await stageUploadText(JSON.stringify(document), '世界书 ' + name);
     if (!payload) throw new Error('世界书上传未完成');
-    const result = await app.callServerTool({ name: 'story_app_save_worldinfo', arguments: { ...target, revision, ...payload } });
+    const result = await callAppTool(app, 'story_app_save_worldinfo', { ...target, revision, ...payload });
     const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
     if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
     return receipt.revision;
@@ -1364,11 +1358,7 @@ export function AppView() {
     let cancelled = false;
     const app = appRef.current;
     if (!app) return;
-    app
-      .callServerTool({
-        name: 'story_app_get_card_frontend',
-        arguments: { cardId: activeCard?.id },
-      })
+    callAppTool(app, 'story_app_get_card_frontend', { cardId: activeCard?.id })
       .then((res) => {
         if (cancelled || res?.isError) return;
         const sc = res?.structuredContent as CardFrontendPayload | undefined;
@@ -1406,8 +1396,11 @@ export function AppView() {
     }
     const version = ++statWriteVersion.current;
     statWriteQueue.current = statWriteQueue.current.then(async () => {
-      const result = await app.callServerTool({
-        name: 'story_app_set_stat_data', arguments: { statData, expected, messageVariables: origin?.messageVariables, receiptOnly: true },
+      const result = await callAppTool(app, 'story_app_set_stat_data', {
+        statData,
+        expected,
+        messageVariables: origin?.messageVariables,
+        receiptOnly: true,
       });
       if (result.isError) throw new Error(result.content?.find(item => item.type === 'text')?.text || '变量保存失败');
       const currentStat = result.structuredContent?.statData as Record<string, unknown> | undefined;
@@ -1506,18 +1499,14 @@ export function AppView() {
         return;
       }
       scopedPersistedJsonRef.current.set(bucketKey, entry.json);
-      app
-        .callServerTool({
-          name: 'story_app_set_scoped_vars',
-          arguments: {
-            scope: entry.scope,
-            ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
-            cardId: entry.target.cardId,
-            chatSlot: entry.target.chatSlot,
-            presetId: entry.target.presetId,
-            data: entry.data,
-          },
-        })
+      callAppTool(app, 'story_app_set_scoped_vars', {
+        scope: entry.scope,
+        ...(entry.scriptId ? { scriptId: entry.scriptId } : {}),
+        cardId: entry.target.cardId,
+        chatSlot: entry.target.chatSlot,
+        presetId: entry.target.presetId,
+        data: entry.data,
+      })
         .catch(() => {
           // Allow retry on next mutation if transient IPC failure occurred
           if (scopedPersistedJsonRef.current.get(bucketKey) === entry.json) {
@@ -1862,10 +1851,14 @@ export function AppView() {
     historyRequest.current = request;
     setLoadingEarlier(true);
     try {
-      const result = await appRef.current?.callServerTool({
-        name: 'story_app_get_earlier_turns',
-        arguments: { cardId: cardKey, chatSlot: slotKey, beforeTurnId: allStoryTurns[0].turnId, floorCount: Math.min(needed, 200) },
-      });
+      const result = appRef.current
+        ? await callAppTool(appRef.current, 'story_app_get_earlier_turns', {
+            cardId: cardKey,
+            chatSlot: slotKey,
+            beforeTurnId: allStoryTurns[0].turnId,
+            floorCount: Math.min(needed, 200),
+          })
+        : undefined;
       if (historyRequest.current !== request) return;
       const page = result?.structuredContent as unknown as HistoryPage | undefined;
       if (!page?.turns?.length) throw new Error('未能读取更早的楼层，请刷新后重试');
@@ -2798,12 +2791,9 @@ export function AppView() {
                                         }
                                         const app = appRef.current;
                                         if (!app) return;
-                                        const res = await app.callServerTool({
-                                          name: 'story_app_get_preset_prompt',
-                                          arguments: {
-                                            presetId: activePreset.id,
-                                            identifier: item.identifier,
-                                          },
+                                        const res = await callAppTool(app, 'story_app_get_preset_prompt', {
+                                          presetId: activePreset.id,
+                                          identifier: item.identifier,
                                         });
                                         const sc = res?.structuredContent as
                                           | { item?: { content: string; role: 'system' | 'user' | 'assistant' } }
@@ -3381,10 +3371,7 @@ export function AppView() {
                           const requestedCardId = activeCard.id;
                           setStatusMsg('正在加载角色卡前端资源...');
                           try {
-                            const res = await app.callServerTool({
-                              name: 'story_app_get_card_frontend',
-                              arguments: { cardId: requestedCardId },
-                            });
+                            const res = await callAppTool(app, 'story_app_get_card_frontend', { cardId: requestedCardId });
                             if (res?.isError) {
                               setStatusMsg('加载角色卡前端资源失败');
                               return;

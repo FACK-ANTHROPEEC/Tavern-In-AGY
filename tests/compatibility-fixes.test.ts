@@ -7,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { parseCharacterCardJson } from '../src/core/card-parser.js';
 import { parsePresetJson } from '../src/core/preset-parser.js';
 import { applyRegexScripts } from '../src/core/regex-engine.js';
@@ -376,6 +377,7 @@ describe('MCP App compatibility through the registered tools and resource', () =
     const [host, app] = InMemoryTransport.createLinkedPair();
     await serverModule.server.connect(host);
     await client.connect(app);
+    routeAppToolCalls(client);
   });
   afterAll(async () => {
     await client.close();
@@ -389,6 +391,22 @@ describe('MCP App compatibility through the registered tools and resource', () =
     expect(result.isError).not.toBe(true);
     return result.structuredContent as Record<string, any>;
   }
+
+  it('exposes only 7 MCP tools (6 public + unified story_app_call) and rejects unknown app actions', async () => {
+    const listed = await client.listTools();
+    const names = listed.tools.map((tool) => tool.name).sort();
+    expect(names).toEqual([
+      'story_app_call',
+      'story_commit_turn',
+      'story_get_state',
+      'story_open_panel',
+      'story_save_snapshot',
+      'story_search_lorebook',
+      'story_update_state',
+    ]);
+    const unknown = await client.callTool({ name: 'story_app_call', arguments: { action: 'story_app_nonexistent', params: {} } });
+    expect(unknown.isError).toBe(true);
+  });
 
   it('pages native World Info, persists edits without dropping fields, and rejects stale writes', async () => {
     const imported = await call('story_app_import_card', { filename: 'worldinfo.json', setActive: true, jsonText: JSON.stringify({
@@ -678,7 +696,7 @@ describe('MCP App compatibility through the registered tools and resource', () =
     const url = 'http://127.0.0.1:' + address.port;
     const tool = 'story_app_proxy_chat_api';
     try {
-      expect((await client.listTools()).tools.find(t => t.name === tool)?._meta?.ui).toEqual({ visibility: ['app'] });
+      expect((await client.listTools()).tools.find(t => t.name === 'story_app_call')?._meta?.ui).toEqual({ visibility: ['app'] });
       const blocked = await call(tool, { mode: 'status', url });
       expect(blocked.status).toBe(403);
       expect(blocked.body.error.message).toContain('状态与设置');

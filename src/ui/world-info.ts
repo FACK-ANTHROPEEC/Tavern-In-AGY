@@ -1,5 +1,6 @@
 import type { App } from '@modelcontextprotocol/ext-apps';
 import type { SandboxWorldbookEntry } from './sandbox-shim';
+import { callAppTool } from './app-rpc';
 
 export interface NativeWorldInfo {
   entries: Record<string, Record<string, unknown>>;
@@ -13,7 +14,7 @@ export async function readWorldbook(app: App, target: WorldbookTarget, format: '
   let revision: string | undefined;
   const parts: string[] = [];
   for (;;) {
-    const result = await app.callServerTool({ name: 'story_app_get_worldbook', arguments: { ...target, format, offset, revision } });
+    const result = await callAppTool(app, 'story_app_get_worldbook', { ...target, format, offset, revision });
     if (result.isError) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' '));
     const page = result.structuredContent as { found?: boolean; entries?: SandboxWorldbookEntry[]; chunk?: string; next?: number | null; revision?: string } | undefined;
     if (!page?.found) return null;

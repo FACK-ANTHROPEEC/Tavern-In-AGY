@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { describe, expect, it, vi } from 'vitest';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { TavernStorage } from '../src/core/storage.js';
@@ -110,6 +111,7 @@ describe('floor and swipe variables', () => {
       const { server } = await import('../src/agy/mcp-server.js');
       const [host, app] = InMemoryTransport.createLinkedPair();
       await Promise.all([server.connect(host), client.connect(app)]);
+      routeAppToolCalls(client);
       const read = async (turnIds: string[], chatSlot = 'default') => {
         const result = await client.callTool({
           name: 'story_app_get_turn_stat_data', arguments: { cardId: 'fixture', chatSlot, turnIds },

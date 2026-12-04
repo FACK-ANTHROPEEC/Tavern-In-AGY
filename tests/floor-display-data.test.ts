@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { resolveStoryKey, StoryLogStore } from '../src/core/story-log.js';
 
@@ -24,6 +25,7 @@ describe('inline floor display data', () => {
     plugin = await import('../src/agy/mcp-server.js');
     const [host, app] = InMemoryTransport.createLinkedPair();
     await Promise.all([plugin.server.connect(host), client.connect(app)]);
+    routeAppToolCalls(client);
     const imported = await call('story_app_import_card', {
       filename: 'floor.json', setActive: true, jsonText: JSON.stringify({ name: 'Floor fixture', first_mes: 'Opening' }),
     });
