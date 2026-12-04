@@ -2091,9 +2091,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (entries.length === 0 && Array.isArray(prevEntries) && prevEntries.length > 0 && !allowEmpty) {
       return Promise.reject(new Error('Refusing to empty non-empty worldbook "' + target + '" without { allowEmpty: true }'));
     }
+    const prevNormalized = Array.isArray(prevEntries)
+      ? prevEntries.map(function(e, idx){
+          return normalizeWorldbookEntryInput(e, 'wb-prev-' + idx);
+        })
+      : null;
     const normalized = entries.map(function(e, idx){
       return normalizeWorldbookEntryInput(e, 'wb-' + Date.now() + '-' + idx);
     });
+    if (prevNormalized && JSON.stringify(prevNormalized) === JSON.stringify(normalized)) {
+      return Promise.resolve(cloneDeep(normalized));
+    }
     WORLDBOOK_CACHE.set(target, cloneDeep(normalized));
     try {
       window.parent.postMessage({

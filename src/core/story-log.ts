@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
 import { applyRegexScripts } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
@@ -213,7 +214,7 @@ export class StoryLogStore {
       return false;
     }
     if (typeof latest?.turnId !== 'string' || latest.turnId !== expectedTurnId) return false;
-    if (next !== undefined) {
+    if (next !== undefined && (!isDeepStrictEqual(latest.statData, next) || !latest.statDataReplaced)) {
       const updated = Buffer.from(JSON.stringify({ ...latest, statData: next, statDataReplaced: true }));
       this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
     }
