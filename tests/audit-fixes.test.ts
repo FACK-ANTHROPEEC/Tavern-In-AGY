@@ -190,4 +190,15 @@ _.assign('meta', 'note', 'foo (bar); baz');
       expect(segs[0].title).toBe('角色状态面板');
     }
   });
+
+  it('keeps every registered MCP tool name within Antigravity 64-char qualified name limit', () => {
+    const serverSrc = fs.readFileSync(path.resolve(process.cwd(), 'src/agy/mcp-server.ts'), 'utf8');
+    const prefix = 'mcp_tavern-in-agy_tavern-in-agy_'; // 32 chars
+    const names = [...serverSrc.matchAll(/registerTool\(\s*'([^']+)'/g)].map((m) => m[1]);
+    expect(names.length).toBeGreaterThan(0);
+    const oversized = names
+      .filter((name) => (prefix + name).length > 64)
+      .map((name) => `${name} (${(prefix + name).length} chars)`);
+    expect(oversized).toEqual([]);
+  });
 });

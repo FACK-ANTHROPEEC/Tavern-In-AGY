@@ -1494,7 +1494,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'story_app_replace_worldbook_entries',
+  'story_app_replace_worldbook',
   {
     title: 'Replace Worldbook Entries from Sandbox Script',
     description: 'Persist worldbook entry updates triggered by JS-Slash-Runner worldbook APIs (replaceWorldbook / updateWorldbookWith / createWorldbookEntries / deleteWorldbookEntries).',
@@ -1948,7 +1948,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'story_app_toggle_preset_helper_script',
+  'story_app_toggle_preset_helper',
   {
     title: 'Toggle Preset Helper Script',
     description: 'Enable or disable a helper script inside a preset.',
@@ -2002,7 +2002,7 @@ server.registerTool(
 );
 
 server.registerTool(
-  'story_app_toggle_card_helper_script',
+  'story_app_toggle_card_helper',
   {
     title: 'Toggle Character Card Helper Script',
     description: 'Enable or disable a helper script inside a character card.',

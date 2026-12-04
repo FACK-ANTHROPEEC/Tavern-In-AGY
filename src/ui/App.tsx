@@ -636,7 +636,7 @@ export function AppView() {
       }
       const sc = res?.structuredContent as BootstrapData | undefined;
       if (sc && sc.config) {
-        if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook_entries' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
+        if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
         setData(sc);
@@ -1671,7 +1671,7 @@ export function AppView() {
   const handleReplaceWorldbook = useCallback(
     async (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => {
       invalidateWorldbookCache(bookName);
-      if (await callTool('story_app_replace_worldbook_entries', { bookName, entries, allowEmpty })) {
+      if (await callTool('story_app_replace_worldbook', { bookName, entries, allowEmpty })) {
         try { await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, bookName, entries); }
         catch (err) { handleScriptError('runtime', String(err)); }
       }
@@ -2623,7 +2623,7 @@ export function AppView() {
                                 type="checkbox"
                                 checked={s.enabled}
                                 onChange={(e) =>
-                                  callTool('story_app_toggle_card_helper_script', {
+                                  callTool('story_app_toggle_card_helper', {
                                     cardId: activeCard.id,
                                     index: s.index,
                                     enabled: e.target.checked,
@@ -2737,7 +2737,7 @@ export function AppView() {
                                     type="checkbox"
                                     checked={s.enabled}
                                     onChange={(e) =>
-                                      callTool('story_app_toggle_preset_helper_script', {
+                                      callTool('story_app_toggle_preset_helper', {
                                         presetId: activePreset.id,
                                         index: s.index,
                                         enabled: e.target.checked,
