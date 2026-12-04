@@ -8,6 +8,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import { createWorldbookWriteQueue } from '../src/ui/worldbook-write-queue.js';
+import { stableStringify } from '../src/ui/stable-json.js';
+import { z as zod4 } from 'zod4';
 
 describe('worldbook write diffing, coalescing, and server no-op guards', () => {
   it('skips tavern:worldbookReplace postMessage when updateWorldbookWith makes no actual change', async () => {
@@ -115,6 +117,108 @@ describe('worldbook write diffing, coalescing, and server no-op guards', () => {
     ]);
     expect(maxActive).toBe(1);
     queue.dispose();
+  });
+
+  it('ignores Go/host alphabetical key reordering vs Zod schema key order in runRegisteredSchemas and statSync', () => {
+    expect(stableStringify({ z: 1, a: { c: 3, b: 2, u: undefined } })).toBe(
+      stableStringify({ a: { b: 2, c: 3 }, z: 1 }),
+    );
+
+    const events = new EventTarget();
+    const posted: Array<Record<string, unknown>> = [];
+    // Simulate Go language_server returning alphabetically sorted keys
+    const goSortedStat = {
+      calendar: { day: 6, year: 2024 },
+      game_mode: '1',
+      world_info: { location: 'cell', time: '08:00' },
+    };
+    const parent = {
+      __TAVERN_ZOD4__: zod4,
+      postMessage(msg: Record<string, unknown>) {
+        posted.push(msg);
+      },
+    };
+    const doc = buildSandboxedSrcDoc('<div></div>', {
+      helperRuntime: true,
+      widgetId: 'key-order-test',
+      charName: 'Alice',
+      userName: 'User',
+      statData: goSortedStat,
+    });
+    const shimJs = doc.slice(doc.indexOf('<script>') + '<script>'.length, doc.indexOf('</script>'));
+    const frame = vm.createContext({
+      parent,
+      document: Object.assign(new EventTarget(), {
+        readyState: 'complete',
+        body: { children: [], offsetHeight: 0 },
+        querySelectorAll: () => [],
+      }),
+      addEventListener: events.addEventListener.bind(events),
+      console,
+      setTimeout,
+      clearTimeout,
+      URL,
+      Headers,
+      Request,
+      Response,
+    });
+    frame.window = frame;
+    vm.runInContext(shimJs, frame);
+
+    let updateEndedCount = 0;
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, () => {
+      updateEndedCount += 1;
+    });
+
+    // Zod schema defines keys in non-alphabetical order (game_mode -> world_info -> calendar)
+    const Schema = zod4.object({
+      game_mode: zod4.enum(['1', '2']),
+      world_info: zod4.object({
+        time: zod4.string(),
+        location: zod4.string(),
+      }),
+      calendar: zod4.object({
+        year: zod4.number(),
+        day: zod4.number(),
+      }),
+    });
+    frame.registerMvuSchema(Schema);
+
+    // Schema key order differs from Go-sorted input, but values are identical -> 0 writes, 0 events
+    expect(posted.filter((m) => m.type === 'tavern:updateStat')).toHaveLength(0);
+    expect(updateEndedCount).toBe(0);
+
+    // Host echoes same data with Go-sorted keys via statSync -> still 0 writes, 0 events
+    events.dispatchEvent(
+      Object.assign(new Event('message'), {
+        source: parent,
+        data: { type: 'tavern:statSync', statData: goSortedStat },
+      }),
+    );
+    expect(posted.filter((m) => m.type === 'tavern:updateStat')).toHaveLength(0);
+    expect(updateEndedCount).toBe(0);
+
+    // When a schema adds a genuinely missing prefault field, it emits once; Go-sorted echo is treated as local echo
+    const SchemaWithDefault = Schema.extend({
+      extra_flag: zod4.boolean().prefault(true),
+    });
+    frame.registerMvuSchema(SchemaWithDefault);
+    expect(posted.filter((m) => m.type === 'tavern:updateStat')).toHaveLength(1);
+
+    const goSortedEcho = {
+      calendar: { day: 6, year: 2024 },
+      extra_flag: true,
+      game_mode: '1',
+      world_info: { location: 'cell', time: '08:00' },
+    };
+    events.dispatchEvent(
+      Object.assign(new Event('message'), {
+        source: parent,
+        data: { type: 'tavern:statSync', statData: goSortedEcho },
+      }),
+    );
+    expect(posted.filter((m) => m.type === 'tavern:updateStat')).toHaveLength(1);
+    expect(updateEndedCount).toBe(0);
   });
 
   describe('MCP server no-op disk write guards and receiptOnly mode', () => {

@@ -650,6 +650,20 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function cloneDeep(v){
     try { return JSON.parse(JSON.stringify(v)); } catch(e){ return v; }
   }
+  function canonicalizeJson(v){
+    if (v === null || typeof v !== 'object') return v;
+    if (Array.isArray(v)) return v.map(canonicalizeJson);
+    const out = {};
+    const keys = Object.keys(v).sort();
+    for (let i = 0; i < keys.length; i++){
+      const k = keys[i];
+      if (v[k] !== undefined) out[k] = canonicalizeJson(v[k]);
+    }
+    return out;
+  }
+  function canonicalJson(v){
+    try { return JSON.stringify(canonicalizeJson(v)); } catch(e){ return JSON.stringify(v); }
+  }
   function getByPath(obj, path, def){
     if (obj == null || !path) return obj === undefined ? def : obj;
     const parts = Array.isArray(path) ? path : String(path).replace(/\\[(\\d+)\\]/g, '.$1').split('.').filter(Boolean);
@@ -1163,7 +1177,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     syncFloorVariables();
     const activeRow = helperHostChat()?.findLast(row => !row.is_user && !row.is_system);
     pendingHostWrite = activeRow ? { row: activeRow, swipe: activeRow.swipe_id ?? 0, stat: STAT } : null;
-    LAST_PUSHED_STAT_JSON = JSON.stringify(STAT);
+    LAST_PUSHED_STAT_JSON = canonicalJson(STAT);
     try {
       window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT,
         scope: { ...statWriteScope(), messageVariables: option?.type === 'message' } }, '*');
@@ -2099,7 +2113,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const normalized = entries.map(function(e, idx){
       return normalizeWorldbookEntryInput(e, 'wb-' + Date.now() + '-' + idx);
     });
-    if (prevNormalized && JSON.stringify(prevNormalized) === JSON.stringify(normalized)) {
+    if (prevNormalized && canonicalJson(prevNormalized) === canonicalJson(normalized)) {
       return Promise.resolve(cloneDeep(normalized));
     }
     WORLDBOOK_CACHE.set(target, cloneDeep(normalized));
@@ -2444,7 +2458,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   function runRegisteredSchemas(inputStat, emitUpdateIfChanged){
     if (REGISTERED_SCHEMAS.length === 0 || !inputStat || typeof inputStat !== 'object') return inputStat;
     let current = cloneDeep(inputStat);
-    const beforeJson = JSON.stringify(current);
+    const beforeJson = canonicalJson(current);
     for (let i = 0; i < REGISTERED_SCHEMAS.length; i++){
       const schema = REGISTERED_SCHEMAS[i];
       if (!schema || typeof schema.safeParse !== 'function') continue;
@@ -2457,11 +2471,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         console.error('[MVU Zod schema]', e);
       }
     }
-    const afterJson = JSON.stringify(current);
+    const afterJson = canonicalJson(current);
     if (afterJson !== beforeJson) {
       STAT = cloneDeep(current);
       syncFloorVariables();
       if (emitUpdateIfChanged) {
+        LAST_PUSHED_STAT_JSON = afterJson;
         try {
           window.parent.postMessage({ widgetId: WID, type: 'tavern:updateStat', statData: STAT, scope: statWriteScope() }, '*');
         } catch(e){}
@@ -3342,8 +3357,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       const isNewTurn = Boolean(msg.turnCountChanged) && incomingLastId > prevLastId;
 
       // P1-2: Skip duplicate variable events when incoming statData matches current state or local echo
-      const curStatJson = JSON.stringify(STAT);
-      const incomingStatJson = JSON.stringify(msg.statData);
+      const curStatJson = canonicalJson(STAT);
+      const incomingStatJson = canonicalJson(msg.statData);
       pendingHostWrite = null;
       const isLocalEcho = incomingStatJson === LAST_PUSHED_STAT_JSON;
       if (isLocalEcho) LAST_PUSHED_STAT_JSON = '';
@@ -3368,10 +3383,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           emitMvuEvent(MVU_EVENTS.BEFORE_MESSAGE_UPDATE, { variables: incomingSnap, message_id: publicLastId, message_content: msg.latestTurn?.narrative || '' });
           if (!initializing) runRegisteredSchemas(STAT, true);
           const finalSnap = makeMvuSnapshot(STAT);
-          const beforeHandlers = JSON.stringify(STAT);
+          const beforeHandlers = canonicalJson(STAT);
           emitMvuEvent(MVU_EVENTS.VARIABLE_UPDATE_ENDED, finalSnap, prevSnap);
-          if (${Boolean(opts.helperRuntime)} && isNewTurn && beforeHandlers === JSON.stringify(STAT) &&
-              beforeHandlers !== JSON.stringify(finalSnap.stat_data)) {
+          if (${Boolean(opts.helperRuntime)} && isNewTurn && beforeHandlers === canonicalJson(STAT) &&
+              beforeHandlers !== canonicalJson(finalSnap.stat_data)) {
             pushStatUpdate(finalSnap.stat_data, prevSnap, { type: 'message' }, false);
           }
         }

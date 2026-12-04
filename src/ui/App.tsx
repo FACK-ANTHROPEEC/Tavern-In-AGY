@@ -8,6 +8,7 @@ import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } fro
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
+import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
@@ -1413,6 +1414,7 @@ export function AppView() {
             (prev.activeChatSlot || 'default') !== expected.chatSlot ||
             (prev.storyTurns.at(-1)?.turnId ?? null) !== expected.turnId ||
             (card?.activeGreetingIndex ?? 0) !== expected.greetingIndex) return prev;
+        if (stableStringify(prev.statData ?? {}) === stableStringify(currentStat)) return prev;
         return { ...prev, statData: currentStat };
       });
     }).catch(error => setStatusMsg(error instanceof Error ? error.message : '变量保存失败'));
@@ -1600,7 +1602,7 @@ export function AppView() {
       // 3. Content deduplication + 1500ms trailing debounce before disk persistence
       let serialized = '';
       try {
-        serialized = JSON.stringify(nextData);
+        serialized = stableStringify(nextData);
       } catch {
         return;
       }
@@ -1744,7 +1746,7 @@ export function AppView() {
     () =>
       createWorldbookWriteQueue<SandboxWorldbookEntry>(
         (batch) => persistWorldbookBatchRef.current(batch),
-        16,
+        64,
       ),
     [],
   );
