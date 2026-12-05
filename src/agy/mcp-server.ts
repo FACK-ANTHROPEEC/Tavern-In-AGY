@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { proxyChatApi } from './external-api-proxy.js';
+import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
@@ -2947,7 +2948,7 @@ async function main() {
   await server.connect(transport);
 }
 
-if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+if (isDirectMain(import.meta.url)) {
   main().catch((err) => {
     console.error('TavernInAGY MCP server error:', err);
     process.exit(1);
