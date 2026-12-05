@@ -45,6 +45,54 @@ describe('floor and swipe variables', () => {
     expect(writes()).toHaveLength(0);
   });
 
+  it('does not re-enter VARIABLE_UPDATE_ENDED when a listener saves message variables via Mvu.replaceMvuData', async () => {
+    const { frame, sync, writes } = runFrame({ statData: { chapter: 1 } });
+    let lastChapter = 1;
+    let calls = 0;
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, async (next: any) => {
+      calls += 1;
+      const chapter = next?.stat_data?.chapter;
+      if (chapter !== lastChapter) {
+        next.stat_data.scene = `ch-${chapter}`;
+        await frame.Mvu.replaceMvuData(next, { type: 'message', message_id: 'latest' });
+      }
+      lastChapter = chapter;
+    });
+    sync({ statData: { chapter: 2 }, latestTurn: { index: 1, narrative: 'Reply' }, lastMessageId: 1, turnCountChanged: true });
+    await vi.waitFor(() => expect(lastChapter).toBe(2));
+    expect(calls).toBe(1);
+    expect(writes()).toMatchObject([{ statData: { chapter: 2, scene: 'ch-2' }, scope: { messageVariables: true } }]);
+
+    await new Promise(resolve => setTimeout(resolve, 0));
+    frame.Mvu.replaceMvuData({ stat_data: { chapter: 3 } }, { type: 'message', message_id: 'latest' });
+    await vi.waitFor(() => expect(lastChapter).toBe(3));
+    expect(calls).toBe(2);
+    expect(writes()).toHaveLength(3);
+  });
+
+  it('does not re-enter VARIABLE_UPDATE_ENDED when an async listener writes message variables after await or via replaceVariables', async () => {
+    const { frame, sync } = runFrame({ statData: { hp: 20 } });
+    let calls = 0;
+    let done = false;
+    frame.eventOn(frame.Mvu.events.VARIABLE_UPDATE_ENDED, async () => {
+      calls += 1;
+      await Promise.resolve();
+      frame.replaceVariables({ hp: 25 }, { type: 'message', message_id: 'latest' });
+      frame.Mvu.replaceMvuData({ stat_data: { hp: 26 } }, { type: 'message', message_id: 'latest' });
+      done = true;
+    });
+    sync({ statData: { hp: 21 }, latestTurn: { index: 1, narrative: 'Reply' }, lastMessageId: 1, turnCountChanged: true });
+    await vi.waitFor(() => expect(done).toBe(true));
+    expect(calls).toBe(1);
+    expect(frame.getVariables({ type: 'message', message_id: 1 }).stat_data).toEqual({ hp: 26 });
+
+    await new Promise(resolve => setTimeout(resolve, 0));
+    done = false;
+    frame.Mvu.replaceMvuData({ stat_data: { hp: 30 } }, { type: 'message', message_id: 'latest' });
+    await vi.waitFor(() => expect(done).toBe(true));
+    expect(calls).toBe(2);
+  });
+
   it('saves the state settled by listeners once, even on a new turn without variable commands', () => {
     const { frame, sync, writes } = runFrame({ helperRuntime: true });
     const ended = vi.fn(next => { next.stat_data.elapsed = 1; });

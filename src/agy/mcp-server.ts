@@ -1556,18 +1556,30 @@ registerAppAction(
       bookName: z.string(),
       entries: z.array(z.record(z.string(), z.unknown())),
       allowEmpty: z.boolean().optional(),
+      cardId: z.string().optional(),
+      receiptOnly: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, entries, allowEmpty }) => {
+  async ({ bookName, entries, allowEmpty, cardId, receiptOnly }) => {
     const config = storage.getConfig();
+    if (cardId !== undefined && (config.activeCardId ?? '') !== cardId) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '角色已切换，已取消过期的世界书写入' }],
+      };
+    }
     const previous = findBoundWorldbook(bookName)?.book.entries ?? [];
     const byUid = new Map(previous.map(e => [e.uid, e]));
-    const normalizedEntries = entries.map((e, idx) => {
-      const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
-      const prior = byUid.get(normalized.uid);
-      return { ...prior, ...normalized };
-    });
+    const normalizedEntries = JSON.parse(
+      JSON.stringify(
+        entries.map((e, idx) => {
+          const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
+          const prior = byUid.get(normalized.uid);
+          return { ...prior, ...normalized };
+        }),
+      ),
+    ) as Lorebook['entries'];
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     if (
       bookName &&
@@ -1580,11 +1592,35 @@ registerAppAction(
           content: [{ type: 'text', text: `refused to wipe non-empty embedded worldbook ${card.embeddedLorebook.name} without allowEmpty=true` }],
         };
       }
-      card.embeddedLorebook.entries = normalizedEntries;
-      storage.saveCard(card);
+      const changed = !isDeepStrictEqual(card.embeddedLorebook.entries, normalizedEntries);
+      if (changed) {
+        card.embeddedLorebook.entries = normalizedEntries;
+        storage.saveCard(card);
+      }
+      const constantCount = normalizedEntries.filter((e) => e.constant && e.enabled).length;
       return {
-        content: [{ type: 'text', text: `updated embedded worldbook ${card.embeddedLorebook.name}` }],
-        structuredContent: buildBootstrapPayload(),
+        content: [{ type: 'text', text: `${changed ? 'updated' : 'unchanged'} embedded worldbook ${card.embeddedLorebook.name}` }],
+        structuredContent: receiptOnly
+          ? {
+              saved: true,
+              changed,
+              bookName: card.embeddedLorebook.name,
+              embeddedCardId: card.id,
+              entryCount: normalizedEntries.length,
+              constantCount,
+              embeddedEntries: changed
+                ? normalizedEntries.map((e) => ({
+                    uid: e.uid,
+                    entryKey: worldInfoEntryKey(e),
+                    comment: e.comment,
+                    keys: e.keys,
+                    constant: e.constant,
+                    enabled: e.enabled,
+                    order: e.order,
+                  }))
+                : undefined,
+            }
+          : buildBootstrapPayload(),
       };
     }
     const allBooks = storage.listLorebooks();
@@ -1596,11 +1632,24 @@ registerAppAction(
           content: [{ type: 'text', text: `refused to wipe non-empty worldbook ${matched.name} without allowEmpty=true` }],
         };
       }
-      matched.entries = normalizedEntries;
-      storage.saveLorebook(matched);
+      const changed = !isDeepStrictEqual(matched.entries, normalizedEntries);
+      if (changed) {
+        matched.entries = normalizedEntries;
+        storage.saveLorebook(matched);
+      }
+      const constantCount = normalizedEntries.filter((e) => e.constant && e.enabled).length;
       return {
-        content: [{ type: 'text', text: `updated worldbook ${matched.name}` }],
-        structuredContent: buildBootstrapPayload(),
+        content: [{ type: 'text', text: `${changed ? 'updated' : 'unchanged'} worldbook ${matched.name}` }],
+        structuredContent: receiptOnly
+          ? {
+              saved: true,
+              changed,
+              bookName: matched.name,
+              bookId: matched.id,
+              entryCount: normalizedEntries.length,
+              constantCount,
+            }
+          : buildBootstrapPayload(),
       };
     }
     return {
@@ -2492,8 +2541,10 @@ registerAppAction(
       }
     }
     const session = storage.getSession(DEFAULT_SESSION_ID);
-    session.statData = statData;
-    storage.saveSession(session);
+    if (!isDeepStrictEqual(session.statData ?? {}, statData)) {
+      session.statData = statData;
+      storage.saveSession(session);
+    }
     return {
       content: [{ type: 'text', text: 'stat_data saved' }],
       structuredContent: receiptOnly ? { statData: readableMvuData(statData) } : buildBootstrapPayload(),
