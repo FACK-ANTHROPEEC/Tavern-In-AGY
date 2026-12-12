@@ -2,7 +2,7 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.7+ (main/dev) · PR #12/#13/#14/#17 合入（MVU 去循环 + Windows realpath 入口守卫 + TavernHelper Core 无损兼容 + 可选零公网 IM 双向桥接）**。全量 **31 套件 / 276 用例全绿**。
+- **当前阶段**：**v0.8.8 (main/dev) · PR #12/#13/#14/#17 合入（MVU 去循环 + Windows realpath 入口守卫 + TavernHelper Core 无损兼容 + 可选零公网 IM 双向桥接）**。全量 **31 套件 / 276 用例全绿**。
 - **最近完成**：
   - **社区 PR #17 合入与空闲零写盘打磨（`main`/`dev`）**：
     - 合并零公网域名双向 IM 桥接（Telegram / 飞书 / Discord / Matrix，`plugin/sidecars/im-bridge/sidecar.json`、`im-bridge-sidecar.ts`、`im-channels.ts`、`im-commands.ts`、`im-dispatcher.ts`、`ImBridgeSettings.tsx`、`im-formatter.ts`、`discord-formatter.ts`），凭据隔离存于 `im-secrets.json`，新增 3 个内部 `story_app_call` action（顶层工具仍严守 7 个）；
