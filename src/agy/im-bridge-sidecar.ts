@@ -114,6 +114,7 @@ export class ImBridgeSidecarRunner {
   private pumpTimer: ReturnType<typeof setInterval> | null = null;
   private typingTimer: ReturnType<typeof setInterval> | null = null;
   private pumping = false;
+  private heartbeatPublished = false;
 
   constructor(
     private readonly storage: TavernStorage,
@@ -202,17 +203,32 @@ export class ImBridgeSidecarRunner {
   }
 
   syncConfigAndHeartbeat(): void {
-    const now = Date.now();
     const config = resolveImBridgeConfig(this.storage.getConfig().imBridge);
+    if (!config.enabled) {
+      if (this.listener.isRunning()) {
+        this.listener.stop();
+      }
+      if (this.heartbeatPublished) {
+        this.heartbeatPublished = false;
+        this.storage.updateImRuntime((cur) => ({
+          ...cur,
+          sidecarHeartbeatAt: undefined,
+          activeInboundOwner: cur.activeInboundOwner === 'sidecar' ? 'none' : cur.activeInboundOwner,
+        }));
+      }
+      return;
+    }
+
+    const now = Date.now();
     const secrets = this.storage.getImSecrets();
     const runtime = this.storage.updateImRuntime((cur) => ({
       ...cur,
       sidecarHeartbeatAt: now,
       sidecarPid: process.pid,
     }));
+    this.heartbeatPublished = true;
 
     const shouldListen =
-      config.enabled &&
       config.inboundEnabled &&
       (config.inboundMode === 'auto' || config.inboundMode === 'sidecar');
 
@@ -326,12 +342,17 @@ export class ImBridgeSidecarRunner {
       clearInterval(this.pumpTimer);
       this.pumpTimer = null;
     }
-    this.listener.stop();
-    this.storage.updateImRuntime((cur) => ({
-      ...cur,
-      sidecarHeartbeatAt: undefined,
-      activeInboundOwner: cur.activeInboundOwner === 'sidecar' ? 'none' : cur.activeInboundOwner,
-    }));
+    if (this.listener.isRunning()) {
+      this.listener.stop();
+    }
+    if (this.heartbeatPublished) {
+      this.heartbeatPublished = false;
+      this.storage.updateImRuntime((cur) => ({
+        ...cur,
+        sidecarHeartbeatAt: undefined,
+        activeInboundOwner: cur.activeInboundOwner === 'sidecar' ? 'none' : cur.activeInboundOwner,
+      }));
+    }
   }
 }
 

@@ -1014,4 +1014,38 @@ describe('Discord & Matrix channel adapters', () => {
     );
     expect(popNextReadyInboundMessage(storage)?.text).toBe('提议顺着滨海路绕去海边散步吹风。');
   });
+
+  it('keeps zero disk writes to im-runtime.json when disabled and activates heartbeat once enabled', () => {
+    const storage = createTempStorage();
+    const runtimePath = path.join(storage.rootDir, 'im-runtime.json');
+    const runner = new ImBridgeSidecarRunner(storage);
+
+    // Default config has imBridge.enabled === false: sync & stop must not create im-runtime.json
+    runner.syncConfigAndHeartbeat();
+    expect(fs.existsSync(runtimePath)).toBe(false);
+    runner.stop();
+    expect(fs.existsSync(runtimePath)).toBe(false);
+
+    // Once user enables IM bridge, heartbeat is published normally
+    storage.saveConfig({
+      imBridge: {
+        ...resolveImBridgeConfig(undefined),
+        enabled: true,
+        inboundEnabled: false,
+      },
+    });
+    runner.syncConfigAndHeartbeat();
+    expect(fs.existsSync(runtimePath)).toBe(true);
+    expect(storage.getImRuntime().sidecarHeartbeatAt).toBeTypeOf('number');
+
+    // Turning it back off clears the active heartbeat cleanly
+    storage.saveConfig({
+      imBridge: {
+        ...resolveImBridgeConfig(undefined),
+        enabled: false,
+      },
+    });
+    runner.syncConfigAndHeartbeat();
+    expect(storage.getImRuntime().sidecarHeartbeatAt).toBeUndefined();
+  });
 });

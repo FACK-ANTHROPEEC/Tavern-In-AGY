@@ -504,19 +504,26 @@ export class ImRelayManager {
       clearInterval(this.syncTimer);
       this.syncTimer = null;
     }
-    this.listener.stop();
+    if (this.listener.isRunning()) {
+      this.listener.stop();
+    }
   }
 
   syncNow(): void {
     const config = resolveImBridgeConfig(this.storage.getConfig().imBridge);
+    if (!config.enabled || !config.inboundEnabled || config.inboundMode === 'outbound_only') {
+      if (this.listener.isRunning()) {
+        this.listener.stop();
+      }
+      return;
+    }
+
     const runtime = this.storage.getImRuntime();
     const secrets = this.storage.getImSecrets();
     const sidecarOnline = isSidecarAlive(runtime);
 
     const shouldRunRelay =
-      config.enabled &&
-      config.inboundEnabled &&
-      (config.inboundMode === 'relay' || (config.inboundMode === 'auto' && !sidecarOnline));
+      config.inboundMode === 'relay' || (config.inboundMode === 'auto' && !sidecarOnline);
 
     if (!shouldRunRelay) {
       if (this.listener.isRunning()) {

@@ -2,8 +2,15 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents `story-director`/`story-writer`）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，零反代、零凭据抽取）。
-- **当前阶段**：**v0.8.7+ (dev) · 统一侧栏 MCP 网关（48→7 工具收口）+ 三层正则管理 & 世界书编辑（PR #9/#10）+ QuickJS WASM EJS 沙箱**。全量 **27 套件 / 242 用例全绿**。
+- **当前阶段**：**v0.8.7+ (main/dev) · PR #12/#13/#14/#17 合入（MVU 去循环 + Windows realpath 入口守卫 + TavernHelper Core 无损兼容 + 可选零公网 IM 双向桥接）**。全量 **31 套件 / 276 用例全绿**。
 - **最近完成**：
+  - **社区 PR #17 合入与空闲零写盘打磨（`main`/`dev`）**：
+    - 合并零公网域名双向 IM 桥接（Telegram / 飞书 / Discord / Matrix，`plugin/sidecars/im-bridge/sidecar.json`、`im-bridge-sidecar.ts`、`im-channels.ts`、`im-commands.ts`、`im-dispatcher.ts`、`ImBridgeSettings.tsx`、`im-formatter.ts`、`discord-formatter.ts`），凭据隔离存于 `im-secrets.json`，新增 3 个内部 `story_app_call` action（顶层工具仍严守 7 个）；
+    - 打磨 `im-bridge-sidecar.ts` 与 `im-dispatcher.ts`：`imBridge.enabled === false`（默认）时严格零写盘（不生成/写入 `im-runtime.json`、不触发 `stop()` 空闲落盘），开启后自动恢复 5s 心跳与 18s Sidecar/Relay 仲裁，新增回归单测锁死；
+  - **社区 PR #12 / #13 / #14 合入**：
+    - PR #12（Issue #11）：修复 `VARIABLE_UPDATE_ENDED` 重入循环、世界书写回 64ms 合并与 no-op 跳过、canonical key-sorted JSON 消除 Go/Zod `statSync` 乒乓循环；
+    - PR #13：新增 `src/agy/is-direct-main.ts`（`realpathSync` + Windows 大小写归一）；
+    - PR #14：新增 `src/core/tavern-helper-compat.ts`（预设/正则/独立助手脚本无损双向转换）与 `global-helper-scripts.json` 全局助手脚本存储；
   - **统一侧栏 MCP 网关与 64 字符上限根治（dev）**：
     - `mcp-server.ts` 将全部 42 个 `APP_ONLY_META` 侧边栏工具收口为唯一网关工具 `story_app_call`（`{ action, params }`，经 `registerAppAction` 路由表保留全部 `zod` 校验与 `AbortSignal` 透传），插件暴露 MCP 工具总数从 **48 个压降至 7 个**，彻底根治 Antigravity 64 字符工具名上限禁用与 100 工具总配额问题；
     - 新增 `src/ui/app-rpc.ts`（`callAppTool`）统一转发 `App.tsx`/`world-info.ts` 全部调用；新增 `tests/helpers/mcp-client.ts` 与工具总数 = 7 / 64 字符上限防回归断言；
@@ -61,43 +68,8 @@
     - **内联 widget 卡数据**：`FloorRenderer.tsx` 补齐 `charData` / `customExtensions` 透传，bootstrap 仅对 activeCard 下发 `charData`（`customExtensions` 走 `story_app_get_card_frontend`，避免 base64 立绘撑爆载荷）；
     - **其余**：`macro-engine.ts` `{{date}}`/`{{isodate}}` 改本地日历日（原 UTC 跨日差一天）；`mvu-engine.ts` JSON Patch 数组 `add` 拒绝负索引；`text-ranges.ts` `mergeSpans` 先过滤再短路并给 `blankSpans` 加长度防御；`story-log.ts` `listSlots` 只列真实存在的存档、`mcp-server.ts` 拒绝未知 slotId 且 bootstrap 的 `activeChatSlot` 加存在性回退；
     - 新增 `tests/regression-v083.test.ts`（16 用例，全部锁上述行为）。
-  - **v0.8.3 · AGY 1.5.17+ 1x 标准费率适配（内置 `self` 子智能体默认路由 + Legacy 保留）**：
-    - `types.ts` / `mcp-server.ts` 新增 `directorSubagentType?: 'self' | 'story-writer'`（默认 `'self'`），避免 AGY 1.5.17+ 对插件自定义 Agent 的 4 倍额度扣减；
-    - `hook-pre-invocation.ts` 与 `plugin/skills/rp/SKILL.md` 默认派发内置 `TypeName="self"`，并按配置支持随时回切 `story-writer`；
-    - `prompt-assembler.ts` 将写作提交契约、免 `read_file` 读 schema 文件提示与反编程助手/全局规则串台约束合并进 `[Story Panel Delivery]`；
-    - `App.tsx` 在「设置 → 运行架构」新增 `self (1x)` / `story-writer (Legacy 4x)` 切换下拉框；完整保留 `story-writer.md` / `story-director.md` 并在 description 标注 `[Legacy · 4x]`；同步更新 `README.md` 与 `tests/director-hooks-and-sandbox.test.ts`；
-    - 社区卡三大通用兼容修复：`regex-engine.ts` 修复正文内轻量 `<style>` 装饰块吞噬后续正文进 iframe 的格式突变；`mvu-engine.ts`/`prompt-assembler.ts`/`mcp-server.ts` 支持解析开场白内 `<initvar>` 并无损补全缺失初始字段；`sandbox-shim.ts` 在 `window.SillyTavern` 顶层暴露 `getCurrentChatId`/`characters`/`characterId`/`isSendPress`。
-  - **v0.8.2 P0/P1 五项严审修复 + 沙箱世界书按需零截断拉取**：
-    - `hook-pre-invocation.ts`：严格校验 `isSidePanePlaceholder` 才允许提升 `stagedSidePaneInput`，孤立/过期的侧栏占位符直接拦截返回 `{}` 绝不当作正文输入（P0-3），主窗口直接输入及 `/rp` 绑定时清理残留暂存；
-    - `sandbox-shim.ts` & `mcp-server.ts`：世界书改为 `story_app_get_worldbook` 按需零截断拉取；`getWorldbook` 失败/超时（12s）改为 `reject`；`replaceWorldbook` 校验数组、已加载缓存与非空保护（服务端同步拒绝无 `allowEmpty` 的空覆盖，根治 P0-1/P0-2）；
-    - `sandbox-shim.ts` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx`：`statSync` 携带 `latestTurn` 实时更新可变 `CHAT`/`LAST_MESSAGE_ID`（P1-1），本地写入回显去重且 `MESSAGE_RECEIVED` 仅在新楼到达时触发（P1-2），`srcDoc` 依赖锁定原始 `cardId`/`cardName` 防 iframe 重载。
-  - **酒馆助手（JS-Slash-Runner）第一/二梯队高性价比 API 补齐**：
-    - `sandbox-shim.ts`：补齐 `TavernHelper.tavern_events`/`iframe_events`、`eventMakeFirst`/`eventMakeLast`/`eventClearEvent`/`eventClearAll`、`insertVariables`/`deleteVariable`/`getVariable`/双签名 `insertOrAssignVariables`、`substitudeMacros`/`substituteMacros`、`getScriptId`/`getScriptName`/`getIframeName`/`getCurrentCharacterName`/`getCharData`、`/setvar`/`/addvar`/`/getvar`/`/echo` 本地斜杠执行、完整世界书读写 API（`getWorldbookNames`/`getCharWorldbookNames`/`getWorldbook`/`replaceWorldbook`/`updateWorldbookWith`/`createWorldbookEntries`/`deleteWorldbookEntries` 及 `Lorebook` 别名）与 `tavern:scriptError` 异常上报；
-    - `mcp-server.ts` / `MvuZodRuntimeHost.tsx` / `TavernFrontendHost.tsx` / `FloorRenderer.tsx` / `App.tsx`：打通 `story_app_get_card_frontend` 世界书快照下发、`story_app_replace_worldbook_entries` 写回落盘、`GENERATION_ENDED`/`CHARACTER_MESSAGE_RENDERED`/`CHAT_CHANGED` 事件派发，并在状态页新增脚本异常折叠提示条。
-  - **写手纯净瘦身与摘要防泄漏**：
-    - `story-writer.md` 移除工程/工具禁用说教，精简为无 `tools:` 声明的纯净英文写作说明；`story-director.md`/`hook-pre-invocation.ts` 精简派单文案；`preset-parser.ts` 移除 `[Assistant Continuation Anchor]` 硬包装；
-    - `memory-engine.ts`/`prompt-assembler.ts` 温和约定 `<memory_summary>` 写入 `story_commit_turn(narrative)` 内部，主聊仅留一行楼层索引。
-  - **SillyTavern 官方精确队尾排序复刻**：
-    - `lorebook-engine.ts` / `types.ts` 新增世界书 `role` / `extensions.role` 解析（`0=system, 1=user, 2=assistant`）；
-    - `preset-parser.ts` 导出 `compareInChatDepthBlocks`（`depth` 降序 → 同深度 `user → assistant → system` 硬分组 → `order` 升序）并将 `CompiledPreset` 拆出 `depthBlocks` 与 `trailingPostBlocks`；
-    - `prompt-assembler.ts` / `hook-session-start.ts` 将 `currentUserInput` 纳入 `assembleSessionStart` 精确落位：`Opening/History` → `Depth>=1` → `[Current Turn User Input]` → `Depth=0 (世界书+预设合并按 Role+Order 排)` → `Chat History 下方 Relative 预设块 (PHI/Prefill)` → `[Story Panel Delivery]`。
-  - **性能优化 + EJS 通用补齐**：
-    - `storage.ts` 增加 `mtimeMs + size` 内存缓存（实测 `listCards()` 77.88 ms → 1.89 ms，提速 41x）；`FloorRenderer.tsx`/`App.tsx` 限制历史楼层仅最新 10 楼（`depth < 10`）挂载沙箱 iframe；`sandbox-shim.ts` 正文美化启用 `liteProseMode` 跳过全量历史/开场白序列化；
-    - `ejs-engine.ts` 接入真实 `lodash-es` 并补齐 ST-Prompt-Template `variables` 全局对象；`prompt-assembler.ts` 改为逐条世界书独立渲染 EJS，彻底杜绝单条报错连坐整块泄漏原始代码。
-  - **ST 通用生态底座收口（YAML `[initvar]` + jQuery/正文美化沙箱 + 65 图床白名单）**：
-    - `mvu-engine.ts` 引入 `js-yaml` 支持 YAML 格式 `[initvar]` 解析（避免 JSON 正则误吞内联 `{}`）；
-    - `sandbox-shim.ts` / `FloorRenderer.tsx` / `App.tsx` 内置通用轻量级 `window.$`/`jQuery`、`errorCatched`、`tavern_events`、安全内存 `localStorage` 与隔离正文美化沙箱（`#chat > .mes > .mes_block > .mes_text`），自动兼容社区所有 `#chat .mes .mes_text` 排版/词条弹窗脚本；
-    - `mcp-server.ts` 预置 65 个主流图床/字体/CDN 域名白名单 + 动态 `card.resourceOrigins` 兜底。
-  - **ST V2/V3 世界书解析与槽位精确落位修复**：
-    - `lorebook-engine.ts` / `types.ts` 完整解析 `entry.extensions` 中的 `prevent_recursion`、`exclude_recursion`、`delay_until_recursion`、`selectiveLogic`、`position`、`depth`、`scan_depth` 等字段，彻底根除多角色大卡世界书递归雪崩；
-    - `prompt-assembler.ts` 将常驻蓝灯与动态触发绿灯统一按 ST `position`（`before_char` / `after_char` / `in_chat`）、`depth` 降序与 `insertion_order` 升序精确回填对应槽位并去掉 `[Lore: ...]` 外壳，完整保留作者配对嵌套块。
-  - **v0.8.1 导演无回显路由 + 18 项全面捉虫修复 + MVU/状态栏通用兼容性升级**：
-    - 导演无回显与防重：`story_app_stage_director_input` 仅写 `stagedSidePaneInput`，经 `hook-pre-invocation.ts` 校验 `rpModeActive` 后提升为 `pendingDirectorInput` 并叠加 `transcript.jsonl` 步号锁 + 暂存时间戳锁 + 提交冷却锁（含 OOC 与非导演模式去重、分叉 `peekPendingFork` 自动绑定）；
-    - MVU & 预设 & 记忆：`mvu-engine.ts` 单遍按源码顺序执行 lodash 更新 + 防原型链污染 + 多段 `[InitVar]*` 合并；`macro-engine.ts`/`ejs-engine.ts` 补齐 `display_data`/`delta_data`；`preset-parser.ts` 修复未排入 `prompt_order` 条目误启用；`memory-engine.ts` 避免裸 `<summary>` 劫持 `<details><summary>`；`mcp-server.ts` 统一 `DEFAULT_SESSION_ID`、补扫外部激活世界书 `[initvar]`、返回载荷剥离楼层 `statData` 防撞 1 MiB 上限；
-    - 前端与安全：`sandbox-shim.ts` 修复 `runRegisteredSchemas` 返回旧 `STAT`；`regex-engine.ts` 修复 `sanitizeStaticHtml` 脚本体残留与折叠标签内占位符转义；`App.tsx` 补齐中文输入法 `isComposing`、`sendingRef`、草稿恢复、弹窗失败不关窗、切卡防串台与三处 iframe `evt.source` 校验。
-  - **`/rp` 快捷入口与单窗口零污染隔离**：技能重命名为 `/rp`（`plugin/skills/rp/SKILL.md`），`SessionRuntime.rpModeActive` 按 `conversationId` 隔离，普通编程窗口 100% 零注入，`/rp off` 随时退出。
-  - **v0.8.0 记忆插件基础版 + 16 项高危审计修复**：独立「记忆」Tab + 滑动窗口逐楼小总结；修复导演写手隔离/防重、`</script>` 沙箱逃逸、XSS/正则/高度回环/载荷预算/并发写入等问题。
-- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **27 套件 / 242 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,524.66 kB / gzip 416.59 kB）& `npm run install:plugin` 通过。
+  - **v0.8.0–v0.8.3 历史里程碑**：1x `self` 子智能体默认路由（保留 Legacy `story-writer`）、ST 官方精确队尾排序复刻、YAML `[initvar]` + 65 图床白名单、ST V2/V3 世界书递归防护、导演无回显防重路由、`/rp` 单窗口零污染隔离与记忆插件基础版。
+- **验证状态**：`npm run typecheck` & UI 严格 `tsc` 通过；`npm test` **31 套件 / 276 用例全绿（0 skipped）**；`npm run build`（`dist/ui/index.html` 1,558.86 kB / gzip 425.81 kB）& `npm run install:plugin` 通过。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：
