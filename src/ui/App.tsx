@@ -3,7 +3,17 @@ import { App } from '@modelcontextprotocol/ext-apps';
 import { z as zod4 } from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
-import type { MemoryPluginConfig, RegexScript, ScriptInjectedPrompt, TavernHelperScript, TavernHelperScriptButton } from '../core/types';
+import type {
+  ImBridgeConfig,
+  ImQueuedInboundMessage,
+  ImTargetRef,
+  MemoryPluginConfig,
+  RegexScript,
+  ScriptInjectedPrompt,
+  TavernHelperScript,
+  TavernHelperScriptButton,
+} from '../core/types';
+import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
 import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
@@ -188,6 +198,7 @@ interface TavernConfig {
   authorsNoteEnabled?: boolean;
   visibleFloorLimit?: number;
   memoryPlugin?: MemoryPluginConfig;
+  imBridge?: ImBridgeConfig;
 }
 
 interface BootstrapData {
@@ -210,6 +221,7 @@ interface BootstrapData {
   globalRegexScripts?: RegexSummary[];
   globalRegexRevision?: string;
   activeDisplayRegexScripts?: RegexScript[];
+  imBridgeStatus?: ImBridgeStatusSummary;
   dataDir: string;
 }
 
@@ -614,6 +626,65 @@ export function AppView() {
     };
   }, [pendingSend]);
 
+  // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
+  // whenever Sidecar is offline (in 'auto' or 'relay' inbound mode).
+  const imRelayActive = Boolean(
+    data?.config.imBridge?.enabled &&
+      data.config.imBridge.inboundEnabled &&
+      (data.config.imBridge.inboundMode === 'auto' || data.config.imBridge.inboundMode === 'relay') &&
+      canMessage,
+  );
+  const sendTextToChatRef = useRef<
+    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef }) => Promise<void>) | null
+  >(null);
+
+  useEffect(() => {
+    if (!imRelayActive) return;
+    let cancelled = false;
+    let timer = 0;
+
+    const pollInbox = async () => {
+      if (cancelled) return;
+      const app = appRef.current;
+      if (app && !sendingRef.current) {
+        try {
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', {});
+          const sc = res?.structuredContent as
+            | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
+            | undefined;
+          if (!cancelled && sc) {
+            if (sc.imBridgeStatus) {
+              setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+            }
+            if (sc.message && !pendingSend && !sendingRef.current && sendTextToChatRef.current) {
+              setStatusMsg(`收到外部 IM 指令（${sc.message.provider}），正在触发演绎...`);
+              void sendTextToChatRef.current(sc.message.text, {
+                source: 'im',
+                imTarget: {
+                  provider: sc.message.provider,
+                  chatId: sc.message.chatId,
+                  receiveIdType: sc.message.receiveIdType,
+                  replyToMessageId: sc.message.messageId,
+                },
+              });
+            }
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(pollInbox, pendingSend ? 5000 : 2500);
+      }
+    };
+
+    timer = window.setTimeout(pollInbox, 1500);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [imRelayActive, pendingSend]);
+
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
   ): Promise<BootstrapData | undefined> {
@@ -707,7 +778,10 @@ export function AppView() {
     return { uploadId };
   }
 
-  async function sendTextToChat(rawText: string) {
+  async function sendTextToChat(
+    rawText: string,
+    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
+  ) {
     const text = rawText.trim();
     if (!text || sendingRef.current) return;
     const app = appRef.current;
@@ -747,7 +821,12 @@ export function AppView() {
       let outboundText = text;
       if (useDirector) {
         try {
-          const stageRes = await callAppTool(app, 'story_app_stage_director_input', { text, injectedPrompts });
+          const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
+            text,
+            source: origin?.source ?? 'ui',
+            ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
+            injectedPrompts,
+          });
           if (!stageRes?.isError) {
             const nextFloor = currentTurns.length + 1;
             outboundText = `第 #${nextFloor} 楼 · 开始演绎`;
@@ -755,9 +834,13 @@ export function AppView() {
         } catch {
           // Fallback to sending raw text if staging fails
         }
-      } else if (injectedPrompts.length > 0) {
+      } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
-          await callAppTool(app, 'story_app_stage_director_input', { promptsOnly: true, injectedPrompts });
+          await callAppTool(app, 'story_app_stage_director_input', {
+            promptsOnly: origin?.source !== 'im',
+            ...(origin?.source === 'im' ? { text, source: 'im', imTarget: origin.imTarget } : {}),
+            injectedPrompts,
+          });
         } catch {
           // Ignore non-fatal prompt staging failure
         }
@@ -785,6 +868,7 @@ export function AppView() {
       sendingRef.current = false;
     }
   }
+  sendTextToChatRef.current = sendTextToChat;
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
     if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
@@ -3582,6 +3666,29 @@ export function AppView() {
                   }} />
                 允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
               </label>
+
+              <ImBridgeSettings
+                config={data.config.imBridge}
+                status={data.imBridgeStatus}
+                onSave={async (payload) => {
+                  const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
+                  if (ok) {
+                    setStatusMsg('外部 IM 双向通道配置已保存');
+                  }
+                }}
+                onTestSend={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_im_test_send', {});
+                  const sc = res?.structuredContent as
+                    | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
+                    | undefined;
+                  if (sc?.imBridgeStatus) {
+                    setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+                  }
+                  setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
+                }}
+              />
 
               <div className="card-box">
                 <div className="row">

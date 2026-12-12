@@ -8,8 +8,15 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { proxyChatApi } from './external-api-proxy.js';
+import {
+  buildSanitizedImBridgeStatus,
+  dispatchImTurnOutput,
+  ImRelayManager,
+  popNextReadyInboundMessage,
+  sendImTestMessage,
+} from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
-import { TavernStorage } from '../core/storage.js';
+import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { parsePresetJson } from '../core/preset-parser.js';
 import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
@@ -37,7 +44,9 @@ import { closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine.js';
 import {
   createDefaultState,
+  resolveImBridgeConfig,
   type CharacterCard,
+  type ImBridgeConfig,
   type Lorebook,
   type MvuCommand,
   type Preset,
@@ -60,6 +69,7 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 
 const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
+const imRelayManager = new ImRelayManager(storage);
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -484,6 +494,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
+    imBridgeStatus: buildSanitizedImBridgeStatus(storage),
     dataDir: storage.rootDir,
   };
 }
@@ -760,7 +771,11 @@ server.registerTool(
       (args.userMessage && args.userMessage.trim()) ||
       (session.lastUserInputForCommit && session.lastUserInputForCommit.trim()) ||
       undefined;
+    const turnSource = session.lastTurnSource ?? 'chat';
+    const turnImTarget = session.lastTurnImTarget;
     session.lastUserInputForCommit = undefined;
+    session.lastTurnSource = undefined;
+    session.lastTurnImTarget = undefined;
     session.latestOptions = normalizedOptions;
     session.directorTurnState = 'committed';
     session.directorCommittedAt = Date.now();
@@ -770,6 +785,8 @@ server.registerTool(
       shared.directorTurnState = 'committed';
       shared.directorCommittedAt = session.directorCommittedAt;
       shared.lastUserInputForCommit = undefined;
+      shared.lastTurnSource = undefined;
+      shared.lastTurnImTarget = undefined;
       shared.statData = session.statData;
       shared.lastCommittedMvuSignature = session.lastCommittedMvuSignature;
       storage.saveSession(shared);
@@ -792,6 +809,17 @@ server.registerTool(
       },
       statData: session.statData,
       options: normalizedOptions.length > 0 ? normalizedOptions : undefined,
+    });
+
+    // Non-blocking outbound IM delivery (never delays turn commit or side-pane refresh)
+    void dispatchImTurnOutput(storage, {
+      turn,
+      charName: activeCardForMvu?.name,
+      avatarDataUrl: activeCardForMvu?.avatarDataUrl,
+      turnSource,
+      turnImTarget,
+    }).catch((err) => {
+      console.error('[TavernIM] Outbound dispatch error:', err);
     });
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
@@ -2878,6 +2906,13 @@ registerAppAction(
     inputSchema: {
       text: z.string().optional(),
       promptsOnly: z.boolean().optional(),
+      source: z.enum(['ui', 'im']).optional(),
+      imTarget: z.object({
+        provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']),
+        chatId: z.string(),
+        receiveIdType: z.enum(['chat_id', 'open_id']).optional(),
+        replyToMessageId: z.string().optional(),
+      }).optional(),
       injectedPrompts: z.array(z.object({
         id: z.string(),
         content: z.string(),
@@ -2889,7 +2924,7 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, promptsOnly, injectedPrompts }) => {
+  async ({ text, promptsOnly, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -2898,6 +2933,8 @@ registerAppAction(
     if (!promptsOnly) {
       session.stagedSidePaneInput = trimmed || undefined;
       session.stagedSidePaneInputAt = trimmed ? now : undefined;
+      session.lastTurnSource = source ?? 'ui';
+      session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
     }
     const cleanedPrompts = (injectedPrompts ?? []).filter((p) => p && typeof p.content === 'string' && p.content.trim().length > 0);
     session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
@@ -2943,9 +2980,189 @@ registerAppAction(
   },
 );
 
+registerAppAction(
+  'story_app_update_im_bridge',
+  {
+    title: 'Update External IM Bridge Config & Secrets',
+    description:
+      'Persist external IM two-way bridge settings (Telegram/Feishu/Discord/Matrix) in config.json and isolate tokens/secrets in im-secrets.json.',
+    inputSchema: {
+      imBridge: z.object({
+        enabled: z.boolean().optional(),
+        provider: z.enum(['telegram', 'feishu', 'discord', 'matrix']).optional(),
+        inboundMode: z.enum(['auto', 'sidecar', 'relay', 'outbound_only']).optional(),
+        inboundEnabled: z.boolean().optional(),
+        outboundEnabled: z.boolean().optional(),
+        onlyReplyToImTurns: z.boolean().optional(),
+        outputFormat: z.object({
+          mode: z.enum(['clean', 'raw', 'summary']).optional(),
+          includeThinking: z.boolean().optional(),
+          includeHeader: z.boolean().optional(),
+          includeStats: z.boolean().optional(),
+          includeOptions: z.boolean().optional(),
+          includeSummary: z.boolean().optional(),
+          stripHtmlWidgets: z.boolean().optional(),
+          stripCustomTags: z.boolean().optional(),
+          maxChunkChars: z.number().int().min(500).max(4096).optional(),
+        }).optional(),
+        telegram: z.object({
+          apiBaseUrl: z.string().optional(),
+          defaultChatId: z.string().optional(),
+          allowedChatIds: z.array(z.string()).optional(),
+          pollTimeoutSec: z.number().int().min(5).max(50).optional(),
+        }).optional(),
+        feishu: z.object({
+          domain: z.enum(['feishu', 'lark']).optional(),
+          appId: z.string().optional(),
+          defaultChatId: z.string().optional(),
+          defaultReceiveIdType: z.enum(['chat_id', 'open_id']).optional(),
+          allowedChatIds: z.array(z.string()).optional(),
+        }).optional(),
+        discord: z.object({
+          apiBaseUrl: z.string().optional(),
+          gatewayUrl: z.string().optional(),
+          defaultChannelId: z.string().optional(),
+          allowedChannelIds: z.array(z.string()).optional(),
+          allowedUserIds: z.array(z.string()).optional(),
+          displayStyle: z.enum(['prose', 'embed', 'plain']).optional(),
+          useEmbeds: z.boolean().optional(),
+          quoteDialogue: z.boolean().optional(),
+          spoilerThinking: z.boolean().optional(),
+          attachAvatar: z.boolean().optional(),
+          enableButtons: z.boolean().optional(),
+          enableTypingFeedback: z.boolean().optional(),
+          embedColor: z.number().int().min(0).max(0xffffff).optional(),
+        }).optional(),
+        matrix: z.object({
+          homeserverUrl: z.string().optional(),
+          botUserId: z.string().optional(),
+          defaultRoomId: z.string().optional(),
+          allowedRoomIds: z.array(z.string()).optional(),
+          allowedSenderIds: z.array(z.string()).optional(),
+          syncTimeoutMs: z.number().int().min(5000).max(50000).optional(),
+        }).optional(),
+      }).optional(),
+      telegramBotToken: z.string().optional(),
+      clearTelegramBotToken: z.boolean().optional(),
+      feishuAppSecret: z.string().optional(),
+      clearFeishuAppSecret: z.boolean().optional(),
+      discordBotToken: z.string().optional(),
+      clearDiscordBotToken: z.boolean().optional(),
+      matrixAccessToken: z.string().optional(),
+      clearMatrixAccessToken: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({
+    imBridge,
+    telegramBotToken,
+    clearTelegramBotToken,
+    feishuAppSecret,
+    clearFeishuAppSecret,
+    discordBotToken,
+    clearDiscordBotToken,
+    matrixAccessToken,
+    clearMatrixAccessToken,
+  }) => {
+    if (imBridge) {
+      const current = resolveImBridgeConfig(storage.getConfig().imBridge);
+      const merged: ImBridgeConfig = resolveImBridgeConfig({
+        ...current,
+        ...imBridge,
+        outputFormat: { ...current.outputFormat, ...(imBridge.outputFormat ?? {}) },
+        telegram: { ...current.telegram, ...(imBridge.telegram ?? {}) },
+        feishu: { ...current.feishu, ...(imBridge.feishu ?? {}) },
+        discord: { ...current.discord, ...(imBridge.discord ?? {}) },
+        matrix: { ...current.matrix, ...(imBridge.matrix ?? {}) },
+      });
+      storage.saveConfig({ imBridge: merged });
+    }
+    if (clearTelegramBotToken) {
+      storage.saveImSecrets({ telegramBotToken: '' });
+    } else if (telegramBotToken !== undefined && telegramBotToken.trim().length > 0) {
+      storage.saveImSecrets({ telegramBotToken: telegramBotToken.trim() });
+    }
+    if (clearFeishuAppSecret) {
+      storage.saveImSecrets({ feishuAppSecret: '' });
+    } else if (feishuAppSecret !== undefined && feishuAppSecret.trim().length > 0) {
+      storage.saveImSecrets({ feishuAppSecret: feishuAppSecret.trim() });
+    }
+    if (clearDiscordBotToken) {
+      storage.saveImSecrets({ discordBotToken: '' });
+    } else if (discordBotToken !== undefined && discordBotToken.trim().length > 0) {
+      storage.saveImSecrets({ discordBotToken: discordBotToken.trim() });
+    }
+    if (clearMatrixAccessToken) {
+      storage.saveImSecrets({ matrixAccessToken: '' });
+    } else if (matrixAccessToken !== undefined && matrixAccessToken.trim().length > 0) {
+      storage.saveImSecrets({ matrixAccessToken: matrixAccessToken.trim() });
+    }
+    imRelayManager.syncNow();
+    return {
+      content: [{ type: 'text', text: 'im bridge updated' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_im_test_send',
+  {
+    title: 'Send External IM Connectivity Test',
+    description: 'Send a test message to the configured Telegram/Feishu/Discord/Matrix target and return the delivery result.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const result = await sendImTestMessage(storage);
+    return {
+      content: [{ type: 'text', text: result.detail }],
+      structuredContent: {
+        ok: result.ok,
+        detail: result.detail,
+        chunksSent: result.chunksSent,
+        imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+      },
+      ...(result.ok ? {} : { isError: true }),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_im_poll_inbox',
+  {
+    title: 'Poll External IM Inbound Relay Queue',
+    description:
+      'Refreshes sidebar relay heartbeat and pops the next queued external IM inbound message when sidecar is offline.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    storage.updateImRuntime((cur) => ({
+      ...cur,
+      relayHeartbeatAt: Date.now(),
+    }));
+    imRelayManager.syncNow();
+    const status = buildSanitizedImBridgeStatus(storage);
+    const shouldPopForRelay = status.effectiveOwner === 'relay';
+    const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
+    return {
+      content: [{ type: 'text', text: message ? 'message' : 'empty' }],
+      structuredContent: {
+        message,
+        imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+      },
+    };
+  },
+);
+
 async function main() {
+  publishRuntimeDataDirPointer(storage.rootDir);
+  imRelayManager.startWatchLoop();
   const transport = new StdioServerTransport();
   await server.connect(transport);
+  process.once('SIGINT', () => imRelayManager.stop());
+  process.once('SIGTERM', () => imRelayManager.stop());
 }
 
 if (isDirectMain(import.meta.url)) {

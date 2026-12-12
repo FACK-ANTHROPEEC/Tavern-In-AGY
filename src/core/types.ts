@@ -277,6 +277,168 @@ export interface SessionRuntime {
   lastDispatchedStagedAt?: number;
   /** Per-conversation RP activation flag set by `/rp` and cleared by `/rp off`, keeping normal AGY chats 100% isolated */
   rpModeActive?: boolean;
+  /** Most recently `/rp`-bound Antigravity conversationId so external IM Sidecar can invoke `agentapi send-message` */
+  activeRpConversationId?: string;
+  /** Origin of the currently staged/dispatched turn ('im' | 'ui' | 'chat') */
+  lastTurnSource?: 'im' | 'ui' | 'chat';
+  /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */
+  lastTurnImTarget?: ImTargetRef;
+}
+
+export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
+export type ImInboundMode = 'auto' | 'sidecar' | 'relay' | 'outbound_only';
+export type ImOutputContentMode = 'clean' | 'raw' | 'summary';
+
+export interface ImOutputFormatConfig {
+  /** 'clean' = stripped prose, 'raw' = full original output with all tags/thinking, 'summary' = memorySummary only */
+  mode: ImOutputContentMode;
+  /** In clean mode, extract and prepend <think>/<thinking>/<thought> blocks */
+  includeThinking: boolean;
+  /** Prepend header line (e.g. "✦ 角色名 · 第 #N 楼") */
+  includeHeader: boolean;
+  /** Append live state snapshot (location / time / mood / affection / outfit) */
+  includeStats: boolean;
+  /** Append structured turn options if present */
+  includeOptions: boolean;
+  /** Append memorySummary footer when available (outside summary-only mode) */
+  includeSummary: boolean;
+  /** Strip <style>/<script>/HTML widget blocks & <details> wrappers in clean mode */
+  stripHtmlWidgets: boolean;
+  /** Strip unknown leftover custom XML tags in clean mode */
+  stripCustomTags: boolean;
+  /** Maximum characters per IM message chunk before auto-splitting (500 - 4096) */
+  maxChunkChars: number;
+}
+
+export interface ImTelegramConfig {
+  /** Base URL for Telegram Bot API (default https://api.telegram.org; supports reverse proxy) */
+  apiBaseUrl: string;
+  /** Default chat_id for outbound pushes when turn was not triggered by IM */
+  defaultChatId: string;
+  /** Whitelist of Telegram chat_ids allowed to trigger inbound turns (empty = allow defaultChatId only) */
+  allowedChatIds: string[];
+  /** Long-polling timeout in seconds (5 - 50, default 25) */
+  pollTimeoutSec?: number;
+}
+
+export interface ImFeishuConfig {
+  /** 'feishu' (open.feishu.cn) or 'lark' (open.larksuite.com) */
+  domain: 'feishu' | 'lark';
+  /** Feishu self-built app App ID */
+  appId: string;
+  /** Default chat_id (oc_xxx) or open_id (ou_xxx) for outbound pushes */
+  defaultChatId: string;
+  /** receive_id_type for defaultChatId ('chat_id' | 'open_id', default 'chat_id') */
+  defaultReceiveIdType?: 'chat_id' | 'open_id';
+  /** Whitelist of Feishu chat_ids/open_ids allowed to trigger inbound turns */
+  allowedChatIds: string[];
+}
+
+export type ImDiscordDisplayStyle = 'prose' | 'embed' | 'plain';
+
+export interface ImDiscordConfig {
+  /** Base REST API URL (default https://discord.com/api/v10; supports reverse proxy) */
+  apiBaseUrl: string;
+  /** Optional custom Gateway WSS URL (leave empty to auto-discover via /gateway/bot) */
+  gatewayUrl?: string;
+  /** Default Discord channel_id (DM channel or private guild channel) for outbound pushes */
+  defaultChannelId: string;
+  /** Whitelist of channel_ids allowed to trigger inbound turns */
+  allowedChannelIds: string[];
+  /** Optional whitelist of Discord user_ids allowed to trigger inbound turns */
+  allowedUserIds: string[];
+  /** Visual style: 'prose' = full-width large-font Markdown + buttons (default), 'embed' = narrow Embed card, 'plain' = minimal plain text */
+  displayStyle?: ImDiscordDisplayStyle;
+  /** Legacy alias kept for backward compatibility (mapped to displayStyle) */
+  useEmbeds?: boolean;
+  /** Format standalone dialogue lines (「...」/“...”) as Discord quote blocks (default true) */
+  quoteDialogue?: boolean;
+  /** Wrap thinking blocks in Discord native ||spoiler|| tags when includeThinking is enabled (default true) */
+  spoilerThinking?: boolean;
+  /** Attach active card avatar as Embed thumbnail via multipart upload (default true, embed style only) */
+  attachAvatar?: boolean;
+  /** Attach interactive Action Row buttons (options / MVU / thinking / rollback) (default true) */
+  enableButtons?: boolean;
+  /** Show ⏳/✅ reactions and typing indicator while generating (default true) */
+  enableTypingFeedback?: boolean;
+  /** Embed sidebar accent color integer (default warm amber 0xC9A26B) */
+  embedColor?: number;
+}
+
+export interface ImMatrixConfig {
+  /** Matrix Homeserver URL (e.g. https://matrix.org, https://matrix.example.com, or http://127.0.0.1:8008) */
+  homeserverUrl: string;
+  /** Optional bot Matrix user ID (@bot:example.com); auto-resolved via /whoami if omitted */
+  botUserId?: string;
+  /** Default Matrix room_id (!xxx:example.com) for outbound pushes */
+  defaultRoomId: string;
+  /** Whitelist of room_ids allowed to trigger inbound turns */
+  allowedRoomIds: string[];
+  /** Optional whitelist of Matrix sender user_ids (@user:example.com) */
+  allowedSenderIds: string[];
+  /** /sync long-polling timeout in ms (5000 - 50000, default 25000) */
+  syncTimeoutMs?: number;
+}
+
+export interface ImBridgeConfig {
+  enabled: boolean;
+  provider: ImProvider;
+  inboundMode: ImInboundMode;
+  inboundEnabled: boolean;
+  outboundEnabled: boolean;
+  /** When true, only reply to turns triggered from IM; when false, push every committed turn */
+  onlyReplyToImTurns: boolean;
+  outputFormat: ImOutputFormatConfig;
+  telegram: ImTelegramConfig;
+  feishu: ImFeishuConfig;
+  discord: ImDiscordConfig;
+  matrix: ImMatrixConfig;
+}
+
+export interface ImBridgeSecrets {
+  telegramBotToken?: string;
+  feishuAppSecret?: string;
+  discordBotToken?: string;
+  matrixAccessToken?: string;
+}
+
+export interface ImTargetRef {
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  replyToMessageId?: string;
+}
+
+export interface ImQueuedInboundMessage {
+  id: string;
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  senderId?: string;
+  senderName?: string;
+  messageId: string;
+  text: string;
+  receivedAt: number;
+}
+
+export interface ImBridgeRuntimeState {
+  sidecarHeartbeatAt?: number;
+  sidecarPid?: number;
+  relayHeartbeatAt?: number;
+  activeInboundOwner?: 'sidecar' | 'relay' | 'none';
+  connectionState?: 'idle' | 'connecting' | 'connected' | 'error';
+  connectionError?: string;
+  telegramLastUpdateId?: number;
+  matrixNextBatch?: string;
+  processedMessageIds?: string[];
+  pendingQueue?: ImQueuedInboundMessage[];
+  lastInboundAt?: number;
+  lastInboundPreview?: string;
+  lastOutboundAt?: number;
+  lastOutboundStatus?: 'ok' | 'error' | 'skipped';
+  lastOutboundDetail?: string;
+  lastOutboundTurnId?: string;
+  lastOutboundChunks?: number;
 }
 
 export interface SessionSnapshot {
@@ -341,6 +503,185 @@ export interface TavernConfig {
   visibleFloorLimit?: number;
   /** Memory & sliding-window summary plugin configuration */
   memoryPlugin?: MemoryPluginConfig;
+  /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
+  imBridge?: ImBridgeConfig;
+}
+
+export function createDefaultImOutputFormat(): ImOutputFormatConfig {
+  return {
+    mode: 'clean',
+    includeThinking: false,
+    includeHeader: true,
+    includeStats: false,
+    includeOptions: true,
+    includeSummary: false,
+    stripHtmlWidgets: true,
+    stripCustomTags: true,
+    maxChunkChars: 3800,
+  };
+}
+
+export function createDefaultImBridgeConfig(): ImBridgeConfig {
+  return {
+    enabled: false,
+    provider: 'telegram',
+    inboundMode: 'auto',
+    inboundEnabled: true,
+    outboundEnabled: true,
+    onlyReplyToImTurns: false,
+    outputFormat: createDefaultImOutputFormat(),
+    telegram: {
+      apiBaseUrl: 'https://api.telegram.org',
+      defaultChatId: '',
+      allowedChatIds: [],
+      pollTimeoutSec: 25,
+    },
+    feishu: {
+      domain: 'feishu',
+      appId: '',
+      defaultChatId: '',
+      defaultReceiveIdType: 'chat_id',
+      allowedChatIds: [],
+    },
+    discord: {
+      apiBaseUrl: 'https://discord.com/api/v10',
+      gatewayUrl: '',
+      defaultChannelId: '',
+      allowedChannelIds: [],
+      allowedUserIds: [],
+      displayStyle: 'prose',
+      useEmbeds: false,
+      quoteDialogue: true,
+      spoilerThinking: true,
+      attachAvatar: true,
+      enableButtons: true,
+      enableTypingFeedback: true,
+      embedColor: 0xc9a26b,
+    },
+    matrix: {
+      homeserverUrl: 'https://matrix.org',
+      botUserId: '',
+      defaultRoomId: '',
+      allowedRoomIds: [],
+      allowedSenderIds: [],
+      syncTimeoutMs: 25_000,
+    },
+  };
+}
+
+export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBridgeConfig {
+  const def = createDefaultImBridgeConfig();
+  if (!partial) return def;
+  const rawMaxChunk = partial.outputFormat?.maxChunkChars;
+  const maxChunkChars =
+    typeof rawMaxChunk === 'number' && Number.isFinite(rawMaxChunk)
+      ? Math.max(500, Math.min(4096, Math.round(rawMaxChunk)))
+      : def.outputFormat.maxChunkChars;
+  const rawPollTimeout = partial.telegram?.pollTimeoutSec;
+  const pollTimeoutSec =
+    typeof rawPollTimeout === 'number' && Number.isFinite(rawPollTimeout)
+      ? Math.max(5, Math.min(50, Math.round(rawPollTimeout)))
+      : def.telegram.pollTimeoutSec;
+  const rawSyncTimeout = partial.matrix?.syncTimeoutMs;
+  const syncTimeoutMs =
+    typeof rawSyncTimeout === 'number' && Number.isFinite(rawSyncTimeout)
+      ? Math.max(5_000, Math.min(50_000, Math.round(rawSyncTimeout)))
+      : def.matrix.syncTimeoutMs;
+  const provider: ImProvider =
+    partial.provider === 'feishu' ||
+    partial.provider === 'discord' ||
+    partial.provider === 'matrix'
+      ? partial.provider
+      : 'telegram';
+  return {
+    enabled: Boolean(partial.enabled),
+    provider,
+    inboundMode:
+      partial.inboundMode === 'sidecar' ||
+      partial.inboundMode === 'relay' ||
+      partial.inboundMode === 'outbound_only'
+        ? partial.inboundMode
+        : 'auto',
+    inboundEnabled: partial.inboundEnabled ?? def.inboundEnabled,
+    outboundEnabled: partial.outboundEnabled ?? def.outboundEnabled,
+    onlyReplyToImTurns: Boolean(partial.onlyReplyToImTurns),
+    outputFormat: {
+      mode:
+        partial.outputFormat?.mode === 'raw' || partial.outputFormat?.mode === 'summary'
+          ? partial.outputFormat.mode
+          : 'clean',
+      includeThinking: Boolean(partial.outputFormat?.includeThinking),
+      includeHeader: partial.outputFormat?.includeHeader ?? def.outputFormat.includeHeader,
+      includeStats: Boolean(partial.outputFormat?.includeStats),
+      includeOptions: partial.outputFormat?.includeOptions ?? def.outputFormat.includeOptions,
+      includeSummary: Boolean(partial.outputFormat?.includeSummary),
+      stripHtmlWidgets: partial.outputFormat?.stripHtmlWidgets ?? def.outputFormat.stripHtmlWidgets,
+      stripCustomTags: partial.outputFormat?.stripCustomTags ?? def.outputFormat.stripCustomTags,
+      maxChunkChars,
+    },
+    telegram: {
+      apiBaseUrl: (partial.telegram?.apiBaseUrl || def.telegram.apiBaseUrl).trim().replace(/\/+$/, ''),
+      defaultChatId: (partial.telegram?.defaultChatId ?? '').trim(),
+      allowedChatIds: Array.isArray(partial.telegram?.allowedChatIds)
+        ? partial.telegram.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      pollTimeoutSec,
+    },
+    feishu: {
+      domain: partial.feishu?.domain === 'lark' ? 'lark' : 'feishu',
+      appId: (partial.feishu?.appId ?? '').trim(),
+      defaultChatId: (partial.feishu?.defaultChatId ?? '').trim(),
+      defaultReceiveIdType: partial.feishu?.defaultReceiveIdType === 'open_id' ? 'open_id' : 'chat_id',
+      allowedChatIds: Array.isArray(partial.feishu?.allowedChatIds)
+        ? partial.feishu.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+    },
+    discord: (() => {
+      const explicitStyle = partial.discord?.displayStyle;
+      const displayStyle: ImDiscordDisplayStyle =
+        explicitStyle === 'prose' || explicitStyle === 'embed' || explicitStyle === 'plain'
+          ? explicitStyle
+          : partial.discord?.useEmbeds === true
+            ? 'embed'
+            : partial.discord?.useEmbeds === false
+              ? 'plain'
+              : def.discord.displayStyle!;
+      return {
+        apiBaseUrl: (partial.discord?.apiBaseUrl || def.discord.apiBaseUrl).trim().replace(/\/+$/, ''),
+        gatewayUrl: (partial.discord?.gatewayUrl ?? '').trim(),
+        defaultChannelId: (partial.discord?.defaultChannelId ?? '').trim(),
+        allowedChannelIds: Array.isArray(partial.discord?.allowedChannelIds)
+          ? partial.discord.allowedChannelIds.map((id) => String(id).trim()).filter(Boolean)
+          : [],
+        allowedUserIds: Array.isArray(partial.discord?.allowedUserIds)
+          ? partial.discord.allowedUserIds.map((id) => String(id).trim()).filter(Boolean)
+          : [],
+        displayStyle,
+        useEmbeds: displayStyle === 'embed',
+        quoteDialogue: partial.discord?.quoteDialogue ?? def.discord.quoteDialogue,
+        spoilerThinking: partial.discord?.spoilerThinking ?? def.discord.spoilerThinking,
+        attachAvatar: partial.discord?.attachAvatar ?? def.discord.attachAvatar,
+        enableButtons: partial.discord?.enableButtons ?? def.discord.enableButtons,
+        enableTypingFeedback: partial.discord?.enableTypingFeedback ?? def.discord.enableTypingFeedback,
+        embedColor:
+          typeof partial.discord?.embedColor === 'number' && Number.isFinite(partial.discord.embedColor)
+            ? Math.max(0, Math.min(0xffffff, Math.round(partial.discord.embedColor)))
+            : def.discord.embedColor,
+      };
+    })(),
+    matrix: {
+      homeserverUrl: (partial.matrix?.homeserverUrl || def.matrix.homeserverUrl).trim().replace(/\/+$/, ''),
+      botUserId: (partial.matrix?.botUserId ?? '').trim(),
+      defaultRoomId: (partial.matrix?.defaultRoomId ?? '').trim(),
+      allowedRoomIds: Array.isArray(partial.matrix?.allowedRoomIds)
+        ? partial.matrix.allowedRoomIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      allowedSenderIds: Array.isArray(partial.matrix?.allowedSenderIds)
+        ? partial.matrix.allowedSenderIds.map((id) => String(id).trim()).filter(Boolean)
+        : [],
+      syncTimeoutMs,
+    },
+  };
 }
 
 export function createDefaultState(): LiveCharacterState {

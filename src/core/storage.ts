@@ -5,6 +5,8 @@ import {
   createDefaultConfig,
   createDefaultState,
   type CharacterCard,
+  type ImBridgeRuntimeState,
+  type ImBridgeSecrets,
   type Lorebook,
   type PendingForkContext,
   type Preset,
@@ -15,11 +17,52 @@ import {
   type TavernHelperScript,
 } from './types.js';
 
+const RUNTIME_DATA_DIR_POINTER = path.join(
+  os.homedir(),
+  '.gemini',
+  'config',
+  'plugins',
+  'tavern-in-agy',
+  '.runtime-data-dir',
+);
+
 export function resolveDataDir(override?: string): string {
   if (override) return path.resolve(override);
   if (process.env.TAVERN_DATA_DIR) return path.resolve(process.env.TAVERN_DATA_DIR);
   if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
+  if (!process.env.VITEST && fs.existsSync(RUNTIME_DATA_DIR_POINTER)) {
+    try {
+      const pointed = fs.readFileSync(RUNTIME_DATA_DIR_POINTER, 'utf8').trim();
+      if (pointed && fs.existsSync(pointed)) {
+        return path.resolve(pointed);
+      }
+    } catch {
+      // ignore pointer read errors
+    }
+  }
   return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'tavern-in-agy', 'data');
+}
+
+/**
+ * Publishes the active plugin data directory path so detached plugin sidecars
+ * (which do not always inherit PLUGIN_DATA) resolve the exact same store as MCP & hooks.
+ */
+export function publishRuntimeDataDirPointer(dataDir: string): void {
+  if (process.env.VITEST) return;
+  if (!process.env.TAVERN_DATA_DIR && !process.env.PLUGIN_DATA) return;
+  try {
+    ensureDir(path.dirname(RUNTIME_DATA_DIR_POINTER));
+    const resolved = path.resolve(dataDir);
+    if (fs.existsSync(RUNTIME_DATA_DIR_POINTER)) {
+      const existing = fs.readFileSync(RUNTIME_DATA_DIR_POINTER, 'utf8').trim();
+      if (existing === resolved) return;
+    }
+    const tmp = `${RUNTIME_DATA_DIR_POINTER}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, resolved + '\n', 'utf8');
+    renameWithRetry(tmp, RUNTIME_DATA_DIR_POINTER);
+  } catch {
+    // non-fatal best-effort hint for sidecar discovery
+  }
 }
 
 function ensureDir(dir: string): void {
@@ -348,6 +391,59 @@ export class TavernStorage {
       }
     }
     return data;
+  }
+
+  // --- External IM Secrets (isolated from config.json & UI bootstrap payloads) ---
+  getImSecrets(): ImBridgeSecrets {
+    const saved = readJsonSafe<ImBridgeSecrets>(this.subPath('im-secrets.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  saveImSecrets(patch: Partial<ImBridgeSecrets>): ImBridgeSecrets {
+    const current = this.getImSecrets();
+    const merged: ImBridgeSecrets = { ...current };
+    if ('telegramBotToken' in patch) {
+      const v = (patch.telegramBotToken ?? '').trim();
+      if (v) merged.telegramBotToken = v;
+      else delete merged.telegramBotToken;
+    }
+    if ('feishuAppSecret' in patch) {
+      const v = (patch.feishuAppSecret ?? '').trim();
+      if (v) merged.feishuAppSecret = v;
+      else delete merged.feishuAppSecret;
+    }
+    if ('discordBotToken' in patch) {
+      const v = (patch.discordBotToken ?? '').trim();
+      if (v) merged.discordBotToken = v;
+      else delete merged.discordBotToken;
+    }
+    if ('matrixAccessToken' in patch) {
+      const v = (patch.matrixAccessToken ?? '').trim();
+      if (v) merged.matrixAccessToken = v;
+      else delete merged.matrixAccessToken;
+    }
+    const target = this.subPath('im-secrets.json');
+    writeJsonAtomic(target, merged);
+    try {
+      fs.chmodSync(target, 0o600);
+    } catch {
+      // chmod is best-effort on Windows
+    }
+    return merged;
+  }
+
+  // --- External IM Runtime State (heartbeats, dedupe, queue, delivery receipts) ---
+  getImRuntime(): ImBridgeRuntimeState {
+    const saved = readJsonSafe<ImBridgeRuntimeState>(this.subPath('im-runtime.json'));
+    return saved && typeof saved === 'object' ? saved : {};
+  }
+
+  updateImRuntime(
+    updater: (current: ImBridgeRuntimeState) => ImBridgeRuntimeState,
+  ): ImBridgeRuntimeState {
+    const next = updater(this.getImRuntime());
+    writeJsonAtomic(this.subPath('im-runtime.json'), next);
+    return next;
   }
 
   private listCollection<T>(folder: string): T[] {
