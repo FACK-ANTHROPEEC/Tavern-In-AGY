@@ -1,5 +1,5 @@
 import { isDirectMain } from './is-direct-main.js';
-import { TavernStorage } from '../core/storage.js';
+import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
   assembleSessionStart,
@@ -57,11 +57,22 @@ export function handlePreInvocation(
     if (arg === 'off' || arg === 'stop' || arg === 'exit' || arg === 'close') {
       session.rpModeActive = false;
       storage.saveSession(session);
+      const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
+      if (sharedOnUnbind.activeRpConversationId === convId) {
+        sharedOnUnbind.activeRpConversationId = undefined;
+        storage.saveSession(sharedOnUnbind);
+      }
     } else {
       session.rpModeActive = true;
       storage.saveSession(session);
       // Clear any orphaned side-pane staged input left behind from an unbound window
+      // and publish activeRpConversationId so the external IM sidecar can target this RP window.
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
+      let dirtyShared = false;
+      if (convId !== 'default' && sharedOnBind.activeRpConversationId !== convId) {
+        sharedOnBind.activeRpConversationId = convId;
+        dirtyShared = true;
+      }
       if (
         sharedOnBind.stagedSidePaneInput ||
         sharedOnBind.stagedSidePaneInputAt ||
@@ -72,6 +83,9 @@ export function handlePreInvocation(
         sharedOnBind.stagedSidePaneInputAt = undefined;
         sharedOnBind.stagedScriptPrompts = undefined;
         sharedOnBind.stagedScriptPromptsAt = undefined;
+        dirtyShared = true;
+      }
+      if (dirtyShared) {
         storage.saveSession(sharedOnBind);
       }
       if (!config.enabled) {
@@ -259,8 +273,13 @@ export function handlePreInvocation(
       shared.pendingDirectorInputAt = Date.now();
       shared.lastUserInputForCommit = lastUserInput;
       shared.pendingDirectorScriptPrompts = undefined;
+      shared.lastTurnSource = 'chat';
+      shared.lastTurnImTarget = undefined;
     }
 
+    if (convId !== 'default') {
+      shared.activeRpConversationId = convId;
+    }
     shared.directorTurnState = 'dispatched';
     shared.directorCommittedAt = undefined;
     session.lastUserInputHash = inputHash;
@@ -501,6 +520,7 @@ async function main(): Promise<void> {
   const raw = (await readStdin()).trim();
   const payload: PreInvocationInput = raw ? JSON.parse(raw) : {};
   const storage = new TavernStorage();
+  publishRuntimeDataDirPointer(storage.rootDir);
   await warmupEjsIfNeeded(storage);
   const result = handlePreInvocation(payload, storage);
   process.stdout.write(JSON.stringify(result));
