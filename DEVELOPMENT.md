@@ -1,12 +1,12 @@
 # TavernInAGY 开发与维护手册 (`DEVELOPMENT.md`)
 
-> **当前版本**：`v0.8.1`（`/rp` 单窗口零污染会话隔离 + 导演无回显安全暂存与三层防重 + 记忆插件基础版 + 16 项安全加固与 18 项全链路捉虫修复 + 多段 `[InitVar]*`/JSONC/源码顺序 lodash/`display_data` MVU 升级 + `<details>` 嵌套状态栏解包 + 主流图床 CSP 白名单，Git 标签 `v0.1.0` → `v0.7.4` → `v0.8.1`）
+> **当前版本**：`v0.9.1`（单窗口导演、多玩家人设、分层记忆与可选 IM；角色库支持置顶、收藏、搜索及 20 张分页）。`v0.8.1` 及更早版本的原始改动见下方版本里程碑。
 > **定位**：基于 Antigravity 官方原生扩展体系（MCP Apps SEP-1865 + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作侧边栏插件。
-> **合规底线**：100% 官方公开扩展路径，零反代、零 OAuth 凭据抽取、零无人自动循环（不使用 `Stop`/`PostInvocation` 续跑，无自动发送），绝不实现或承诺任何内容安全绕过机制。
+> **合规底线**：100% 官方公开扩展路径，不反代 AGY、不抽取 OAuth 凭据、不使用 `Stop`/`PostInvocation` 无人续跑。后台分析和外部通道均为显式启用的功能，不能替代用户主动发起正文创作轮；不承诺任何安全绕过机制。
 > **用户核心硬偏好（压缩/换窗绝不可忘）**：
 > 1. **永远保留 `story_commit_turn` 侧边栏单通道交付模式**：全部正文与预设显式思维链/规划/选项/状态标签仅通过 `story_commit_turn(narrative)` 提交至右侧暖墨阅读器，主聊天框仅输出 1 行极简楼层索引（如 `✦ 第 #N 楼已落笔至侧边栏`）。
-> 2. **除插件名 `TavernInAGY` 外全链路去 `tavern` 化**：所有发往云端的提示词、MCP 工具名（`story_*`）、Agents（`story-director` / `story-writer`）、Skill（`rp`）、UI 文案与公开文档均使用中性词汇；仅在纯本地 iframe 沙箱与卡片解析器内部静默保留运行期兼容别名。
-> 3. **严禁将私人样本提交进 Git**：`卡片参考/`、`预设参考/`、`我即浪潮-*.json`、`data/`、`*.chara.png` 均已在 `.gitignore` 中排除；全仓库唯一 Git 作者署名为 `FACK-ANTHROPEEC <302725614+FACK-ANTHROPEEC@users.noreply.github.com>`（已公开托管于 `https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY.git`，开源协议 **Apache-2.0**）。
+> 2. **公开工具与工作流沿用中性命名**：公开 MCP 工具、Agents 和 Skill 沿用中性命名（`story_*` / `story-director` / `story-writer` / `rp`）；插件标识、数据目录与本地兼容接口中的 `tavern-in-agy`、`TavernHelper` 保持兼容。
+> 3. **严禁将私人样本提交进 Git**：`卡片参考/`、`预设参考/`、`我即浪潮-*.json`、`data/`、`*.chara.png` 均已在 `.gitignore` 中排除；公开仓库由 `FACK-ANTHROPEEC` 维护，保留社区贡献者的 Git 署名（开源协议 **Apache-2.0**）。
 > 4. **先呈报后执行**：任何关键重构或新功能开发前，先向用户呈报方案，获得认可后再动手；重 Roll 等交互遵循「撤回并填回输入框，由用户手动按 Enter 发送」，绝不替用户自动发送。
 
 ---
@@ -29,6 +29,9 @@ TavernInAGY/
 │   │   ├── memory-engine.ts       # 记忆插件基础版（~200 字 <memory_summary> 提示词契约、标签提取/剥离、按楼数滑动窗口切分与旧楼摘录降级）
 │   │   ├── ejs-engine.ts          # 通用 ST-Prompt-Template (EJS) 渲染引擎（支持 static 与 postHistoryText）
 │   │   ├── card-parser.ts         # ST PNG (tEXt ccv3/chara) & JSON 解析 + alternate_greetings + 扩展/图床域名采集 + 内嵌世界书解析
+│   │   ├── card-library.ts        # 角色卡索引、分页、跳页校验与缩略图缓存
+│   │   ├── user-personas.ts       # 共享玩家人设、旧配置兼容与回合身份快照
+│   │   ├── table-db-*.ts / plot-planner.ts / analyzer-*.ts # TableDB、QRF 与 RUBY
 │   │   ├── preset-parser.ts       # ST 社区预设解析（prompt_order 单次 EJS+Macro 求值 / 深度排序 / Prefill 软桥接 / 正则与助手脚本提取）
 │   │   ├── lorebook-engine.ts     # ST 世界书扫描（主/次关键词、正则、递归、预算 + AGY 冷却去重）
 │   │   ├── prompt-assembler.ts    # 严格 ST 顺序拼装器（含多开场白选择、记忆摘要契约与开局 MVU 补丁）+ UTF-8 20KB 分块切分器
@@ -38,27 +41,36 @@ TavernInAGY/
 │   │   ├── transcript-reader.ts   # 防御性解析 transcript.jsonl + readLastUserInputStamp 同轮步号指纹
 │   │   ├── hook-session-start.ts  # SessionStart 钩子（20KB 多块 injectSteps + 非导演隔离与分叉绑定 + 外部世界书 statData 回写 default + 导演 5 分钟 TTL 握手 + [Current Turn User Input] 注入 + isWriterSubagent 标记）
 │   │   ├── hook-pre-invocation.ts # PreInvocation 钩子（/rp 会话级 rpModeActive 零污染隔离、/rp off 退出、OOC 去重放行、stagedSidePaneInput 安全提升与三层同轮防重、非导演同轮步号去重）
-│   │   └── mcp-server.ts          # MCP Server（主流图床 CSP 白名单 + 动态采集、384KB 分片上传、story_app_stage_director_input、轻载荷 story_open_panel、返回载荷剥离楼层 statData、多开场白/记忆/回档同步）
+│   │   ├── hook-pre-tool-use.ts   # 宿主已验证写手绑定时的提交编号补齐
+│   │   ├── analyzer-runner.ts / table-db-runner.ts # 周期分析、填表与剧情规划
+│   │   ├── im-bridge-sidecar.ts   # 可选 IM 通道子进程
+│   │   └── mcp-server.ts          # 6 个公开工具 + 1 个 App 网关；轻量面板载荷、分片导入、周目与状态同步
 │   └── ui/                        # 【侧边栏 MCP App】React + Vite 单文件（暖墨衬线书卷风）
-│       ├── App.tsx                # 6-Tab 等宽主界面（正文 / 角色 / 预设 / 世界书 / 记忆 / 状态与设置；右侧发送走本地暂存 + 主窗极简楼层触发信号）
+│       ├── App.tsx                # 7 个顶栏入口（正文 / 角色 / 玩家 / 预设 / 世界书 / 记忆 / 设置）
+│       ├── CharacterCardLibrary.tsx # 角色库：20 张分页、搜索、激活置顶、收藏及缩略图
+│       ├── UserPersonas.tsx       # 多玩家人设面板
+│       ├── TableDatabaseSettings.tsx / PeriodicAnalyzerSettings.tsx # 表格记忆、QRF 与周期分析设置
+│       ├── app-rpc.ts             # App 专用动作统一经 story_app_call 调用
 │       ├── png-unpack.ts          # 浏览器端 PNG V2/V3 本地解包（tEXt/iTXt）与 160px Canvas 缩略图压缩
 │       ├── FloorRenderer.tsx      # 通用三路楼层渲染器（正则优先 → 未知自定义 XML 标签折叠 → 记忆摘要折叠/隐藏 → iframe 沙箱隔离）
 │       ├── sandbox-shim.ts        # 统一 CSP 安全 iframe srcDoc 底座（safeJsonForInlineScript 防 </script> 逃逸、正版 Zod v4 / lodash-es / Mvu / 防 100vh 高度回环）
 │       ├── MvuZodRuntimeHost.tsx  # 静默后台沙箱宿主（onLoad 同步与引用稳定化，自动运行助手脚本注册 Zod Schema 并回写 stat_data）
 │       ├── MvuTreeView.tsx        # 通用可折叠 stat_data 属性树
 │       ├── TavernFrontendHost.tsx # 通用侧边栏卡片前端美化 / 悬浮球舞台（全 iframe 沙箱，无 new Function）
-│       └── styles.css             # 暖深墨信纸横纹 + 宋体衬线 + 6 列等宽顶栏 + 滑块字号/行距变量绑定
+│       └── styles.css             # 暖深墨信纸横纹 + 宋体衬线 + 顶栏布局 + 滑块字号/行距变量绑定
 ├── plugin/                        # AGY 插件清单模板（由 install:plugin 复制至全局插件目录，安装前自动清理旧 agents/skills）
-│   ├── plugin.json                # 仅含官方合法顶层字段（v0.8.1）
+│   ├── plugin.json                # 插件清单（版本与前后端保持一致）
 │   ├── mcp_config.json            # 挂载 dist/agy/mcp-server.js
-│   ├── hooks.json                 # 挂载 SessionStart & PreInvocation（timeout: 20s）
+│   ├── hooks.json                 # SessionStart / PreInvocation（20s），另含 PreToolUse（5s）
 │   ├── agents/story-writer.md     # 纯净互动小说写手 Agent（内联 story_commit_turn 签名，禁止动笔前查库）
 │   ├── agents/story-director.md   # 单窗口导演调度 Agent（温和中性 Turn Router，每轮派发 story-writer 写完即毁）
+│   ├── agents/story-writer-enhanced.md / story-analyzer*.md # 可选加强写手与周期分析子体
+│   ├── sidecars/im-bridge/sidecar.json # IM sidecar 清单
 │   ├── skills/rp/SKILL.md         # `/rp` 一键开玩与 `/rp off` 退出规范（单窗口零污染隔离）
 │   └── assets/logo.svg
 ├── README.md & LICENSE            # 公开安装文档（含 AI 助手自动安装说明、合规叠甲与生态致谢）与 Apache-2.0 协议
 ├── scripts/install-plugin.mjs     # 一键安装至 ~/.gemini/config/plugins/tavern-in-agy（自动清理悬空软链、临时目录自动 --copy）
-└── tests/                         # Vitest 全合成单元测试（12套件/58通过/0跳过，零私人文件名）
+└── tests/                         # Vitest 单元与集成测试；使用项目测试样本，不提交私人素材
 ```
 
 ---
@@ -66,18 +78,18 @@ TavernInAGY/
 ## 2. 已实现的核心机制
 
 ### 2.1 严格 ST 顺序拼装 + 20 KB UTF-8 分块防截断 & 15 万上下文动态预算
-- **`SessionStart` 严格组装顺序**（[prompt-assembler.ts](file:///d:/GeminiWorkX/AAA1/TavernInAGY/src/core/prompt-assembler.ts)）：
-  `staticText`（预设前半段 + 角色卡 + 常驻世界书） → `Turn #0 Opening Scene` → `Resumed Story Turns`（自动续接 `stories/<cardId>.jsonl`，无固定楼层数硬上限，按 15 万上下文预算从最新楼层倒序填充，并对旧楼层按真实深度执行 `promptOnly` 正则压缩） → `Triggered World Info`（基于最近 6 楼与本轮输入） → `compactState` → `postHistoryText`（如 `[[WAVE_CONTEXT_END]]` / `output_contract`） → `[TavernInAGY Delivery]`。
+- **`SessionStart` 严格组装顺序**（[prompt-assembler.ts](./src/core/prompt-assembler.ts)）：
+  `staticText`（预设前半段 + 角色卡 + 常驻世界书） → `Turn #0 Opening Scene` → `Resumed Story Turns`（按角色与周目续接 `stories/` 中相应的 JSONL，历史不按固定楼层数截断，按 15 万上下文预算从最新楼层倒序填充，并对旧楼层按真实深度执行 `promptOnly` 正则压缩） → `Triggered World Info`（基于最近 6 楼与本轮输入） → `compactState` → `postHistoryText`（如 `[[WAVE_CONTEXT_END]]` / `output_contract`） → `[TavernInAGY Delivery]`。
 - **UTF-8 分块防截断**：`splitIntoInjectChunks(text, 20480)` 按 UTF-8 字节数在段落边界安全拆分成多条 `injectSteps`（每条 ≤ 20 KB），在单次 Hook 进程 stdout 内一次性输出，彻底规避 Antigravity 单步 `systemMessage` 的 ~24 KB 截断上限（实测单次 Hook 输出 **25 块 × 20 KB = 500 KB / `187,883` input tokens**，<1 秒完整送达、0 字节截断、前缀缓存全命中）。
 - **AGY 缓存优化**：新建配置默认 `postHistoryRefreshInterval = 0`（`postHistoryText` 仅开局钉死一次，普通续聊轮次 `PreInvocation` 零冗余注入）；首轮注入后自动推进 `lastPostHistoryTurn = turnCount + 1`，防止旧配置 `interval = 1` 在第 1 轮双重注入。
 
 ### 2.2 单窗口子智能体导演模式（`story-director` + `directorMode`，默认开启）
 为在不污染左侧历史会话列表的前提下，实现「每轮 100% 干净全量上下文（编楼/重Roll/切存档/深度正则压缩即时生效）」：
 1. **导演主窗口（`story-director`）**：
-   - 在 [story-director.md](file:///d:/GeminiWorkX/AAA1/TavernInAGY/plugin/agents/story-director.md) 的 YAML frontmatter 显式声明 `mainAgent: true` 与 `tools: [invoke_subagent, manage_subagents, send_message]`（既获得子智能体调度权，又从源头剥离编程/查库/写作工具）。
+   - 在 [story-director.md](./plugin/agents/story-director.md) 的 YAML frontmatter 显式声明 `mainAgent: true` 与 `tools: [invoke_subagent, manage_subagents, send_message]`（既获得子智能体调度权，又从源头剥离编程/查库/写作工具）。
    - 主窗口新开时，由于 `shared.pendingDirectorInput` 为空，`SessionStart` 直接返回 `{}`（**0 字节剧情设定注入**），避免导演被长篇设定洗脑成写手。
 2. **5 分钟 TTL 握手与防漏传兜底协议**：
-   - 用户发送消息 → 主窗口 `PreInvocation` 捕获 `lastUserInput`，写入共享 `default` 会话的 `pendingDirectorInput`、`pendingDirectorInputAt`（5 分钟 TTL）与 `lastUserInputForCommit`（防止 `story_commit_turn` 漏传 `userMessage` 导致丢气泡/重Roll无法填回），仅向主窗口注入 1 行极短调度锚点（仅当明确 `invocationNum > 1` 时同轮去重，连发“继续”永不吞信号）。
+   - 用户发送消息 → 主窗口 `PreInvocation` 捕获 `lastUserInput`，写入共享 `default` 会话的 `pendingDirectorInput`、`pendingDirectorInputAt`（5 分钟 TTL）与 `lastUserInputForCommit`（防止 `story_commit_turn` 漏传 `userMessage` 导致丢气泡/重Roll无法填回），仅向主窗口注入 1 行极短调度锚点（优先用会话与 transcript 的用户输入步号辨认同轮，重复输入同一文案仍可以是新的一轮）。
    - 导演立刻调用 `invoke_subagent(TypeName="story-writer", Model="inherit")` → `story-writer` 子智能体启动触发 `SessionStart` → 消费清空 `pendingDirectorInput`，注入完整 20 KB 分块设定（含 Author's Note、15 万上下文预算内的当前周目存档与动态世界书）。
    - `story-writer` 单轮直出调用 `story_commit_turn` 落笔 → 回报 1 行楼层索引 → 导演立刻 `kill` 销毁子智能体，主窗口永远只留 1 行索引（无任何正文残留）。
 3. **UI 与交互打磨（v0.7.3）**：
@@ -87,7 +99,7 @@ TavernInAGY/
 
 ### 2.3 全生态社区预设、正则、MVU、EJS 与侧边栏直聊
 - **真·通用无硬编码 ST 正则与三路渲染（`regex-engine.ts` + `FloorRenderer.tsx` + `sandbox-shim.ts`）**：
-  - 严格遵循 ST 原生顺序：`预设展示正则 → 卡片展示正则 → 通用未知自定义标签兜底 (foldUnknownCustomTags) → 三路分流 (splitFloorSegments)`。
+  - 展示顺序为 `全局展示正则 → 预设展示正则 → 卡片展示正则 → 通用未知自定义标签兜底 (foldUnknownCustomTags) → 三路分流 (splitFloorSegments)`。
   - **不再硬编码任何预设的特定标签或抢跑截胡**：预设自带的选项美化、思维链卡片、以及卡片自带的 `<StatusPlaceHolderImpl/>` 楼层状态栏（`mvu-engine.ts` 已保留占位符供卡片正则消费）全部原汁原味由正则渲染。
   - **未知自定义 XML 标签通用兜底**：正则跑完后，对任何未见过的新预设/卡片自定义标签 `<xxx>...</xxx>`，正文容器词（`content`/`story`/`narrative` 等）自动剥壳、未消费的空自闭合占位符静默隐藏，其余全部自动折叠为原生暖纸 `<details>` 抽屉，绝不裸奔污染正文。
   - **统一 CSP 安全 iframe 沙箱（`sandbox-shim.ts`）**：凡含 `<style>` / `<script>` / `<!DOCTYPE` / `on*=` 的正则输出一律隔离进自适应高度 `<iframe sandbox="allow-scripts" srcDoc>`，彻底杜绝样式串扰与 `new Function` CSP 拦截；内置 `TavernHelper`（含 `replaceVariables`/`insertOrAssignVariables`/`updateVariablesWith`/`getLastMessageId`/`triggerSlash`）、`SillyTavern.getContext()`、轻量 `_`（lodash）与 `toastr`，并支持选项按钮点击直发及 MVU 变量双向回写。
@@ -96,28 +108,42 @@ TavernInAGY/
   - **100% 独立净室重写**，不复制任何第三方社区插件源码，零 AGPL 传染；
   - **EJS（ST-Prompt-Template）**：内置真实 `ejs` 渲染，支持 `<% %>`、`<%- %>`、`@@preprocessing`、`getvar`、`setvar`、`getwi`、`getchar`、`stat_data` 与 `_`；
   - **真·通用 MVU Zod 运行时**：
-    - 后端 [mvu-engine.ts](file:///d:/GeminiWorkX/AAA1/TavernInAGY/src/core/mvu-engine.ts) 支持 `[initvar]` 初始化、开场白内嵌 `<update>` 初始补丁、`<json_?patch>`（RFC 6902 `replace`/`add`/`remove`）与 `_.set`/`_.assign`/`_.unset`/`_.add`，全程强制 `_` 前缀只读保护；
+    - 后端 [mvu-engine.ts](./src/core/mvu-engine.ts) 支持 `[initvar]` 初始化、开场白内嵌 `<update>` 初始补丁、`<json_?patch>`（RFC 6902 `replace`/`add`/`remove`）与 `_.set`/`_.assign`/`_.unset`/`_.add`，全程强制 `_` 前缀只读保护；
     - 前端通过 npm 别名引入正版 **`zod4`（Zod v4）**（与后端 MCP SDK 的 `zod v3` 互不冲突）与正版 **`lodash-es`**，经侧边栏挂载到隔离沙箱 `window.z` 与 `window._`，零外网 CDN 依赖；
-    - 静默后台宿主 [MvuZodRuntimeHost.tsx](file:///d:/GeminiWorkX/AAA1/TavernInAGY/src/ui/MvuZodRuntimeHost.tsx) 自动运行当前激活卡/预设的助手脚本（自动剥离外网 CDN `import 'https://...'` 行并支持顶层 `await`），完整支持 `registerMvuSchema(schema | () => schema)`、`Mvu`（`events`/`getMvuData`/`replaceMvuData`/`setMvuVariable`/`getRecordFromMvuData`）、`getAllVariables()`、`setChatMessages`（含 `swipe_id` 与 `data.stat_data` 写回）及 `eventOn` + `document` `CustomEvent` 双发事件生命周期。
+    - 静默后台宿主 [MvuZodRuntimeHost.tsx](./src/ui/MvuZodRuntimeHost.tsx) 自动运行当前激活卡/预设的助手脚本（自动剥离外网 CDN `import 'https://...'` 行并支持顶层 `await`），完整支持 `registerMvuSchema(schema | () => schema)`、`Mvu`（`events`/`getMvuData`/`replaceMvuData`/`setMvuVariable`/`getRecordFromMvuData`）、`getAllVariables()`、`setChatMessages`（含 `swipe_id` 与 `data.stat_data` 写回）及 `eventOn` + `document` `CustomEvent` 双发事件生命周期。
 - **多开场白、大卡导入与阅读器体验（v0.7.5）**：
-  - **大卡无上限导入**：[png-unpack.ts](file:///d:/GeminiWorkX/AAA1/TavernInAGY/src/ui/png-unpack.ts) 在浏览器本地解包 PNG `tEXt`/`iTXt` 并用 `<canvas>` 压出 `160px` 轻量缩略图，超过 `384 KB` 自动走 `story_app_upload_chunk` 分片上传；`buildBootstrapPayload()` 仅下发激活卡大字段并对旧版超大头像设总预算，杜绝 4 MB IPC 超限；
+  - **大卡本地解包与分片导入**：[png-unpack.ts](./src/ui/png-unpack.ts) 在浏览器本地解包 PNG `tEXt`/`iTXt` 并用 `<canvas>` 压出 `160px` 轻量缩略图，文本超过前端 `384 × 1024` 字符分片阈值时走 `story_app_upload_chunk`；后端 JSON 导入总量上限为 20 MiB。`buildBootstrapPayload()` 只发激活卡完整字段与预算内头像；库中其他封面按页请求；
   - **多开场白与交互跳转**：解析 V2/V3 `alternate_greetings`，`#0` 开场白右下角提供 `‹ 1/N ›` 翻页与点击数字直跳，同时兼容卡片内置 `setChatMessages([{ message_id: 0, swipe_id }])` 与 `/swipes-go N` 跳转；切换开场白时同步应用该开局自带的 MVU `<update>` 初始态并同步到 `SessionStart` 提示词；
   - **外链图床 CSP 放行**：`mcp-server.ts` 在 `resources/read` 的 `contents[0]._meta.ui.csp.resourceDomains` 实时返回过滤后的合法图床域名（自动排除 `https://...` 等占位符），沙箱内置 `<meta name="referrer" content="no-referrer" />`；
   - **编辑与性能**：每层（含 `#0` 开场白与 `#1..#N` 正文）右上角常驻小铅笔编辑按钮；默认仅渲染最近 **10 楼**（可在设置中按 `2~200` 调整），顶部点击按步长懒加载更早楼层；iframe 高度改为按 `body` 实际可见子元素底部计算，折叠动画后零空白残留；侧边栏挂载 `#send_textarea` / `#send_but` 兼容原版选项脚本填入与直发。
 - **宽容单通道交付与实时同步**：
-  - `story_commit_turn` 采用全宽容 Zod Schema（所有可选字段支持 `nullish`、数字/字符串互转、`options` 兼容纯字符串数组、`customFields` 兼容任意值），杜绝因小字段格式微差报错导致模型整篇正文重写；返回精简 `delta: true` 载荷避免膨胀对话轨迹。
+  - `story_commit_turn` 的 Zod Schema 兼容常见可选字段差异（如数字/字符串及纯字符串数组 `options`）；正文交接另有独立的 `turnId` 校验，不能用宽容字段规则放行过期或跨窗提交。成功时返回精简 `delta: true` 载荷。
   - `story-writer.md` 与 `story-director.md` 均明文内联 `story_commit_turn` 精确调用签名，并严格禁止动笔前调用 `story_get_state` / `story_search_lorebook` 或读 schema `.json`，大幅压缩单轮延迟。
-  - 侧边栏发送消息后自动开启 2.5 秒轻量轮询，新楼层落盘后自动同步显示并清除 `pendingSend`，无需手动点「刷新」；`#0` 开场白楼层常驻置顶不消失。
+  - 侧边栏等待正文时按故事修订号轻量轮询（前 3 分钟约每 2.5 秒，随后约每 5 秒）；新楼层落盘后自动同步并清除 `pendingSend`。用户可结束侧栏等待，带提交编号的取消会恢复输入，但不等同于停止宿主生成；`#0` 开场白楼层常驻置顶不消失。
 - **完整资产管理**：
   - 侧边栏支持导入/切换/删除 PNG/JSON 角色卡、社区预设、外部世界书；
   - 支持内联编辑预设条目内容与 Role、独立开关预设正则、展开查看与独立开关角色卡内嵌世界书（`character_book`）每一条词条。
+
+### 2.4 角色库、多玩家人设与按需加载（v0.9.1）
+- **顺序与搜索**：`card-library.ts` 在按导入时间排序的基础上把当前激活卡放到第一位，再按名称/标签与收藏筛选，最后切成每页 20 张。顶部与底部均可翻页或跳页；激活的角色卡符合筛选并升到首位时回第一页，移除末页的最后一张后收敛到有效页。
+- **局部请求与缓存**：`CharacterCardLibrary.tsx` 只渲染当前页，通过 App 网关调用 `story_app_card_avatars`。每次最多请求 20 个 ID，封面字符串合计预算为 1,200,000 字符，超预算旧头像会退回占位。近期缓存最多 200 项、9,600,000 字符；切页/搜索忽略旧响应，手动刷新会清缓存并重试。
+- **收藏独立持久化**：`story_app_card_favorites` 通过本地仓储原子写入 `card-favorites.json`，只保存 ID，不改卡内容、激活状态、周目或会话文件。删除后不再返回该收藏；重新打开角色页会等前一次收藏写入完成再读取。
+- **玩家人设与周目**：「玩家」页共用当前玩家身份，回合快照固定本轮身份，切换人设不改已有楼层。角色、预设与存档切换的状态加载仍走原有 MCP 入口，不能从角色库的搜索或收藏状态推导当前周目。
+
+### 2.5 分层记忆、周期分析与可选 IM（v0.9.0 起）
+- **TableDB**：`table-db-*.ts` 与 `table-db-runner.ts` 提供模板、结构化表行、自动/手动填表、行锁和回滚快照。模板可设为新存档默认；要把模板应用至有数据的当前存档，必须显式选择并二次确认清空范围。
+- **RUBY / QRF**：RUBY 在达到周期条件或用户手动触发时整理档案，QRF 在正文前根据当前剧情与记忆生成规划。配置在「设置」与「记忆」面板，支持子体和外部 OpenAI-compatible API 的执行路径，默认关闭，不应在未启用时对剧情注入或发请求。
+- **双向 IM**：`im-bridge-sidecar.ts` 与 `plugin/sidecars/im-bridge/sidecar.json` 管理 Telegram、飞书、Discord、Matrix 的收发；通道默认关闭。启用前绑定目标，凭据由用户配置并独立保存在插件数据目录，不能回填到公开样本或普通 bootstrap 载荷。
 
 ---
 
 ## 3. 开发、测试与安装命令
 
 ```powershell
-# 运行全部单元测试 + 真实社区预设/双真卡集成测试
+# 后端/core 类型检查（UI 交给 Vite 构建与侧栏冒烟测试）
+npm run typecheck
+
+# 运行单元与集成测试
 npm test
 
 # 编译后端 TypeScript + Vite 单文件 MCP App UI (dist/ui/index.html)
@@ -128,12 +154,15 @@ npm run build:backend
 
 # 安装/更新插件到 C:\Users\<user>\.gemini\config\plugins\tavern-in-agy
 npm run install:plugin
+
+# 从当前分支拉取、同步依赖、构建并更新安装
+npm run update
 ```
 
 > **热更新规则（务必牢记）**：
 > - 改了 `src/agy/mcp-server.ts`：构建安装后 **必须在 Antigravity 的 MCP Servers 设置中点击刷新/重启 `tavern-in-agy`**，否则旧 Node 进程会静默剥离新字段（曾导致 `directorMode` 按钮点不亮）。
 > - 只改了 `src/ui/`：构建安装后重开右侧边栏即可热加载最新 HTML。
-> - 只改了 `src/agy/hook-*.ts` 或 `src/core/`（仅影响 Hook）：构建安装后下次 Hook 触发即刻生效，无需重启 MCP Server。
+> - 只改了 `src/agy/hook-*.ts` 或仅由 Hook 消费的核心模块：构建安装后下次 Hook 触发即刻生效；若核心模块也被 MCP Server 载入，仍需刷新 `tavern-in-agy`。
 > - 改了 `plugin/agents/*.md`：安装后需 **新开对话窗口** 才会加载新 Agent 的 frontmatter（含 `tools:` 白名单）。
 
 ---
@@ -171,7 +200,7 @@ npm run install:plugin
 
 9. **v0.7.5 新增避坑铁律（切勿回退）**：
    - **MCP App CSP 必须挂在 `resources/read` 的 `contents[0]._meta.ui.csp`**，仅挂在 `server.resource()` 注册元数据上会被宿主忽略导致所有外链图床被 `default-src 'none'` 拦截；
-   - **大 PNG 角色卡严禁整图 Base64 单次直传**，必须走 `png-unpack.ts` 本地解包 + 缩略图压缩 + `story_app_upload_chunk` 384 KB 分片上传，且 `callTool` 必须拦截 `res.isError` 杜绝假报成功；
+   - **大 PNG 角色卡严禁整图 Base64 单次直传**，必须走 `png-unpack.ts` 本地解包 + 缩略图压缩；文本超过前端阈值才走 `story_app_upload_chunk`，`callTool` 必须拦截 `res.isError`，不能假报成功；
    - **iframe 折叠缩高不可用 `document.documentElement.scrollHeight`**（它不会小于当前 iframe 视口高度），必须按 `body` 实际可见子元素的 `getBoundingClientRect().bottom` 计算；
    - **`styles.css` 中 `.story-prose` 不得重复硬编码 `font-size` / `line-height`**，必须统一绑定 `--prose-font-size` 与 `--prose-line-height`。
 
@@ -195,7 +224,8 @@ npm run install:plugin
    - **提示词约束（[memory-engine.ts](src/core/memory-engine.ts) + [prompt-assembler.ts](src/core/prompt-assembler.ts)）**：开启总开关后，自动在上下文末尾注入 `[Memory Summary Contract]`，约束模型每轮正文末尾附带约 200 字（可调，支持自定义提示词）的 `<memory_summary>...</memory_summary>` 客观剧情小总结；落盘时自动提取并兼容 `<wave_summary>` / `<summary>` 存入 `StoryTurn.memorySummary`。
    - **精确按楼滑动窗口（[story-log.ts](src/core/story-log.ts)）**：喂给模型时仅保留最新 `recentFullFloors` 楼（默认 10 楼 = 5 轮玩家输入 + 5 轮 AI 正文，支持 6 / 7 / 8 / 10 / 12 等任意奇偶楼数）的完整正文，更早的所有楼层全部替换为 `[Earlier Story Memory]` 逐楼小总结；历史旧楼缺失摘要时自动轻量化摘录降级。
    - **独立「记忆」Tab 与阅读器折叠（[App.tsx](src/ui/App.tsx) + [FloorRenderer.tsx](src/ui/FloorRenderer.tsx)）**：顶部导航单独开设「记忆」栏，提供总开关、实时全量/压缩楼层统计、完整正文窗口配置、摘要字数/显示方式/自定义提示词，以及逐楼记忆时间线（支持手动修改与历史补写）；正文阅读器中默认将 `<memory_summary>` 优雅折叠为小条或隐藏，不干扰沉浸阅读。
-2. **【远期规划】记忆插件进阶演进（Memory Plugin Roadmap · Phase 2–4）**：
+2. **【历史路线图，部分已落地】记忆插件进阶演进（Memory Plugin Roadmap · Phase 2–4）**：
+   - 当前已上线 TableDB 结构化记忆与 RUBY 的外部 OpenAI-compatible API 执行器；下列原路线保留供追溯，不表示每项实验（例如分层摘要森林、独立 Gemini/Ollama 接入）都已实现。
    - **Phase 2 · 分层滚动大总结（Hierarchical / Rolling Summary）**：当早期逐楼小总结累积超过阈值（例如每 10～20 轮）时，支持归并生成章节级/阶段级「大总结」（摘要森林结构），支持手动锁定、编辑与回滚，让百轮超长局也能稳定控制上下文体积。
    - **Phase 3 · 结构化记忆簿（Structured Memory Book）**：按实体维度独立追踪「人物关系变迁」「角色专属认知与秘密（防止角色跨场景全知）」「重要物品/地点状态」「未完伏笔与故事线」，并结合世界书/关键词触发机制按需召回。
    - **Phase 4 · 外部独立 API / 旁路模型总结（External API Summarizer）**：支持配置独立的 OpenAI 兼容 / Gemini / 本地 Ollama 等外部轻量化模型端点，在后台异步为旧楼批量补齐缺失摘要、提炼结构化记忆或生成阶段大总结，完全不占用主对话模型上下文与额度。
@@ -211,4 +241,7 @@ npm run install:plugin
 - `v0.7.4`：单进程 20 KB 分块（500 KB / 18.7 万 token 实测零截断）+ 15 万上下文动态历史预算 + Apache-2.0 协议与净室独立实现声明
 - `v0.7.5`：大卡 PNG 前端解包 + 384 KB 分片上传 + 真·通用 MVU Zod v4 / 完整 `lodash-es` 后台常驻沙箱（`registerMvuSchema` 工厂函数、`Mvu.events` 双发、`getAllVariables`、`setChatMessages`）+ 多开场白翻页/直跳/初始态补丁 + `resources/read` 动态外链图床 CSP + 每层小铅笔编辑 + 10 楼分页懒加载 + 卡片/预设脚本独立开关 + iframe 折叠精准缩高与 `#send_textarea`/`#send_but` 桥接
 - `v0.8.0`：记忆插件基础版（顶部独立「记忆」Tab + 总开关 + 提示词约束每轮 ~200 字 `<memory_summary>` + 精确按楼滑动窗口仅喂最新 N 楼完整正文/更早楼层全给小总结 + 逐楼时间线编辑补写 + 正文折叠展示）与 Phase 2–4 进阶记忆/外部 API 规划
-- `v0.8.1`（当前）：`/rp` & `/rp off` 单窗口零污染隔离 + 导演无回显安全暂存路由与三层同轮防重锁 + 16 项安全加固与 18 项全链路捉虫修复 + ST V2/V3 世界书 `entry.extensions` 递归防雪崩与蓝绿灯按 `position`/`depth`/`order` 精确回填槽位 + YAML `[initvar]` + 通用 `jQuery`/`errorCatched`/`tavern_events` 沙箱与 `#chat .mes .mes_text` 正文美化沙箱 + 65 主流图床/CDN CSP 白名单 + 3 项核心性能优化（最新 10 楼 iframe 上限、`storage.ts` 41x `mtimeMs` 缓存、`liteProseMode` 精简垫片）与 EJS `variables`/`lodash-es`/逐条隔离修复（全量 12 套件 / 63 用例通过）
+- `v0.8.1`：`/rp` & `/rp off` 单窗口零污染隔离 + 导演无回显安全暂存路由与三层同轮防重锁 + 16 项安全加固与 18 项全链路捉虫修复 + ST V2/V3 世界书 `entry.extensions` 递归防雪崩与蓝绿灯按 `position`/`depth`/`order` 精确回填槽位 + YAML `[initvar]` + 通用 `jQuery`/`errorCatched`/`tavern_events` 沙箱与 `#chat .mes .mes_text` 正文美化沙箱 + 65 主流图床/CDN CSP 白名单 + 3 项核心性能优化（最新 10 楼 iframe 上限、`storage.ts` 41x `mtimeMs` 缓存、`liteProseMode` 精简垫片）与 EJS `variables`/`lodash-es`/逐条隔离修复（全量 12 套件 / 63 用例通过）
+- `v0.8.8`–`v0.8.9`：双向 IM 桥接（PR #17）、多玩家人设、分轮提交保护、MCP App 单网关、兼容与安全修复。
+- `v0.9.0`：TableDB、QRF、周期分析（社区 PR #18）、IM MVU 状态展示，纯净默认子体和可选加强子体并存。
+- `v0.9.1`：角色库搜索、按页加载缩略图、激活卡置顶、独立收藏、20 张分页与跳页；补齐构建更新和版本不一致提醒。
