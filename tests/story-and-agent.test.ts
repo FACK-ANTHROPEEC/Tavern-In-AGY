@@ -141,20 +141,101 @@ describe('StoryLogStore (JSONL story log & rollback)', () => {
 });
 
 describe('Built-in story-writer & story-director Custom Agent manifests', () => {
-  it('exists with valid frontmatter and story_commit_turn guidance', () => {
-    const agentPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-writer.md');
-    expect(fs.existsSync(agentPath)).toBe(true);
-    const md = fs.readFileSync(agentPath, 'utf8');
-    expect(md).toContain('name: story-writer');
-    expect(md).not.toContain('- call_mcp_tool');
-    expect(md).toContain('story_commit_turn');
+  const agentsDir = path.resolve(process.cwd(), 'plugin', 'agents');
+  const readAgent = (file: string) => fs.readFileSync(path.join(agentsDir, file), 'utf8');
+  const readFrontmatter = (file: string): string => {
+    const match = /^---\r?\n([\s\S]*?)\r?\n---/.exec(readAgent(file));
+    expect(match, `${file} starts with YAML frontmatter`).not.toBeNull();
+    return match![1];
+  };
+  /** The `tools:` list, in order, up to the first line that is not a list item. */
+  const readTools = (file: string): string[] => {
+    const lines = readFrontmatter(file).split(/\r?\n/);
+    const start = lines.findIndex((line) => /^tools:\s*$/.test(line));
+    if (start < 0) return [];
+    const tools: string[] = [];
+    for (const line of lines.slice(start + 1)) {
+      const item = /^\s*-\s*(\S+)\s*$/.exec(line);
+      if (!item) break;
+      tools.push(item[1]);
+    }
+    return tools;
+  };
 
-    const directorPath = path.resolve(process.cwd(), 'plugin', 'agents', 'story-director.md');
+  it('exists with valid frontmatter and story_commit_turn guidance', () => {
+    const agentPath = path.join(agentsDir, 'story-writer.md');
+    expect(fs.existsSync(agentPath)).toBe(true);
+    const md = readAgent('story-writer.md');
+    expect(md).toContain('name: story-writer');
+    expect(md).toContain('story_commit_turn');
+    // MCP tools reach the subagent through the host's MCP inheritance, not through the allowlist:
+    // listing `call_mcp_tool` in `tools:` fails with `unknown component: tool "call_mcp_tool" not found in registry`.
+    expect(readTools('story-writer.md')).toEqual(['send_message']);
+    expect(readTools('story-writer.md')).not.toContain('call_mcp_tool');
+
+    const directorPath = path.join(agentsDir, 'story-director.md');
     expect(fs.existsSync(directorPath)).toBe(true);
-    const directorMd = fs.readFileSync(directorPath, 'utf8');
+    const directorMd = readAgent('story-director.md');
     expect(directorMd).toContain('name: story-director');
     expect(directorMd).toContain('invoke_subagent');
     expect(directorMd).toContain('manage_subagents');
+  });
+
+  it('pins the same explicit tool set and policy flags on every bundled agent', () => {
+    // Every tool name must be one the host actually exposes: a misspelled name in `tools:` can hang the subagent.
+    const subagents = [
+      'story-writer.md',
+      'story-writer-enhanced.md',
+      'story-analyzer.md',
+      'story-analyzer-enhanced.md',
+      'story-plot-planner.md',
+      'story-plot-planner-enhanced.md',
+    ];
+    for (const file of subagents) {
+      const frontmatter = readFrontmatter(file);
+      expect(frontmatter, file).toContain(`name: ${file.replace(/\.md$/, '')}`);
+      expect(readTools(file).slice().sort(), file).toEqual(['send_message']);
+      // `call_mcp_tool` is not a registry component; listing it breaks the host's agent loading.
+      expect(readTools(file), file).not.toContain('call_mcp_tool');
+      expect(frontmatter, file).toMatch(/^excludeDefaultComponents:\s*true$/m);
+      expect(frontmatter, file).toMatch(/^mainAgent:\s*false$/m);
+      expect(frontmatter, file).toMatch(/^subagent:\s*true$/m);
+      expect(frontmatter, file).toMatch(/^model:\s*inherit$/m);
+      expect(frontmatter, file).toMatch(/^commandExecutionPolicy:\s*off$/m);
+      // No subagent may dispatch further subagents.
+      expect(readTools(file), file).not.toContain('invoke_subagent');
+    }
+
+    const director = readFrontmatter('story-director.md');
+    expect(readTools('story-director.md').slice().sort()).toEqual([
+      'call_mcp_tool', 'invoke_subagent', 'manage_subagents', 'send_message',
+    ]);
+    expect(director).toMatch(/^excludeDefaultComponents:\s*true$/m);
+    expect(director).toMatch(/^mainAgent:\s*true$/m);
+    expect(director).toMatch(/^subagent:\s*false$/m);
+    expect(director).toMatch(/^model:\s*inherit$/m);
+    expect(director).toMatch(/^commandExecutionPolicy:\s*off$/m);
+  });
+
+  it('describes the lease flow in the director, writer and planner manifests', () => {
+    for (const file of ['story-writer.md', 'story-writer-enhanced.md']) {
+      const md = readAgent(file);
+      expect(md, file).toContain('lease wake-up');
+      expect(md, file).toContain('pullTurnContext');
+    }
+    for (const file of ['story-plot-planner.md', 'story-plot-planner-enhanced.md']) {
+      const md = readAgent(file);
+      expect(md, file).toContain('lease wake-up');
+      expect(md, file).toContain('pullAnalyzerJob');
+    }
+    const director = readAgent('story-director.md');
+    expect(director).toContain('Story Director · Turn Router · Reuse');
+    expect(director).toContain('Story Director · Turn Router · Replace');
+    expect(director).toContain('send_message');
+    // Progress notes in the main window: playful copy, no internal ids or type names leaked.
+    expect(director).toContain('Progress notes');
+    expect(director).toContain('喵～');
+    expect(director).toContain('jobId');
   });
 
   it('splits oversized system messages into UTF-8 byte-bounded injectSteps chunks without data loss', () => {

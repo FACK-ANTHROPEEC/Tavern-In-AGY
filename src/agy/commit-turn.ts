@@ -4,10 +4,24 @@ import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
-import type { LiveCharacterState, MvuCommand, StoryTurn, TavernConfig } from '../core/types.js';
+import {
+  appendDirectorReceipt,
+  ensureDirectorState,
+} from '../core/story-director.js';
+import { computeServedFloorsHash } from '../core/writer-lease.js';
+import {
+  resolveDirectorSubagentTypes,
+  resolvePlotPlannerConfig,
+  type LiveCharacterState,
+  type MvuCommand,
+  type StoryTurn,
+  type TavernConfig,
+} from '../core/types.js';
 import { readTurnPersona } from '../core/user-personas.js';
 import { evaluatePostCommitBackgroundWork } from './analyzer-runner.js';
+import { enqueueStoryWork } from './background-api-utils.js';
 import { dispatchImTurnOutput } from './im-dispatcher.js';
+import { emitImProcessStage } from './im-progress.js';
 
 const DEFAULT_SESSION_ID = 'default';
 
@@ -26,6 +40,8 @@ export interface CommitStoryTurnInput {
   activeGoals?: Array<string | number> | null;
   summary?: string | null;
   customFields?: Record<string, unknown> | null;
+  /** One-line receipt for the story director (mcp_tool delivery mode): what this floor advanced. */
+  plotAdvance?: string | null;
   options?: Array<
     | string
     | {
@@ -162,6 +178,34 @@ export async function commitStoryTurn(
 
   // Consume the pending input and its persona only once the floor is on disk.
   clearTurnHandoff(session);
+  // The shared turn counter mirrors the story log: it counts committed floors, so the next turn
+  // to be issued is `turnCount + 1` (same convention as legacy PreInvocation).
+  session.turnCount = storyLog.readTurns(storyKey).length;
+  // Lease bookkeeping: the writer that produced this floor has served one more turn, and the
+  // floors it has seen are now part of its cached context.
+  if (session.writerLease) {
+    session.writerLease.turnsServed = (session.writerLease.turnsServed ?? 0) + 1;
+    session.writerLease.servedFloor = turn.index;
+    session.writerLease.servedFloorsHash = computeServedFloorsHash(
+      storyLog.readTurns(storyKey),
+      turn.index,
+    );
+    session.writerLease.lastUsedAt = Date.now();
+  }
+  // Story director receipt: the writer's one-line report of what this floor advanced.
+  const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';
+  if (plotAdvanceNote) {
+    const existingDirector = storage.getStoryDirectorState(storyKey);
+    if (existingDirector || resolvePlotPlannerConfig(config.plotPlanner).enabled) {
+      storage.saveStoryDirectorState(
+        storyKey,
+        appendDirectorReceipt(ensureDirectorState(existingDirector, turn.index), {
+          floor: turn.index,
+          note: plotAdvanceNote,
+        }),
+      );
+    }
+  }
   session.latestOptions = normalizedOptions;
   session.directorTurnState = 'committed';
   session.directorCommittedAt = Date.now();
@@ -179,6 +223,17 @@ export async function commitStoryTurn(
     storage.saveSession(shared);
   }
 
+  // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
+  const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
+    card: activeCardForMvu,
+    storyKey,
+    turns: storyLog.readTurns(storyKey),
+  });
+  const backgroundPending =
+    analyzerEval.queuedCount > 0 && analyzerEval.tableDbCount + analyzerEval.rubyCount > 0
+      ? { tableDb: analyzerEval.tableDbCount, ruby: analyzerEval.rubyCount }
+      : undefined;
+
   // Non-blocking outbound IM delivery (never delays turn commit or side-pane refresh)
   void dispatchImTurnOutput(storage, {
     turn,
@@ -187,20 +242,20 @@ export async function commitStoryTurn(
     avatarDataUrl: activeCardForMvu?.avatarDataUrl,
     turnSource,
     turnImTarget,
+    ...(backgroundPending ? { backgroundPending } : {}),
   }).catch((err) => {
     console.error('[TavernIM] Outbound dispatch error:', err);
   });
 
-  // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
-  const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
-    card: activeCardForMvu,
-    storyKey,
-    turns: storyLog.readTurns(storyKey),
-  });
-  const analyzerSubagentType =
-    config.directorSubagentType === 'story-writer-enhanced'
-      ? 'story-analyzer-enhanced'
-      : 'story-analyzer';
+  // External-API background work runs on a per-story serial queue: once it drains, flip the IM
+  // progress line from "后台整理中…" to "后台整理已完成（…）". Subagent jobs emit this on their
+  // final story_update_state commit instead.
+  if (analyzerEval.mode === 'external_api' && backgroundPending) {
+    void enqueueStoryWork(storyKey, async () => undefined)
+      .then(() => emitImProcessStage(storage, 'background_done'))
+      .catch(() => undefined);
+  }
+  const { analyzerType: analyzerSubagentType } = resolveDirectorSubagentTypes(config.directorSubagentType);
   const analyzerTypeSuffix =
     analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
   const analyzerNotice =

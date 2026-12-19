@@ -15,6 +15,7 @@ import {
   commitSubagentAnalysisResult,
   evaluatePostCommitBackgroundWork,
   fetchAnalyzerExternalModels,
+  getBackgroundDispatchBudget,
   popAndBuildNextSubagentJob,
   rollbackAnalyzerOutput,
   runManualAnalyzerTasks,
@@ -41,6 +42,16 @@ import {
   sendImTestMessage,
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
+import { enqueueStoryWork } from './background-api-utils.js';
+import { emitImProcessStage, syncImProgressFromTranscript } from './im-progress.js';
+import {
+  appendDirectorReceipt,
+  ensureDirectorState,
+  shiftDirectorStateOnRollback,
+} from '../core/story-director.js';
+import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
+import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
@@ -86,6 +97,8 @@ import {
 } from '../core/prompt-padding.js';
 import {
   createDefaultState,
+  resolveDirectorSubagentTypes,
+  resolveDirectorWriterModel,
   resolveImBridgeConfig,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
@@ -384,6 +397,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
 
   session.state = { ...createDefaultState(), ...lastState };
   session.latestOptions = lastTurn?.options ?? [];
+  session.turnCount = turns.length;
   session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
   clearTurnHandoff(session);
   storage.saveSession(session);
@@ -615,7 +629,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.10.1';
+export const RUNTIME_VERSION = '0.11.0';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -833,6 +847,7 @@ server.registerTool(
       inventory: z.array(z.union([z.string(), z.number()])).nullish(),
       activeGoals: z.array(z.union([z.string(), z.number()])).nullish(),
       summary: z.string().nullish(),
+      plotAdvance: z.string().nullish().describe('One-line receipt for the story director: what did this floor advance or fulfil against the short-term goal?'),
       customFields: z.record(z.unknown()).nullish(),
       options: z
         .array(
@@ -878,16 +893,31 @@ server.registerTool(
   },
 );
 
+/** UTF-8 byte budget per chunk when a task prompt must be split across tool results. */
+const JOB_PROMPT_PART_BYTES = 20000;
+
+/** Appends the part marker a woken planner/analyzer follows to fetch the remaining parts. */
+function formatJobPartText(chunk: string, part: number, total: number): string {
+  if (total <= 1) return chunk;
+  const footer =
+    part < total
+      ? `[Task instructions · Part ${part}/${total} — more parts follow. Fetch the next part now with story_get_state {"pullAnalyzerJob": true, "jobPart": ${part + 1}}; act on the task only after the final part.]`
+      : `[Task instructions · Part ${part}/${total} — final part. The complete task instructions are now in your context; proceed.]`;
+  return `${chunk}\n\n---\n${footer}`;
+}
+
 server.registerTool(
   'story_get_state',
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` to pull a queued background job, or `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning.',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside a woken plot planner / analyzer to pull this turn\'s queued job; a job whose task prompt is longer than one tool result is split into parts — the reply ends with `[Task instructions · Part 1/N …]` and the remaining parts are fetched with `{"pullAnalyzerJob": true, "jobPart": 2}`, 3, …, until the final part. Pass `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning, or `pullTurnContext: true` inside a REUSED `story-writer` to fetch this turn\'s delta (user input, plot guidance, script-injected prompts, newly triggered world info including the card\'s embedded book, promoted lore, recalled chronicle rows, the Author\'s Note and memory contract when they changed, live state and the current turnId).',
     inputSchema: {
       conversationId: z.string().optional(),
       pullAnalyzerJob: z.boolean().optional(),
+      jobPart: z.number().int().min(1).optional().describe('1-based part of a chunked task prompt (see [Task instructions · Part k/N]); omit or 1 to pull a new job'),
       runPlotPlan: z.boolean().optional(),
+      pullTurnContext: z.boolean().optional(),
     },
   },
   async (args, { signal }) => {
@@ -898,16 +928,96 @@ server.registerTool(
         structuredContent: { plotPlan: plotRes },
       };
     }
-    if (args.pullAnalyzerJob) {
-      const popped = popAndBuildNextSubagentJob(storage);
-      if (!popped) {
+    if (args.pullTurnContext) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      const config = storage.getConfig();
+      const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+      const storyKey = card
+        ? resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default')
+        : 'default';
+      const delta = buildTurnDelta({
+        storage,
+        storyKey,
+        seenLorebookKeys: shared.writerLease?.seenLorebookKeys ?? [],
+      });
+      if (!delta) {
         return {
-          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
-          structuredContent: { analyzerJob: null, remainingAfterPop: 0 },
+          content: [{ type: 'text', text: 'No active story turn. Do not write prose; report that the turn is not ready.' }],
+          structuredContent: { turnDelta: null },
         };
       }
+      // Remember what the leased writer has seen, and which turn it pulled, so the commit gate can
+      // verify the writer loaded this turn's delta before it writes.
+      markTurnDeltaDelivered(storage, delta);
       return {
-        content: [{ type: 'text', text: popped.systemMessage }],
+        content: [{ type: 'text', text: delta.text }],
+        structuredContent: { turnDelta: delta },
+      };
+    }
+    if (args.pullAnalyzerJob) {
+      const requestedPart = typeof args.jobPart === 'number' && Number.isFinite(args.jobPart)
+        ? Math.max(1, Math.floor(args.jobPart))
+        : 1;
+      if (requestedPart > 1) {
+        // Continuation of a chunked task prompt: serve the next part of the active job.
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        const parts = shared.activeAnalyzerJobParts ?? [];
+        const active = shared.activeAnalyzerJob;
+        const budget = getBackgroundDispatchBudget(storage);
+        if (!active || parts.length === 0 || requestedPart > parts.length) {
+          const text = active && parts.length > 0
+            ? `No part ${requestedPart} for the current task (it has ${parts.length} part(s)).`
+            : 'No chunked task is in progress. Call story_get_state with {"pullAnalyzerJob": true} (no jobPart) to pull a job.';
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: {
+              analyzerJob: null,
+              jobPart: requestedPart,
+              jobParts: parts.length,
+              dispatchBudget: budget,
+            },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: formatJobPartText(parts[requestedPart - 1], requestedPart, parts.length) }],
+          structuredContent: {
+            analyzerJob: {
+              jobId: active.jobId,
+              taskKey: active.taskKey,
+              displayName: active.displayName,
+            },
+            jobPart: requestedPart,
+            jobParts: parts.length,
+            dispatchBudget: budget,
+          },
+        };
+      }
+      const popped = popAndBuildNextSubagentJob(storage);
+      if (!popped) {
+        // Read the budget after the pop: every other "nothing to hand out" path drains the queue,
+        // so a non-empty queue here means the per-turn cap stopped it. [BUDGET_EXHAUSTED] tells the
+        // director to stop instead of dispatching again.
+        const budget = getBackgroundDispatchBudget(storage);
+        const text = budget.exhausted && budget.queued > 0
+          ? `This turn's background dispatch budget is spent (${budget.used}/${budget.limit}); ${budget.queued} job(s) stay queued for the next turn. [REMAINING:${budget.queued}] [BUDGET_EXHAUSTED]`
+          : 'No pending background archive analysis job in queue. [REMAINING:0]';
+        return {
+          content: [{ type: 'text', text }],
+          structuredContent: {
+            analyzerJob: null,
+            remainingAfterPop: budget.exhausted ? budget.queued : 0,
+            dispatchBudget: budget,
+          },
+        };
+      }
+      // A reused planner's task prompt can run past one tool result (the host spills oversized tool
+      // outputs): split it like a SessionStart injection and serve the parts one call at a time.
+      const parts = splitIntoInjectChunks(popped.systemMessage, JOB_PROMPT_PART_BYTES);
+      const jobSession = storage.getSession(DEFAULT_SESSION_ID);
+      jobSession.activeAnalyzerJobParts = parts.length > 1 ? parts : undefined;
+      storage.saveSession(jobSession);
+      return {
+        content: [{ type: 'text', text: formatJobPartText(parts[0] ?? popped.systemMessage, 1, parts.length) }],
         structuredContent: {
           analyzerJob: {
             jobId: popped.job.jobId,
@@ -915,6 +1025,9 @@ server.registerTool(
             displayName: popped.job.displayName,
             remainingAfterPop: popped.remainingAfterPop,
           },
+          jobPart: 1,
+          jobParts: parts.length,
+          dispatchBudget: getBackgroundDispatchBudget(storage),
         },
       };
     }
@@ -965,8 +1078,46 @@ server.registerTool(
   },
   async (args) => {
     if (args.analysisCommit) {
+      // A plot task carries the incremental state of the prompt it was built from; the job is
+      // cleared on commit, so keep it for the lease bookkeeping below.
+      const activeJobBeforeCommit = storage.getSession(DEFAULT_SESSION_ID).activeAnalyzerJob;
       const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
       const isPlotCommit = committed.jobKind === 'plot_plan';
+      // The job is over: drop any chunked task parts kept for jobPart continuations.
+      const afterCommit = storage.getSession(DEFAULT_SESSION_ID);
+      if (afterCommit.activeAnalyzerJobParts) {
+        afterCommit.activeAnalyzerJobParts = undefined;
+        storage.saveSession(afterCommit);
+      }
+      // Lease bookkeeping for the plot planner: a committed plan is one served turn, exactly like a
+      // committed floor is for the writer. Without this bump the planner's turn threshold never fires.
+      if (isPlotCommit && committed.ok) {
+        const leaseSession = storage.getSession(DEFAULT_SESSION_ID);
+        if (leaseSession.plannerLease) {
+          leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
+          leaseSession.plannerLease.lastUsedAt = Date.now();
+          const ctx = activeJobBeforeCommit?.plannerContext;
+          if (ctx) {
+            // So the next task for this planner only carries what changed since this one.
+            leaseSession.plannerLease.seenLorebookKeys = ctx.seenEntries;
+            leaseSession.plannerLease.plannerPromptDigests = ctx.digests;
+            leaseSession.plannerLease.servedFloor = ctx.lastTurnIndex;
+          }
+          storage.saveSession(leaseSession);
+        }
+      }
+      // IM process output: the last queued background job for this turn just committed → finish
+      // the "后台整理中…" progress line (no-op when no progress line is in flight).
+      if (!isPlotCommit && committed.ok && committed.remainingCount === 0) {
+        void emitImProcessStage(storage, 'background_done').catch(() => undefined);
+      }
+      // The queue stops handing out jobs at the per-turn cap; flag that here too so the analyzer's
+      // 1-line reply carries it and the director does not dispatch once more. `queued` already
+      // excludes pre-generation plot plans, which never count against the budget.
+      const budget = getBackgroundDispatchBudget(storage);
+      const budgetTag = !isPlotCommit && budget.exhausted && budget.queued > 0
+        ? ' [BUDGET_EXHAUSTED]'
+        : '';
       return {
         content: [
           {
@@ -974,13 +1125,15 @@ server.registerTool(
             text: isPlotCommit
               ? committed.ok
                 ? `Plot plan saved: ${committed.displayName ?? 'QRF'} [PLOT_READY]`
-                : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
+                : committed.retryable
+                  ? `Plot plan failed: ${committed.reason ?? 'unknown error'}. Fix the problem (one valid <director>...</director> block with 本轮推进; a stalled 短期目标 must be rewritten, not repeated) and submit the same jobId again; do not reply [PLOT_READY] until it is saved.`
+                  : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
               : committed.ok
-                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]`
-                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]`,
+                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]${budgetTag}`
+                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]${budgetTag}`,
           },
         ],
-        structuredContent: { analysisCommit: committed },
+        structuredContent: { analysisCommit: committed, dispatchBudget: budget },
         ...(committed.ok ? {} : { isError: true }),
       };
     }
@@ -2942,6 +3095,11 @@ registerAppAction(
       directorMode: z.boolean().optional(),
       directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
       writerCommitMode: z.enum(['mcp_tool', 'plain_text_stop_hook']).optional(),
+      writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
+      plannerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
@@ -2959,7 +3117,6 @@ registerAppAction(
           summaryLengthHint: z.number().int().min(50).max(800).optional(),
           customPrompt: z.string().optional(),
           summaryDisplayMode: z.enum(['fold', 'hide']).optional(),
-          longTermMode: z.enum(['light_summary', 'table_db_takeover', 'hybrid_both']).optional(),
         })
         .optional(),
       sensitiveWordFilter: z
@@ -3005,6 +3162,9 @@ registerAppAction(
         ...patch.promptPadding,
       });
     }
+    if (patch.writerModel !== undefined) {
+      mergedPatch.writerModel = resolveDirectorWriterModel(patch.writerModel);
+    }
     const next = storage.saveConfig(mergedPatch);
     if ((patch.enabled === false && prev.enabled) ||
         (patch.directorMode !== undefined && patch.directorMode !== prev.directorMode)) {
@@ -3015,6 +3175,8 @@ registerAppAction(
     if (patch.directorMode === false) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
       shared.pendingPlotPlan = undefined;
+      // Director Mode off: the leased writer and planner must not survive into another mode.
+      clearAllLeases(shared);
       if (shared.pendingAnalyzerQueue) {
         const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
         shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
@@ -3705,6 +3867,11 @@ registerAppAction(
       ...(userMessage?.trim() ? { userMessage: userMessage.trim() } : {}),
       statData: session.statData,
     });
+    session.turnCount = storyLog.readTurns(storyKey).length;
+    // The leased writer never saw this floor and the delta carries no floors, so its cached story
+    // is stale: retire it; the next turn starts a fresh writer whose bundle resumes the log.
+    if (session.writerLease) session.writerLease = undefined;
+    storage.saveSession(session);
     return {
       content: [{ type: 'text', text: `appended turn #${turn.index}` }],
       structuredContent: buildBootstrapPayload(),
@@ -3725,7 +3892,16 @@ registerAppAction(
   },
   async ({ turnId, memorySummary }) => {
     const config = storage.getConfig();
-    storyLog.editTurnSummary(getActiveStoryKey(config), turnId, memorySummary);
+    const storyKey = getActiveStoryKey(config);
+    storyLog.editTurnSummary(storyKey, turnId, memorySummary);
+    // Editing a floor the leased writer already served is caught by the served-floors hash at the
+    // next PreInvocation; a floor beyond it was never in the writer's context at all, so retire it.
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const edited = storyLog.readTurns(storyKey).find((t) => t.turnId === turnId);
+    if (session.writerLease && edited && edited.index > (session.writerLease.servedFloor ?? 0)) {
+      session.writerLease = undefined;
+      storage.saveSession(session);
+    }
     return {
       content: [{ type: 'text', text: 'turn memory summary updated' }],
       structuredContent: buildBootstrapPayload(),
@@ -3748,8 +3924,19 @@ registerAppAction(
   async ({ turnId, inclusive }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
+    const beforeRollback = storyLog.readTurns(storyKey);
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
     const remainingAfterRollback = storyLog.readTurns(storyKey);
+    // Story director schedule/goal floors follow the surviving indexes (RUBY floorShift rule).
+    const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
+    const deletedOldIndexes = beforeRollback.filter((t) => !survivingIds.has(t.turnId)).map((t) => t.index);
+    const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
+    if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
+      storage.saveStoryDirectorState(
+        storyKey,
+        shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
+      );
+    }
     const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
     syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
@@ -3768,6 +3955,7 @@ registerAppAction(
     shared.pendingDirectorScriptPrompts = undefined;
     shared.pendingAnalyzerQueue = undefined;
     shared.activeAnalyzerJob = undefined;
+    shared.analyzerDispatchCount = 0;
     storage.saveSession(shared);
 
     return {
@@ -3886,9 +4074,22 @@ registerAppAction(
     session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
     session.stagedScriptPromptsAt = cleanedPrompts.length > 0 ? now : undefined;
     storage.saveSession(session);
+    // The side pane only holds the latest 200 turns, so it cannot number the next floor on its own.
+    // Count the whole log here so its trigger signal matches the index the next commit will get.
+    const nextTurnIndex = promptsOnly ? undefined : storyLog.readTurns(getActiveStoryKey(storage.getConfig())).length + 1;
+    // IM process output (relay / sidebar path): post the quiet "正在构思…" placeholder for this floor.
+    if (!promptsOnly && source === 'im' && imTarget) {
+      void emitImProcessStage(storage, 'started', { target: imTarget, ...(nextTurnIndex ? { floor: nextTurnIndex } : {}) }).catch(
+        () => undefined,
+      );
+    }
     return {
       content: [{ type: 'text', text: 'staged' }],
-      structuredContent: { ok: true, promptCount: cleanedPrompts.length },
+      structuredContent: {
+        ok: true,
+        promptCount: cleanedPrompts.length,
+        ...(nextTurnIndex !== undefined ? { nextTurnIndex } : {}),
+      },
     };
   },
 );
@@ -3967,6 +4168,7 @@ registerAppAction(
         inboundEnabled: z.boolean().optional(),
         outboundEnabled: z.boolean().optional(),
         onlyReplyToImTurns: z.boolean().optional(),
+        processOutput: z.boolean().optional(),
         outputFormat: z.object({
           mode: z.enum(['clean', 'raw', 'summary']).optional(),
           includeThinking: z.boolean().optional(),
@@ -4117,6 +4319,8 @@ registerAppAction(
       relayHeartbeatAt: Date.now(),
     }));
     imRelayManager.syncNow();
+    // Mirror the story-director's latest playful progress note onto the IM progress line (relay poll tick).
+    await syncImProgressFromTranscript(storage).catch(() => undefined);
     const status = buildSanitizedImBridgeStatus(storage);
     const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
@@ -4365,15 +4569,18 @@ registerAppAction(
 registerAppAction(
   'story_app_get_table_db_status',
   {
-    title: 'Get Structured Memory Database & QRF Plot Planner Status',
-    description: 'Read structured memory database tables, locks, snapshots, logs, and QRF plot planner configuration.',
+    title: 'Get Structured Memory Database, Story Director & Periodic Analyzer Status',
+    description: 'Read structured memory database tables, locks, snapshots, logs, story director configuration, and periodic analyzer status.',
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
   async () => {
     return {
       content: [{ type: 'text', text: 'table db status loaded' }],
-      structuredContent: { tableDbStatus: getTableDatabaseStatusSnapshot(storage) },
+      structuredContent: {
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
     };
   },
 );
@@ -4381,8 +4588,8 @@ registerAppAction(
 registerAppAction(
   'story_app_update_table_db_config',
   {
-    title: 'Update Structured Memory Database & QRF Plot Planner Config',
-    description: 'Persist TableDB settings, QRF Plot Planner settings, or optional directorMode linkage.',
+    title: 'Update Structured Memory Database & Story Director Config',
+    description: 'Persist TableDB settings, story director (剧情导演) settings, or optional directorMode linkage.',
     inputSchema: {
       tableDatabase: z
         .object({
@@ -4404,7 +4611,14 @@ registerAppAction(
           includeTableDbContext: z.boolean().optional(),
           enableChronicleRecall: z.boolean().optional(),
           customPrompt: z.string().optional(),
+          subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
           externalModelOverride: z.string().optional(),
+          interval: z.number().int().min(1).max(200).optional(),
+          adaptive: z.boolean().optional(),
+          maxInterval: z.number().int().min(2).max(60).optional(),
+          retryLimit: z.number().int().min(0).max(5).optional(),
+          minSpacing: z.number().int().min(0).max(60).optional(),
+          stallFloors: z.number().int().min(0).max(200).optional(),
         })
         .optional(),
       enableDirectorMode: z.boolean().optional(),

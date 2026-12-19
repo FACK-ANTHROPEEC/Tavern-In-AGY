@@ -6,29 +6,29 @@ import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-asse
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import {
-  mergeChatAnalysisLorebooks,
-  resolveActiveOpeningGreeting,
-} from '../core/analyzer-engine.js';
-import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
-import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
+import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
   getFreshAnalyzerQueueInfo,
   isAnalyzerSubagentPromptText,
   popAndBuildNextSubagentJob,
 } from './analyzer-runner.js';
 import {
+  buildPromotedLorebook,
   consumePendingPlotPlan,
   isPlotPlannerEffectivelyEnabled,
   loadActiveTableDbLorebook,
 } from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
+import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken } from '../core/writer-lease.js';
+import { formatDirectorLedgerText } from '../core/story-director.js';
 import {
   resolvePeriodicAnalyzerConfig,
+  resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
   type ScriptInjectedPrompt,
 } from '../core/types.js';
+import { LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -141,11 +141,41 @@ export function handleSessionStart(
         analyzerQueueInfo.newestCreatedAt >= (shared.pendingDirectorInputAt ?? 0));
 
     if (analyzerQueueIsNewerOrSole) {
-      const analyzerJob = popAndBuildNextSubagentJob(storage);
+      // A subagent that already ran a job must never pop a second one when SessionStart re-fires.
+      if (session.isAnalyzerSubagent) return {};
+      const analyzerJob = popAndBuildNextSubagentJob(storage, { conversationId: convId });
       if (analyzerJob) {
         session.isAnalyzerSubagent = true;
         session.isWriterSubagent = true;
         storage.saveSession(session);
+        // The plot planner is leased: it keeps its context across turns and is retired by the lease
+        // policy. The background archive analyzer stays disposable and is never leased.
+        if (analyzerJob.job.kind === 'plot_plan') {
+          const leaseSession = storage.getSession('default');
+          const leaseStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
+          leaseSession.plannerLease = {
+            role: 'planner',
+            conversationId: convId,
+            rootConversationId: payload.rootConversationId,
+            turnsServed: 0,
+            contextTokens: 0,
+            storyKey: leaseStoryKey,
+            contextSignature: computeLeaseSignature({
+              storyKey: leaseStoryKey,
+              cardId: card.id,
+              personaKey: `${config.userName}|${config.userPersona}`,
+              presetId: config.activePresetId ?? '',
+              contextEpoch: leaseSession.storyContextEpoch ?? 0,
+              extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+              contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
+            }),
+            servedFloorsHash: computeServedFloorsHash([], 0),
+            servedFloor: 0,
+            spawnedAt: Date.now(),
+            lastUsedAt: Date.now(),
+          };
+          storage.saveSession(leaseSession);
+        }
         const analyzerChunks = splitIntoInjectChunks(analyzerJob.systemMessage, 20480);
         if (analyzerChunks.length > 0) {
           return {
@@ -202,7 +232,10 @@ export function handleSessionStart(
         session.stopHookTurnId = turnId;
         session.stopHookCommittedTurnId = undefined;
       }
-      if (turnId && rootId && rootId === originId && convId !== rootId && hasMarker) {
+      // The live host delivers the dispatch prompt as a `[Message]` system note rather than as the
+      // hook's `lastUserInput`, so the root metadata — this child was spawned from the director
+      // window for the turn being handed off — is what binds it, not the marker text.
+      if (turnId && rootId && rootId === originId && convId !== rootId) {
         session.writerTurnBinding = { turnId, rootConversationId: rootId };
         hostBoundWriter = true;
       }
@@ -260,27 +293,11 @@ export function handleSessionStart(
   const pendingPlotPlan = plotPlannerActive
     ? consumePendingPlotPlan(storage, storyKeyForAnalysis)
     : null;
-  const tableDbState = tableDbEnabled
-    ? storage.getStoryTableDatabase(storyKeyForAnalysis)
-    : null;
   const tableDbLorebook = tableDbEnabled
     ? loadActiveTableDbLorebook(storage, storyKeyForAnalysis, {
         recalledCodes: pendingPlotPlan?.recalledCodes,
       })
     : null;
-  const memCfg = resolveMemoryPluginConfig(config.memoryPlugin);
-  const tableDbTakeoverActive = Boolean(
-    memCfg.enabled &&
-      memCfg.longTermMode === 'table_db_takeover' &&
-      tableDbEnabled &&
-      tableDbLorebook,
-  );
-  const tableDbCoveredOrdinal = tableDbTakeoverActive
-    ? getEffectiveDbBoundaryOrdinal(tableDbState)
-    : 0;
-  const hasOpeningGreeting = Boolean(
-    resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKeyForAnalysis] ?? 0),
-  );
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
   let resumedStoryBlock = '';
@@ -297,7 +314,10 @@ export function handleSessionStart(
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
     }
-    for (const t of pendingFork.turns.slice(-6)) {
+    // The session's counter tracks the floors committed so far, so the bundle's turn-scoped
+    // bookkeeping (scan turn, post-history / cooldown marks) uses the real turn number.
+    session.turnCount = pendingFork.turns.length;
+    for (const t of pendingFork.turns.slice(-LORE_SCAN_RECENT_TURNS)) {
       if (t.userMessage) recentTurnTexts.push(t.userMessage);
       if (t.narrative) recentTurnTexts.push(t.narrative);
     }
@@ -308,16 +328,14 @@ export function handleSessionStart(
       {
         maxContextTokens: 150_000,
         memoryPlugin: config.memoryPlugin,
-        tableDbTakeoverActive,
-        tableDbCoveredOrdinal,
-        hasOpeningGreeting,
       },
       activeRegexScripts,
     );
   } else {
     const existingTurns = storyLog.readTurns(storyKeyForAnalysis);
+    session.turnCount = existingTurns.length;
     if (existingTurns.length > 0) {
-      for (const t of existingTurns.slice(-6)) {
+      for (const t of existingTurns.slice(-LORE_SCAN_RECENT_TURNS)) {
         if (t.userMessage) recentTurnTexts.push(t.userMessage);
         if (t.narrative) recentTurnTexts.push(t.narrative);
       }
@@ -328,9 +346,6 @@ export function handleSessionStart(
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
-          tableDbTakeoverActive,
-          tableDbCoveredOrdinal,
-          hasOpeningGreeting,
         },
         activeRegexScripts,
       );
@@ -346,13 +361,25 @@ export function handleSessionStart(
   const mergedBooks = chatAnalysisLorebook
     ? mergeChatAnalysisLorebooks(card.embeddedLorebook, lorebooks, chatAnalysisLorebook)
     : { embeddedLorebook: card.embeddedLorebook, lorebooks };
-  const effectiveLorebooks = tableDbLorebook
-    ? [...mergedBooks.lorebooks, tableDbLorebook]
-    : mergedBooks.lorebooks;
   const effectiveCard =
     mergedBooks.embeddedLorebook !== card.embeddedLorebook
       ? { ...card, embeddedLorebook: mergedBooks.embeddedLorebook }
       : card;
+  // Entries the plot planner named in <lore>: injected in full for this turn's writer only.
+  // The same keyword scan the bundle is about to run decides which of them are not already in play.
+  const promotedLorebook =
+    pendingPlotPlan?.promotedLore && pendingPlotPlan.promotedLore.length > 0
+      ? buildPromotedLorebook({
+          card: effectiveCard,
+          lorebooks: mergedBooks.lorebooks,
+          promoted: pendingPlotPlan.promotedLore,
+          scanMessages: recentTurnTexts,
+        })
+      : null;
+  const effectiveLorebooks = [tableDbLorebook, promotedLorebook].reduce<Lorebook[]>(
+    (books, extra) => (extra ? [...books, extra] : books),
+    mergedBooks.lorebooks,
+  );
 
   const bundle = assembleSessionStart({
     config,
@@ -365,7 +392,7 @@ export function handleSessionStart(
     currentUserInput: pendingDirectorInput || undefined,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
-    tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
+    directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),
   });
 
   session.variables = bundle.variables;
@@ -375,6 +402,50 @@ export function handleSessionStart(
   session.sessionStartContextEpoch = shared.storyContextEpoch;
   session.sessionStartPresetId = preset?.id ?? '';
   session.sessionStartPersonaSignature = activePersonaSignature(config);
+  // Register the lease of this freshly spawned writer: the subagent stays alive across the coming
+  // turns and is only retired by the lease policy (turn count / context size / context change).
+  if (hostBoundWriter && turnId && payload.rootConversationId) {
+    // Re-read the shared session: the plot plan was consumed after `shared` was loaded, so writing
+    // the stale object back would resurrect it.
+    const leaseSession = storage.getSession('default');
+    const leaseStoryKey = session.sessionStartStoryKey;
+    const existingTurns = storyLog.readTurns(leaseStoryKey);
+    const servedFloor = existingTurns.length > 0 ? existingTurns[existingTurns.length - 1].index : 0;
+    // Remember the constant entries of the dynamic memory books (TableDB / analyzer archive) the
+    // bundle just carried, so the reused writer's delta re-sends them only when the data changes.
+    const dynamicConstKeys: string[] = [];
+    for (const book of [tableDbLorebook, chatAnalysisLorebook]) {
+      if (!book) continue;
+      for (const entry of book.entries) {
+        if (!entry.enabled || !entry.constant || !entry.content.trim()) continue;
+        dynamicConstKeys.push(constantEntryToken(book.id, entry));
+      }
+    }
+    leaseSession.writerLease = {
+      role: 'writer',
+      conversationId: convId,
+      rootConversationId: payload.rootConversationId,
+      turnsServed: 0,
+      contextTokens: 0,
+      storyKey: leaseStoryKey,
+      contextSignature: computeLeaseSignature({
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: preset?.id ?? '',
+        contextEpoch: leaseSession.storyContextEpoch ?? 0,
+        extra: config.writerModel ?? '',
+        contentKey: computeLeaseContentKey({ card, preset, lorebooks }),
+      }),
+      servedFloorsHash: computeServedFloorsHash(existingTurns, servedFloor),
+      seenLorebookKeys: [...bundle.triggeredLorebookKeys, ...dynamicConstKeys],
+      staticPromptDigest: computeStaticPromptDigest(config),
+      servedFloor,
+      spawnedAt: Date.now(),
+      lastUsedAt: Date.now(),
+    };
+    storage.saveSession(leaseSession);
+  }
   if (config.enablePostHistoryInjection) {
     session.lastPostHistoryTurn = session.turnCount + 1;
   }

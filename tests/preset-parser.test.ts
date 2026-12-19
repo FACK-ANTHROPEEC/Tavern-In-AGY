@@ -312,7 +312,7 @@ describe('preset-parser', () => {
       'PRESET_D0_SYS_50',
       'RELATIVE_PHI_TAIL',
       'RELATIVE_PREFILL_TAIL',
-      '[Story Panel Delivery]',
+      '把本轮完整输出一次性写入',
     ];
 
     let prevIdx = -1;

@@ -12,12 +12,12 @@ import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { resolveRegexScripts } from '../core/regex-engine.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
-import { mergeChatAnalysisLorebooks, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
-import { resolveMemoryPluginConfig } from '../core/memory-engine.js';
-import { getEffectiveDbBoundaryOrdinal } from '../core/table-db-engine.js';
+import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
   resolveDirectorSubagentTypes,
+  resolveDirectorWriterModel,
   resolvePeriodicAnalyzerConfig,
+  resolvePlotPlannerConfig,
   resolveTableDatabaseConfig,
   type Lorebook,
 } from '../core/types.js';
@@ -36,10 +36,23 @@ import {
   isAnalyzerStopCommand,
   isAnalyzerSubagentPromptText,
   isAnalyzerTriggerPlaceholder,
+  PLOT_PROMPT_MARKER,
   popAndBuildNextSubagentJob,
 } from './analyzer-runner.js';
-import { extractWaveOptions, readLastUserInputStamp, readRecentTranscriptTexts } from './transcript-reader.js';
+import { extractWaveOptions, hasConversationTranscriptLayout, measureConversationContextTokens, readLastUserInputStamp, readRecentTranscriptTexts, resolveConversationTranscriptPath } from './transcript-reader.js';
+import {
+  clearAllLeases,
+  computeLeaseContentKey,
+  computeLeaseSignature,
+  computeServedFloorsHash,
+  evaluateLease,
+  formatLeaseRetire,
+  formatLeaseWakeUp,
+  resolveLeasePolicy,
+} from '../core/writer-lease.js';
 import type { HookOutput } from './hook-session-start.js';
+import { ensureDirectorState, isDirectorDue } from '../core/story-director.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
@@ -57,6 +70,14 @@ async function readStdin(): Promise<string> {
 }
 
 const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
+
+/**
+ * Rides on every dispatch marker: the interim notes the director writes in the main window are
+ * read by the player. The director's own definition says the same; this keeps the rule in force
+ * even in a window opened before that definition was installed.
+ */
+const PROGRESS_NOTE_HINT =
+  ' If you post a progress note in the main window while waiting, write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
@@ -88,6 +109,9 @@ export function handlePreInvocation(
       if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
         if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
         clearTurnHandoff(sharedOnUnbind);
+        // Leaving RP mode retires every leased subagent: its cached context must not survive the
+        // window it was opened for.
+        clearAllLeases(sharedOnUnbind);
         storage.saveSession(sharedOnUnbind);
       }
     } else {
@@ -149,6 +173,37 @@ export function handlePreInvocation(
     // lose the "already applied" marker and re-apply the last turn's MVU blocks.
     if (shared.lastCommittedMvuSignature) {
       session.lastCommittedMvuSignature = shared.lastCommittedMvuSignature;
+    }
+  }
+
+  // ---- Leased subagent woken by the director -------------------------------------------------
+  // This turn's material (the planner's task prompt, the writer's delta) rides on the hook
+  // injection channel — the same chunked path a fresh subagent's SessionStart uses. Handing it over
+  // as a tool result instead can exceed the host's inline tool-output limit, which spills the text
+  // to a file the subagent has no tool to read. The `story_get_state` pulls stay as a fallback.
+  const wakeMatch = /\[Tavern RP lease wake-up: ([0-9a-f-]{36})\]/.exec(lastUserInput);
+  if (config.directorMode && wakeMatch && wakeMatch[1] === shared.lastIssuedCommitId) {
+    const inject = (text: string): HookOutput => {
+      const chunks = splitIntoInjectChunks(text, 20480);
+      if (chunks.length === 0) return {};
+      return { injectSteps: chunks.map((chunk) => ({ systemMessage: { systemMessage: chunk } })) };
+    };
+    if (shared.plannerLease?.conversationId === convId) {
+      // Pops this turn's plot job (the director enqueued it at the front of the queue); once the
+      // queue is empty — later model calls of the same turn — nothing is injected again.
+      const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
+      return rescued ? inject(rescued.systemMessage) : {};
+    }
+    if (shared.writerLease?.conversationId === convId) {
+      if (shared.lastDeltaPullTurnId === wakeMatch[1]) return {};
+      const delta = buildTurnDelta({
+        storage,
+        storyKey: resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default'),
+        seenLorebookKeys: shared.writerLease.seenLorebookKeys ?? [],
+      });
+      if (!delta) return {};
+      markTurnDeltaDelivered(storage, delta);
+      return inject(delta.text);
     }
   }
 
@@ -327,6 +382,8 @@ export function handlePreInvocation(
         // Clear any stale writer input so story-analyzer is never hijacked
         shared.pendingDirectorInput = undefined;
         shared.pendingDirectorInputAt = undefined;
+        // A manual trigger starts a fresh batch, so it starts with a fresh dispatch budget.
+        shared.analyzerDispatchCount = 0;
         storage.saveSession(shared);
 
         const analyzerModel = analyzerCfg.subagentModel;
@@ -339,7 +396,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 (max 6 tasks), then reply with a concise 1-line summary.`,
+                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then reply with a concise 1-line summary.`,
               },
             },
           ],
@@ -402,7 +459,12 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       shared.activeRpConversationId = convId;
     }
-    const turnId = beginTurnHandoff(shared, config, resolveStoryKey(card.id, config.activeChatSlots?.[card.id]), shared.pendingDirectorInput);
+    const directorStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
+    const turnId = beginTurnHandoff(shared, config, directorStoryKey, shared.pendingDirectorInput);
+    // Keep the shared turn counter anchored to the story log (committed floors), so the turn being
+    // issued is `turnCount + 1`: the same meaning legacy PreInvocation gives it. Derived from the log
+    // rather than incremented, so a failed or retried dispatch never inflates the count.
+    shared.turnCount = new StoryLogStore(storage.rootDir).readTurns(directorStoryKey).length;
     shared.directorOriginConversationId = convId;
     shared.activeSubmissionId = hasFreshStagedInput ? submissionId : undefined;
     shared.directorTurnState = 'dispatched';
@@ -414,13 +476,152 @@ export function handlePreInvocation(
     if (convId !== 'default') {
       storage.saveSession(session);
     }
-    const { writerType, analyzerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+    const { writerType, analyzerType, plannerType } = resolveDirectorSubagentTypes(config.directorSubagentType);
+    // `self` is a clone of the calling agent and its model is not known to be overridable per call,
+    // so the tier is only passed for the plugin writer types.
+    const writerModel = writerType === 'self' ? undefined : resolveDirectorWriterModel(config.writerModel);
+    const writerModelArg = writerModel ? `, Model="${writerModel}"` : '';
+    const plotModel = resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit';
     const writerDispatchPrompt = formatWriterDispatch(turnId, config.writerCommitMode ?? 'plain_text_stop_hook');
+
+    // ---- Writer lease ---------------------------------------------------------------------
+    // The writer subagent is NOT killed after every turn. It keeps its context and serves the next
+    // turns until the lease policy retires it (turn count / context size), or until the story
+    // context it was opened with changes (card, slot, persona, preset, edited or rolled back floor).
+    const leaseStoryKey = resolveStoryKey(card.id, config.activeChatSlots?.[card.id]);
+    // Content fingerprint of the story material: editing the card, the preset or a lorebook (or
+    // changing the active lorebook set) retires the lease instead of leaving the writer on old text.
+    const leasePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+    const leaseLorebooks = (config.activeLorebookIds ?? [])
+      .map((id) => storage.getLorebook(id))
+      .filter((b): b is Lorebook => b !== null);
+    const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
+    const existingLease = shared.writerLease;
+    const measuredContextTokens = existingLease
+      ? measureConversationContextTokens(existingLease.conversationId)
+      : 0;
+    // A subagent that already served a turn but has no transcript on disk was closed by the host:
+    // it cannot be woken up again, so the lease is retired instead of reused. Only trusted when the
+    // host transcript layout is actually present; otherwise fall back to the turn budget.
+    const transcriptLayoutKnown = hasConversationTranscriptLayout();
+    const isConversationAlive = (lease: { turnsServed: number; conversationId: string }): boolean =>
+      lease.turnsServed === 0 ||
+      !transcriptLayoutKnown ||
+      Boolean(resolveConversationTranscriptPath(lease.conversationId));
+    const leaseVerdict = evaluateLease({
+      lease: existingLease,
+      policy: resolveLeasePolicy(config, 'writer'),
+      storyKey: leaseStoryKey,
+      contextSignature: computeLeaseSignature({
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: config.activePresetId ?? '',
+        contextEpoch: shared.storyContextEpoch ?? 0,
+        extra: config.writerModel ?? '',
+        contentKey: leaseContentKey,
+      }),
+      servedFloorsHash: computeServedFloorsHash(
+        new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey),
+        existingLease?.servedFloor ?? 0,
+      ),
+      measuredContextTokens,
+      conversationAlive: existingLease ? isConversationAlive(existingLease) : true,
+    });
+    const reuseWriter = leaseVerdict.usable && Boolean(existingLease);
+    if (reuseWriter && existingLease) {
+      // Rebind the leased writer to THIS turn. The reused writer must pull the per-turn delta
+      // before it writes, so the binding remembers that requirement.
+      const writerSession = storage.getSession(existingLease.conversationId);
+      writerSession.writerTurnBinding = {
+        turnId,
+        rootConversationId: existingLease.rootConversationId ?? convId,
+        requiresDelta: true,
+      };
+      // Plain-text Stop-hook delivery reads the bound turn id from here when the reused writer stops.
+      writerSession.stopHookTurnId = turnId;
+      writerSession.stopHookCommittedTurnId = undefined;
+      storage.saveSession(writerSession);
+      shared.writerLease = {
+        ...existingLease,
+        contextTokens: Math.max(existingLease.contextTokens ?? 0, measuredContextTokens),
+        lastUsedAt: Date.now(),
+      };
+      storage.saveSession(shared);
+    } else if (existingLease) {
+      // The lease is retired: forget it, so the next turn does not try to kill it a second time.
+      shared.writerLease = undefined;
+      storage.saveSession(shared);
+    }
+
+    // ---- Story director schedule -----------------------------------------------------------
+    // The director runs on a cycle (fixed interval in committed floors, or an adaptive interval it
+    // chooses itself), not every turn like the old QRF planner.
+    const directorFloors = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey).length;
+      } catch {
+        return 0;
+      }
+    })();
+    const directorState = ensureDirectorState(storage.getStoryDirectorState(leaseStoryKey), directorFloors);
+    const directorDue = plotPlannerActive && isDirectorDue(directorState, directorFloors);
+
+    // ---- Planner lease --------------------------------------------------------------------
+    // The story director subagent is leased the same way as the writer; the background analyzer stays disposable.
+    const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
+    const existingPlannerLease = shared.plannerLease;
+    const plannerMeasured = existingPlannerLease
+      ? measureConversationContextTokens(existingPlannerLease.conversationId)
+      : 0;
+    const plannerVerdict = evaluateLease({
+      lease: existingPlannerLease,
+      policy: resolveLeasePolicy(config, 'planner'),
+      storyKey: leaseStoryKey,
+      contextSignature: computeLeaseSignature({
+        storyKey: leaseStoryKey,
+        cardId: card.id,
+        personaKey: `${config.userName}|${config.userPersona}`,
+        presetId: config.activePresetId ?? '',
+        contextEpoch: shared.storyContextEpoch ?? 0,
+        extra: resolvePlotPlannerConfig(config.plotPlanner).subagentModel ?? 'inherit',
+        contentKey: leaseContentKey,
+      }),
+      servedFloorsHash: computeServedFloorsHash([], 0),
+      measuredContextTokens: plannerMeasured,
+      conversationAlive: existingPlannerLease ? isConversationAlive(existingPlannerLease) : true,
+    });
+    const reusePlanner = plannerSubagentActive && plannerVerdict.usable && Boolean(existingPlannerLease);
+    // Set only when the retired planner is not named by a two-stage subagent marker below: the
+    // director still has to kill it (planner switched off, external_api executor, or no run this turn).
+    let plannerRetireNote = '';
+    if (!reusePlanner && existingPlannerLease) {
+      // Forget it, so the next turn does not try to kill it twice.
+      shared.plannerLease = undefined;
+      storage.saveSession(shared);
+      if (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue) {
+        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
+      }
+    }
+
+    const writerStep = reuseWriter && existingLease
+      ? `Reuse the running story-writer subagent for this turn: send_message(Recipient="${existingLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('writer', turnId))}), wait for its reply, and reply with only the 1-line floor index. Do NOT kill it — the plugin retires it once it served too many turns or grew past its context budget.`
+      : existingLease
+        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', existingLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index.`
+        : `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index. Keep this writer alive for the following turns; the plugin retires it automatically.`;
+    const routerHeader = reuseWriter
+      ? '[Story Director · Turn Router · Reuse]'
+      : existingLease
+        ? '[Story Director · Turn Router · Replace]'
+        : '[Story Director · Turn Router]';
+
+    // The per-turn dispatch cap is enforced by the queue itself (popAndBuildNextSubagentJob), which
+    // answers [BUDGET_EXHAUSTED] once it is spent; the prompt only has to say how to read that tag.
     const postCommitAnalysisNote =
       (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
-        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 (max 6 tasks), then strip the tag and reply with only the 1-line floor index.`
+        ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then strip the tag and reply with only the 1-line floor index.`
         : '';
-    if (plotPlannerActive && shared.pendingDirectorInput) {
+    if (directorDue && shared.pendingDirectorInput) {
       const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';
       const storyKeyForPlot = resolveStoryKey(card.id, activeSlotForPlot);
       if (analyzerCfg.executor === 'external_api') {
@@ -429,7 +630,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.`,
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: ${writerStep}${plannerRetireNote}${PROGRESS_NOTE_HINT}`,
               },
             },
           ],
@@ -440,13 +641,19 @@ export function handlePreInvocation(
         cardId: card.id,
         userInput: shared.pendingDirectorInput,
         inputHash: hashText(shared.pendingDirectorInput),
+        runFloor: directorFloors,
       });
+      const plannerStep = reusePlanner && existingPlannerLease
+        ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', turnId))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`
+        : existingPlannerLease
+          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
+          : `Dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and keep it alive for the following turns; the plugin retires it automatically.`;
       return {
         injectSteps: [
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Plot Planner", Model="${analyzerCfg.subagentModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and immediately kill that subagent. Step 2: Immediately delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: ${plannerStep} Step 2: ${writerStep}${postCommitAnalysisNote}${PROGRESS_NOTE_HINT}`,
             },
           },
         ],
@@ -457,11 +664,17 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `[Story Director · Turn Router] Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer", Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, clean up the subagent, and reply with only the 1-line floor index.${postCommitAnalysisNote}`,
+              `${routerHeader} ${writerStep}${plannerRetireNote}${postCommitAnalysisNote}${PROGRESS_NOTE_HINT}`,
           },
         },
       ],
     };
+  }
+
+  // Director Mode is off: any leased subagent is stale and must not be reused later on.
+  if (shared.writerLease || shared.plannerLease) {
+    clearAllLeases(shared);
+    storage.saveSession(shared);
   }
 
   // Non-director same-turn deduplication via transcript USER_INPUT step stamp
@@ -583,21 +796,6 @@ export function handlePreInvocation(
     const pendingForkNow = storage.peekPendingFork();
     const pendingFork =
       pendingForkNow && pendingForkNow.cardId === card.id ? storage.consumePendingFork() : null;
-    const preMemCfg = resolveMemoryPluginConfig(config.memoryPlugin);
-    const preDbState = tableDbEnabled ? storage.getStoryTableDatabase(storyKey) : null;
-    const preTakeoverActive = Boolean(
-      preMemCfg.enabled &&
-        preMemCfg.longTermMode === 'table_db_takeover' &&
-        tableDbEnabled &&
-        tableDbLorebook,
-    );
-    const preDbCoveredOrdinal = preTakeoverActive
-      ? getEffectiveDbBoundaryOrdinal(preDbState)
-      : 0;
-    const preHasOpening = Boolean(
-      resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0),
-    );
-
     if (pendingFork) {
       session.state = { ...session.state, ...pendingFork.state };
       if (pendingFork.statData) {
@@ -610,9 +808,6 @@ export function handlePreInvocation(
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
-          tableDbTakeoverActive: preTakeoverActive,
-          tableDbCoveredOrdinal: preDbCoveredOrdinal,
-          hasOpeningGreeting: preHasOpening,
         },
         activeRegexScripts,
       );
@@ -626,9 +821,6 @@ export function handlePreInvocation(
           {
             maxContextTokens: 150_000,
             memoryPlugin: config.memoryPlugin,
-            tableDbTakeoverActive: preTakeoverActive,
-            tableDbCoveredOrdinal: preDbCoveredOrdinal,
-            hasOpeningGreeting: preHasOpening,
           },
           activeRegexScripts,
         );
@@ -645,7 +837,6 @@ export function handlePreInvocation(
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
-      tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
@@ -677,7 +868,6 @@ export function handlePreInvocation(
     session,
     recentMessages: scanMessages,
     scriptInjectedPrompts,
-    tableDbEnabled: tableDbEnabled && Boolean(tableDbLorebook),
   });
 
   session.sessionStartStoryKey = storyKey;

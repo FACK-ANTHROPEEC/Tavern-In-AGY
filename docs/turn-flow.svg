@@ -1,0 +1,159 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1800" height="2358" viewBox="0 0 1800 2358" role="img" font-family="'Microsoft YaHei','PingFang SC','Noto Sans CJK SC',sans-serif">
+<defs><marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M0 0 L10 5 L0 10 z" fill="#444444"/></marker></defs>
+<title>TavernInAGY 单回合完整流程（导演模式 + 子智能体租约）</title>
+<desc>从侧边栏发起到导演调度、子智能体启动、写手落笔、提交落盘、后台分析与租约退役的完整时序，含审查发现的缺口标注。</desc>
+<rect x="0" y="0" width="1800" height="2358" fill="#FFFFFF"/>
+<text x="40" y="44" font-size="22" font-weight="600" fill="#1F1F1F">TavernInAGY 单回合完整流程（导演模式 + 子智能体租约）</text>
+<text x="40" y="68" font-size="13" fill="#666666">审查用 · 时序自上而下 · ✔ 为本次已修复的缺口，⚠ 为仍存在的既有问题（见底部）</text>
+<line x1="220" y1="150" x2="220" y2="2342" stroke="#C8C8C8" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="560" y1="150" x2="560" y2="2342" stroke="#C8C8C8" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="920" y1="150" x2="920" y2="2342" stroke="#C8C8C8" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="1280" y1="150" x2="1280" y2="2342" stroke="#C8C8C8" stroke-width="1" stroke-dasharray="4 4"/>
+<line x1="1620" y1="150" x2="1620" y2="2342" stroke="#C8C8C8" stroke-width="1" stroke-dasharray="4 4"/>
+<rect x="90" y="90" width="260" height="54" rx="8" fill="#E6F1FB" stroke="#185FA5" stroke-width="1"/>
+<text x="220" y="112" font-size="15" font-weight="600" fill="#0C447C" text-anchor="middle">侧边栏 UI</text>
+<text x="220" y="132" font-size="11.5" fill="#0C447C" text-anchor="middle" opacity="0.85">story panel</text>
+<rect x="430" y="90" width="260" height="54" rx="8" fill="#EEEDFE" stroke="#534AB7" stroke-width="1"/>
+<text x="560" y="112" font-size="15" font-weight="600" fill="#3C3489" text-anchor="middle">主窗口 · 导演</text>
+<text x="560" y="132" font-size="11.5" fill="#3C3489" text-anchor="middle" opacity="0.85">story-director</text>
+<rect x="790" y="90" width="260" height="54" rx="8" fill="#E1F5EE" stroke="#0F6E56" stroke-width="1"/>
+<text x="920" y="112" font-size="15" font-weight="600" fill="#085041" text-anchor="middle">钩子</text>
+<text x="920" y="132" font-size="11.5" fill="#085041" text-anchor="middle" opacity="0.85">PreInvocation / SessionStart / PreToolUse</text>
+<rect x="1150" y="90" width="260" height="54" rx="8" fill="#FAEEDA" stroke="#854F0B" stroke-width="1"/>
+<text x="1280" y="112" font-size="15" font-weight="600" fill="#633806" text-anchor="middle">子智能体</text>
+<text x="1280" y="132" font-size="11.5" fill="#633806" text-anchor="middle" opacity="0.85">写手 · 规划 · 分析</text>
+<rect x="1490" y="90" width="260" height="54" rx="8" fill="#EFEFEF" stroke="#5E5E5E" stroke-width="1"/>
+<text x="1620" y="112" font-size="15" font-weight="600" fill="#444444" text-anchor="middle">MCP 工具 · 存储</text>
+<text x="1620" y="132" font-size="11.5" fill="#444444" text-anchor="middle" opacity="0.85">story_* / session JSON / JSONL</text>
+<rect x="16" y="150" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="168" font-size="13" font-weight="600" fill="#444444">阶段 0 · 绑定窗口</text>
+<rect x="720" y="174" width="400" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="920" y="192" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">`/rp` → 本窗口 rpModeActive = true</text>
+<text x="920" y="211" font-size="11.5" fill="#666666" text-anchor="middle">`/rp off` 同时 clearTurnHandoff + 清空全部租约</text>
+<rect x="16" y="260" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="278" font-size="13" font-weight="600" fill="#444444">阶段 1 · 侧边栏发起（正文不进主窗口）</text>
+<rect x="731.5384" y="286" width="376.9232" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="300" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">① story_app_stage_director_input</text>
+<line x1="232" y1="308" x2="1608" y2="308" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="324" font-size="11.5" fill="#666666" text-anchor="middle">暂存 stagedSidePaneInput / submissionId / 脚本注入提示</text>
+<rect x="256.1496" y="336" width="267.70079999999996" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="390" y="350" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">② sendMessage 占位符</text>
+<line x1="232" y1="358" x2="548" y2="358" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="390" y="374" font-size="11.5" fill="#666666" text-anchor="middle">「第 #N 楼 · 开始演绎 [submissionId]」</text>
+<rect x="16" y="414" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="432" font-size="13" font-weight="600" fill="#444444">阶段 2 · 主窗口 PreInvocation（每轮一次）</text>
+<rect x="501.3156" y="440" width="477.3687999999999" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="740" y="454" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">③ PreInvocation</text>
+<line x1="572" y1="462" x2="908" y2="462" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="740" y="478" font-size="11.5" fill="#666666" text-anchor="middle">lastUserInput / invocationNum / transcriptPath / rootConversationId</text>
+<rect x="688.3815999999999" y="488" width="463.2368" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="920" y="506" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">④ 去重与 OOC 分支</text>
+<text x="920" y="525" font-size="11.5" fill="#666666" text-anchor="middle">用户步号 → 暂存戳 → 输入哈希；打开面板 / 停止分析 / 分析路由直接返回</text>
+<rect x="996.4522" y="546" width="547.0956" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1270" y="560" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑤ 提升暂存并铸造 turnId</text>
+<line x1="932" y1="568" x2="1608" y2="568" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1270" y="584" font-size="11.5" fill="#666666" text-anchor="middle">staged → pendingDirectorInput；beginTurnHandoff（人设、清 plotPlan、清派发计数）</text>
+<rect x="691.7948" y="594" width="456.4103999999999" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="920" y="612" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑥ 租约判定（写手 / 规划）</text>
+<text x="920" y="631" font-size="11.5" fill="#666666" text-anchor="middle">可复用 → 重绑 writerTurnBinding(requiresDelta)；否则退役并清租约</text>
+<text x="1160.2051999999999" y="622" font-size="15" fill="#1E7A46" text-anchor="middle">✔</text>
+<rect x="518.3816" y="652" width="443.23679999999996" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="740" y="666" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑦ 注入调度标记</text>
+<line x1="908" y1="674" x2="572" y2="674" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="740" y="690" font-size="11.5" fill="#666666" text-anchor="middle">Turn Router / ·Reuse / ·Replace / Two-Stage Plot + Turn Router</text>
+<rect x="16" y="730" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="748" font-size="13" font-weight="600" fill="#444444">阶段 3 · 导演调度</text>
+<rect x="620.8531999999999" y="756" width="598.2936000000002" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="770" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑧ Step 1 规划（两阶段时）</text>
+<line x1="572" y1="778" x2="1268" y2="778" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="794" font-size="11.5" fill="#666666" text-anchor="middle">复用 send_message / 新建 invoke_subagent；external_api 走 story_get_state{runPlotPlan}</text>
+<rect x="1005.7819999999983" y="806" width="778.2180000000017" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1394.8909999999992" y="820" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑨ 规划提交</text>
+<line x1="1292" y1="828" x2="1608" y2="828" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1394.8909999999992" y="844" font-size="11.5" fill="#666666" text-anchor="middle">复用时先 story_get_state{pullAnalyzerJob} 弹队首 plot 任务 → story_update_state{analysisCommit} → pendingPlotPlan</text>
+<rect x="614.0267999999999" y="856" width="611.9464000000004" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="870" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑩ Step 2 写手</text>
+<line x1="572" y1="878" x2="1268" y2="878" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="894" font-size="11.5" fill="#666666" text-anchor="middle">复用 send_message / 替换 manage_subagents(kill) + invoke_subagent / 新建 invoke_subagent</text>
+<rect x="360" y="904" width="400" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="560" y="922" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑪ 等待子体回复</text>
+<text x="560" y="941" font-size="11.5" fill="#666666" text-anchor="middle">不轮询、不重派；Step 1 失败直接进 Step 2</text>
+<rect x="16" y="990" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="1008" font-size="13" font-weight="600" fill="#444444">阶段 4 · 子体 SessionStart</text>
+<rect x="918.121" y="1016" width="363.758" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1100" y="1030" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑫ SessionStart</text>
+<line x1="1268" y1="1038" x2="932" y2="1038" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1100" y="1054" font-size="11.5" fill="#666666" text-anchor="middle">写手校验 dispatch 标记 + root；规划 / 分析弹出队列任务</text>
+<rect x="741.8536" y="1066" width="716.2927999999999" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1100" y="1080" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑬ 注入上下文</text>
+<line x1="932" y1="1088" x2="1268" y2="1088" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1100" y="1104" font-size="11.5" fill="#666666" text-anchor="middle">写手：全量包 20KB 分块（卡 / 预设 / 世界书 / 存档 / 剧情指导 / 促成词条 / 记忆契约 / 交付契约）；分析：任务说明</text>
+<rect x="996.4522" y="1116" width="547.0956" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1270" y="1130" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑭ 登记租约</text>
+<line x1="932" y1="1138" x2="1608" y2="1138" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1270" y="1154" font-size="11.5" fill="#666666" text-anchor="middle">writerLease / plannerLease：会话 id、上下文签名、内容指纹、已服务楼层哈希、已见词条</text>
+<text x="1555.5477999999998" y="1142" font-size="15" fill="#1E7A46" text-anchor="middle">✔</text>
+<rect x="16" y="1194" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="1212" font-size="13" font-weight="600" fill="#444444">阶段 5 · 写手落笔</text>
+<rect x="1296.158" y="1220" width="307.68399999999997" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1450" y="1234" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑮ 新建写手：直接 story_commit_turn</text>
+<line x1="1292" y1="1242" x2="1608" y2="1242" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1450" y="1258" font-size="11.5" fill="#666666" text-anchor="middle">narrative / userMessage / 状态字段 / turnId</text>
+<rect x="819.031199999999" y="1270" width="964.968800000001" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1301.5155999999995" y="1284" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑯ 复用写手：先 story_get_state{pullTurnContext}</text>
+<line x1="1292" y1="1292" x2="1608" y2="1292" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1301.5155999999995" y="1308" font-size="11.5" fill="#666666" text-anchor="middle">本轮 turnId / 用户输入 / 剧情指导 / 脚本提示 / 新触发世界书（含内嵌书）/ 促成词条 / 点名召回纪要行 / 变化的 TableDB 常驻条目 / 实时状态 / 变化的静态块</text>
+<text x="1770" y="1296" font-size="15" fill="#1E7A46" text-anchor="middle">✔</text>
+<rect x="1384" y="1318" width="400" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="1584" y="1336" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑰ 记录 lastDeltaPullTurnId 与已见词条</text>
+<text x="1584" y="1355" font-size="11.5" fill="#666666" text-anchor="middle">提交闸门据此判定复用写手是否拉过本轮增量</text>
+<rect x="632.5514000000001" y="1374" width="574.8971999999999" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="920" y="1392" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑱ PreToolUse 提交闸门</text>
+<text x="920" y="1411" font-size="11.5" fill="#666666" text-anchor="middle">绑定 turnId = 当前 turnId ∧ 人设有效 ∧（复用须已拉增量）→ allow / overwrite / deny</text>
+<rect x="16" y="1460" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="1478" font-size="13" font-weight="600" fill="#444444">阶段 6 · 提交与落盘</text>
+<rect x="1176.4336000000003" y="1484" width="607.5663999999999" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="1480.2168000000001" y="1502" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑲ story_commit_turn</text>
+<text x="1480.2168000000001" y="1521" font-size="11.5" fill="#666666" text-anchor="middle">校验 turnId → 应用 MVU → 追加 JSONL → clearTurnHandoff → 租约记账（轮数 / 楼层 / 哈希）</text>
+<rect x="1318.5876" y="1542" width="262.8248" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1450" y="1556" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">⑳ Committed turn #N</text>
+<line x1="1608" y1="1564" x2="1292" y2="1564" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1450" y="1580" font-size="11.5" fill="#666666" text-anchor="middle">附带 [PENDING_ANALYSIS:n model=tier]</text>
+<rect x="818.575" y="1592" width="202.85000000000002" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="1606" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">㉑ 1 行楼层索引</text>
+<line x1="1268" y1="1614" x2="572" y2="1614" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="1630" font-size="11.5" fill="#666666" text-anchor="middle">写手只回这一行，正文只在侧边栏</text>
+<rect x="830.3516" y="1642" width="179.29680000000002" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="1656" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">㉒ 侧边栏轮询故事修订号</text>
+<line x1="232" y1="1664" x2="1608" y2="1664" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="1680" font-size="11.5" fill="#666666" text-anchor="middle">新楼层落盘后自动同步展示</text>
+<rect x="16" y="1720" width="1768" height="26" rx="4" fill="#F5F5F2"/>
+<text x="28" y="1738" font-size="13" font-weight="600" fill="#444444">阶段 7 · 后台分析 / 填表（一次性子体）</text>
+<rect x="693.9932" y="1746" width="452.0136" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="920" y="1760" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">㉓ [STORY_BG_JOB] 派发分析子体</text>
+<line x1="572" y1="1768" x2="1268" y2="1768" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="920" y="1784" font-size="11.5" fill="#666666" text-anchor="middle">按 [PENDING_ANALYSIS]；每个任务一个全新子体，用完即 kill，不登记租约</text>
+<rect x="1298.066" y="1796" width="303.8680000000001" height="40" rx="4" fill="#FFFFFF" opacity="0.92"/>
+<text x="1450" y="1810" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">㉔ story_update_state{analysisCommit}</text>
+<line x1="1292" y1="1818" x2="1608" y2="1818" stroke="#444444" stroke-width="1.3" marker-end="url(#arrow)"/>
+<text x="1450" y="1834" font-size="11.5" fill="#666666" text-anchor="middle">RUBY 档案 / TableDB 填表；回 [REMAINING:n]</text>
+<rect x="284.9852" y="1844" width="550.0296" height="48" rx="8" fill="#FFFFFF" stroke="#B3B3B3" stroke-width="1"/>
+<text x="560" y="1862" font-size="13" font-weight="600" fill="#1F1F1F" text-anchor="middle">㉕ 循环与收尾</text>
+<text x="560" y="1881" font-size="11.5" fill="#666666" text-anchor="middle">[REMAINING&gt;0] 且无 [BUDGET_EXHAUSTED] 再派发（每轮上限 6）；最后回 1 行楼层索引</text>
+<rect x="40" y="1930" width="1720" height="208" rx="8" fill="#FAEEDA" stroke="#854F0B" stroke-width="1"/>
+<text x="56" y="1956" font-size="14" font-weight="600" fill="#633806">阶段 8 · 租约退役（任一命中 → 下一轮 kill 旧子体并重新派发）</text>
+<text x="60" y="1982" font-size="12.5" fill="#412402">· 服务轮数 ≥ 8（writerLeaseMaxTurns，可配）</text>
+<text x="60" y="2004" font-size="12.5" fill="#412402">· 上下文 ≥ 10 万 token（writerLeaseMaxContextTokens；取子体 transcript 最新一次模型调用的 input_tokens + cache_read_tokens）</text>
+<text x="60" y="2026" font-size="12.5" fill="#412402">· 故事作用域变更：换卡 / 换存档 / 换人设 / 换预设 / 换模型档位 / storyContextEpoch 变化（上下文签名不符）</text>
+<text x="60" y="2048" font-size="12.5" fill="#412402">· 内容指纹变化：卡 / 预设 / 世界书集合的正文改动（computeLeaseContentKey）</text>
+<text x="60" y="2070" font-size="12.5" fill="#412402">· 已服务楼层被编辑或回滚（滚动哈希不符）</text>
+<text x="60" y="2092" font-size="12.5" fill="#412402">· `/rp off`、导演模式关闭</text>
+<text x="60" y="2114" font-size="12.5" fill="#412402">· 子体会话在宿主侧已不存在（已服务过一轮但 transcript 缺失）</text>
+<rect x="40" y="2154" width="1720" height="174" rx="8" fill="#FFF8E8" stroke="#B26B00" stroke-width="1"/>
+<text x="56" y="2180" font-size="14" font-weight="600" fill="#6B3E00">审查发现的缺口与修复状态（对应上方步骤）</text>
+<text x="60" y="2206" font-size="12.5" fill="#1E5C36">✔ ⑯ 增量已扫卡片内嵌世界书：collectLorebooks 现返回 [card.embeddedLorebook, tableDb, …外部世界书]，内嵌书里本轮新触发的词条能到复用写手。</text>
+<text x="60" y="2230" font-size="12.5" fill="#1E5C36">✔ ⑯ 增量已带脚本注入提示与静态块：脚本提示每轮交付一次后清空；Author's Note 与记忆契约按 staticPromptDigest 变化重发。</text>
+<text x="60" y="2254" font-size="12.5" fill="#1E5C36">✔ ⑥⑭ 租约签名已加内容指纹 computeLeaseContentKey（卡正文 / 预设 / 世界书集合）：改内容即退役，复用写手不残留旧上下文。</text>
+<text x="60" y="2278" font-size="12.5" fill="#1E5C36">✔ 既有项已修：导演模式下 shared.turnCount 已锚定已提交楼层数，{{lastMessageId}} 恢复为真实楼层；增量与全量包一致。</text>
+<text x="60" y="2302" font-size="12.5" fill="#1E5C36">✔ 闭环审查：增量扫描与启动包同缓冲（最近 6 轮 + 本轮输入）；TableDB / 档案常驻条目变化随增量补发 [Updated World Info]；促成词条与点名召回按内容指纹只发一次；规划租约补上会话存活判定，关闭规划时标记会带 kill 指令。</text>
+</svg>

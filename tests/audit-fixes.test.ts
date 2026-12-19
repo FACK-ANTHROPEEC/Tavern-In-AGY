@@ -32,7 +32,24 @@ describe('Security & engine audit regression tests', () => {
 
   it('#10 story-director.md includes call_mcp_tool in frontmatter tools', () => {
     const md = fs.readFileSync(path.resolve('plugin/agents/story-director.md'), 'utf8');
-    expect(md).toMatch(/tools:\s*[\s\S]*-\s*call_mcp_tool/);
+    const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)?.[1] ?? '';
+    expect(frontmatter).toMatch(/tools:\s*[\s\S]*-\s*call_mcp_tool/);
+  });
+
+  it('#11 subagent frontmatter omits call_mcp_tool (the host rejects it as an unknown registry component)', () => {
+    for (const file of [
+      'story-writer.md',
+      'story-writer-enhanced.md',
+      'story-analyzer.md',
+      'story-analyzer-enhanced.md',
+      'story-plot-planner.md',
+      'story-plot-planner-enhanced.md',
+    ]) {
+      const md = fs.readFileSync(path.resolve('plugin/agents', file), 'utf8');
+      const frontmatter = /^---\r?\n([\s\S]*?)\r?\n---/.exec(md)?.[1] ?? '';
+      expect(frontmatter, file).toMatch(/tools:\s*[\s\S]*-\s*send_message/);
+      expect(frontmatter, file).not.toContain('call_mcp_tool');
+    }
   });
 
   it('#13 evaluates preset slots exactly once in prompt_order so setvar flows into charDescription', () => {

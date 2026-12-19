@@ -21,6 +21,7 @@ import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
   PeriodicAnalyzerSettings,
+  SharedExecutorSettings,
   type AnalyzerStatusSummary,
 } from './PeriodicAnalyzerSettings';
 import {
@@ -236,6 +237,9 @@ interface TavernConfig {
   directorMode?: boolean;
   directorSubagentType?: 'self' | 'story-writer' | 'story-writer-enhanced';
   writerCommitMode?: 'mcp_tool' | 'plain_text_stop_hook';
+  writerModel?: 'flash' | 'flash_lite' | 'pro' | 'inherit';
+  writerLeaseMaxTurns?: number;
+  writerLeaseMaxContextTokens?: number;
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
   proseFontSize?: number;
@@ -284,7 +288,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.10.1';
+const UI_VERSION = '0.11.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -374,6 +378,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -996,10 +1001,10 @@ export function AppView() {
       setStatusMsg(
         useDirector
           ? data?.config.directorSubagentType === 'story-writer-enhanced'
-            ? '已交由导演派发全新加强版子智能体落笔（写完自动销毁并同步）...'
+            ? '已交由导演派发加强版子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
             : data?.config.directorSubagentType === 'self'
-              ? '已交由导演派发内置 self 子智能体落笔（写完自动销毁并同步）...'
-              : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+              ? '已交由导演派发内置 self 子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
+              : '已交由导演派发 story-writer 子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
           : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
@@ -1012,7 +1017,14 @@ export function AppView() {
           injectedPrompts,
         });
         if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('未能准备这轮输入');
-        outboundText = `第 #${currentTurns.length + 1} 楼 · 开始演绎 [${submissionId}]`;
+        const staged = stageRes.structuredContent as { nextTurnIndex?: unknown };
+        // Older runtimes omit nextTurnIndex; the pane only holds the latest 200 turns, so that
+        // fallback under-counts on long stories. It is display-only and never gates the turn.
+        const nextTurnIndex =
+          typeof staged.nextTurnIndex === 'number' && Number.isInteger(staged.nextTurnIndex) && staged.nextTurnIndex >= 1
+            ? staged.nextTurnIndex
+            : currentTurns.length + 1;
+        outboundText = `第 #${nextTurnIndex} 楼 · 开始演绎 [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
           await callAppTool(app, 'story_app_stage_director_input', {
@@ -1710,7 +1722,7 @@ export function AppView() {
         setCardFrontend({ signature: enabledHelperSig, payload });
       })
       .catch(() => {
-        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
+        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置 → 状态总览」重新加载。');
       });
     return () => {
       cancelled = true;
@@ -3091,6 +3103,26 @@ export function AppView() {
                   <option value="story-writer-enhanced">加强破甲</option>
                   <option value="self">内置 self</option>
                 </select>
+                <select
+                  className="input composer-tool-select"
+                  aria-label="写手模型档位"
+                  value={data.config.writerModel ?? 'inherit'}
+                  disabled={
+                    Boolean(pendingSend) ||
+                    enhancedConfirmBusy ||
+                    subagentSwitching ||
+                    data.config.directorSubagentType === 'self'
+                  }
+                  onChange={(e) => {
+                    void callTool('story_app_update_config', { writerModel: e.target.value });
+                  }}
+                  title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+                >
+                  <option value="inherit">写手 · 跟随主窗</option>
+                  <option value="pro">写手 · pro</option>
+                  <option value="flash">写手 · flash</option>
+                  <option value="flash_lite">写手 · flash_lite</option>
+                </select>
                 <button
                   className="btn composer-tool-btn"
                   onClick={() =>
@@ -3667,6 +3699,168 @@ export function AppView() {
               setStatusMsg(msg || (res?.isError ? '配置保存失败' : '记忆库/规划配置已保存'));
             };
 
+            // 周期档案分析（上层动态档案）并入「结构化数据库」栏，与底层表库共用同一套状态/执行器。
+            const saveAnalyzerConfig = async (payload: Record<string, unknown>) => {
+              const app = appRef.current;
+              if (!app) return;
+              const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+              const sc = res?.structuredContent as
+                | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
+                | undefined;
+              if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                        ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                      }
+                    : prev,
+                );
+              }
+              setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+            };
+
+            const fetchAnalyzerModels = async (params: { url?: string; apiKey?: string }) => {
+              const app = appRef.current;
+              if (!app) return [];
+              const res = await callAppTool(
+                app,
+                'story_app_fetch_analyzer_models',
+                params as Record<string, unknown>,
+                { timeout: 35_000 },
+              );
+              const sc = res?.structuredContent as
+                | { ok?: boolean; models?: string[]; error?: string }
+                | undefined;
+              setStatusMsg(
+                sc?.ok
+                  ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
+                  : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
+              );
+              return sc?.models ?? [];
+            };
+
+            // 共享后台执行器（执行器选择 / 子智能体档位 / 外部 API）放在「结构化记忆数据库」主卡片内。
+            const executorSettingsNode = (
+              <SharedExecutorSettings
+                status={data.analyzerStatus}
+                onSaveConfig={saveAnalyzerConfig}
+                onFetchModels={fetchAnalyzerModels}
+              />
+            );
+
+            const analyzerSettingsNode = (
+              <PeriodicAnalyzerSettings
+                status={data.analyzerStatus}
+                onSaveConfig={saveAnalyzerConfig}
+                onRunTasks={async (params) => {
+                  if (pendingSend) {
+                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
+                    return;
+                  }
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_run_analyzer',
+                    params as Record<string, unknown>,
+                    { timeout: 185_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | {
+                        result?: {
+                          ok?: boolean;
+                          mode?: string;
+                          summary?: string;
+                          triggerPlaceholder?: string;
+                        };
+                        analyzerStatus?: AnalyzerStatusSummary;
+                      }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                    try {
+                      await app.sendMessage({
+                        role: 'user',
+                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                      });
+                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
+                    } catch {
+                      setStatusMsg(
+                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
+                      );
+                    }
+                  } else {
+                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
+                  }
+                }}
+                onRollback={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
+                }}
+                onUpdateEntry={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_update_analyzer_entry',
+                    params as Record<string, unknown>,
+                  );
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
+                }}
+                onRefresh={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                }}
+                onEnableTableDb={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
+                    tableDatabase: { enabled: true },
+                  });
+                  const sc = res?.structuredContent as
+                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg('已一键开启结构化记忆数据库');
+                }}
+              />
+            );
+
             return (
               <>
                 <div className="card-box" style={{ padding: '8px 10px' }}>
@@ -3684,15 +3878,25 @@ export function AppView() {
                         const app = appRef.current;
                         if (app) {
                           void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
-                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
-                            if (sc?.tableDbStatus) {
-                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            const sc = res?.structuredContent as
+                              | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                              | undefined;
+                            if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                              setData((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                                      ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                                    }
+                                  : prev,
+                              );
                             }
                           });
                         }
                       }}
                     >
-                      🗄️ 结构化数据库{tableDbEnabled ? ' ●' : ''}
+                      🗄️ 结构化数据库{tableDbEnabled || data.analyzerStatus?.config?.enabled ? ' ●' : ''}
                     </button>
                     <button
                       className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
@@ -3709,7 +3913,7 @@ export function AppView() {
                         }
                       }}
                     >
-                      🎬 前置剧情规划 (QRF){plotActive ? ' ●' : ''}
+                      🎬 剧情导演（阶段目标）{plotActive ? ' ●' : ''}
                     </button>
                   </div>
                 </div>
@@ -3805,70 +4009,34 @@ export function AppView() {
                         setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
                       }
                     }}
+                    afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}
+                    executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}
                   />
                 ) : (
               <>
                 <div className="card-box">
                   <div className="row" style={{ alignItems: 'center' }}>
                     <div>
-                      <strong>🧠 滑动窗口与长期记忆</strong>
+                      <strong>🧠 滑动窗口与逐楼小总结（第一层记忆）</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层按下方选定的长期记忆策略供给。
+                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层每轮一行小总结。写手每轮在正文末尾附带小总结；结构化数据库是独立的第二层，不替代这一层。
                       </div>
                     </div>
-                    <button
-                      className={`btn ${memCfg.enabled ? 'btn-primary' : ''}`}
-                      onClick={() =>
-                        patchMemory(
-                          { enabled: !memCfg.enabled },
-                          !memCfg.enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
-                        )
-                      }
-                    >
-                      {memCfg.enabled ? '● 窗口开关：已开启' : '○ 窗口开关：已关闭'}
-                    </button>
+                    <label className="st-switch" title="滑动窗口记忆开关">
+                      <input
+                        type="checkbox"
+                        checked={memCfg.enabled}
+                        onChange={(e) => {
+                          const enabled = e.currentTarget.checked;
+                          void patchMemory(
+                            { enabled },
+                            enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
+                          );
+                        }}
+                      />
+                      <span className="st-slider" />
+                    </label>
                   </div>
-
-                  <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                    <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>窗口外长期记忆</span>
-                    <select
-                      className="input"
-                      value={memCfg.longTermMode ?? 'light_summary'}
-                      onChange={(e) => {
-                        const nextMode = e.currentTarget.value as 'light_summary' | 'table_db_takeover' | 'hybrid_both';
-                        void patchMemory({ longTermMode: nextMode }, '长期记忆策略已切换');
-                      }}
-                    >
-                      <option value="light_summary">轻量小总结（主模型每轮附带 &lt;memory_summary&gt;）</option>
-                      <option value="table_db_takeover">结构化数据库接管（推荐：已入库旧楼不再重复塞小总结）</option>
-                      <option value="hybrid_both">双开并存（小总结 + 结构化数据库叠加）</option>
-                    </select>
-                  </div>
-
-                  {memCfg.longTermMode === 'table_db_takeover' && !tableDbEnabled && (
-                    <div
-                      className="muted"
-                      style={{
-                        marginTop: 6,
-                        padding: '5px 8px',
-                        borderRadius: 6,
-                        background: 'rgba(184, 134, 11, 0.14)',
-                        fontSize: 12,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                      }}
-                    >
-                      <span>⚠ 结构化数据库当前未开启，已自动降级为轻量小总结防失忆。</span>
-                      <button
-                        className="btn btn-xs btn-primary"
-                        onClick={() => void updateTableDbConfig({ tableDatabase: { enabled: true } }, '已联动开启结构化数据库')}
-                      >
-                        一键开启结构化数据库
-                      </button>
-                    </div>
-                  )}
 
                   <div className="mem-stats-bar">
                     <span>
@@ -4116,6 +4284,43 @@ export function AppView() {
 
           {tab === 'state' && (
             <>
+              <div className="card-box" style={{ padding: '8px 10px' }}>
+                <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'overview' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('overview')}
+                  >
+                    📊 状态总览
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'appearance' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('appearance')}
+                  >
+                    🎨 外观与阅读
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'text' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('text')}
+                  >
+                    🧹 文本处理{data.config.sensitiveWordFilter?.enabled || data.config.promptPadding?.enabled ? ' ●' : ''}
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'runtime' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('runtime')}
+                  >
+                    🧠 运行与存档
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'connect' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('connect')}
+                  >
+                    🔌 外部连接{data.config.imBridge?.enabled ? ' ●' : ''}
+                  </button>
+                </div>
+              </div>
+
+              {stateSubTab === 'overview' && (
+                <>
               {needsFrontend && (
                 frontend ? (
                   <TavernFrontendHost
@@ -4204,172 +4409,11 @@ export function AppView() {
                   <div className="muted">摘要：{data.sessionState.summary}</div>
                 )}
               </div>
+                </>
+              )}
 
-              <label className="card-box proxy-setting">
-                <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
-                  onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
-                允许助手脚本在正文下方挂载交互面板（全局生效，仅在信任已启用的脚本时开启）
-              </label>
-
-              <label className="card-box proxy-setting">
-                <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
-                  disabled={pendingProxySetting !== null}
-                  onChange={async e => {
-                    const enabled = e.currentTarget.checked;
-                    setPendingProxySetting(enabled);
-                    try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
-                    finally { setPendingProxySetting(null); }
-                  }} />
-                允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
-              </label>
-
-              <PeriodicAnalyzerSettings
-                status={data.analyzerStatus}
-                onSaveConfig={async (payload) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
-                    setData((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
-                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
-                          }
-                        : prev,
-                    );
-                  }
-                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
-                }}
-                onRunTasks={async (params) => {
-                  if (pendingSend) {
-                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
-                    return;
-                  }
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(
-                    app,
-                    'story_app_run_analyzer',
-                    params as Record<string, unknown>,
-                    { timeout: 185_000 },
-                  );
-                  const sc = res?.structuredContent as
-                    | {
-                        result?: {
-                          ok?: boolean;
-                          mode?: string;
-                          summary?: string;
-                          triggerPlaceholder?: string;
-                        };
-                        analyzerStatus?: AnalyzerStatusSummary;
-                      }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
-                    try {
-                      await app.sendMessage({
-                        role: 'user',
-                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
-                      });
-                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
-                    } catch {
-                      setStatusMsg(
-                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
-                      );
-                    }
-                  } else {
-                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
-                  }
-                }}
-                onRollback={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
-                }}
-                onFetchModels={async (params) => {
-                  const app = appRef.current;
-                  if (!app) return [];
-                  const res = await callAppTool(
-                    app,
-                    'story_app_fetch_analyzer_models',
-                    params as Record<string, unknown>,
-                    { timeout: 35_000 },
-                  );
-                  const sc = res?.structuredContent as
-                    | { ok?: boolean; models?: string[]; error?: string }
-                    | undefined;
-                  setStatusMsg(
-                    sc?.ok
-                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
-                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
-                  );
-                  return sc?.models ?? [];
-                }}
-                onUpdateEntry={async (params) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(
-                    app,
-                    'story_app_update_analyzer_entry',
-                    params as Record<string, unknown>,
-                  );
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
-                }}
-                onRefresh={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                }}
-                onEnableTableDb={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
-                    tableDatabase: { enabled: true },
-                  });
-                  const sc = res?.structuredContent as
-                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
-                    setData((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
-                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
-                          }
-                        : prev,
-                    );
-                  }
-                  setStatusMsg('已一键开启结构化记忆数据库');
-                }}
-              />
-
+              {stateSubTab === 'text' && (
+                <>
               <SensitiveFilterSettings
                 config={data.config.sensitiveWordFilter}
                 onSave={async (patch, toast) => {
@@ -4412,6 +4456,35 @@ export function AppView() {
                   return sc ?? null;
                 }}
               />
+                </>
+              )}
+
+              {stateSubTab === 'connect' && (
+                <>
+              <div className="card-box">
+                <div className="row">
+                  <span className="muted">允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）</span>
+                  <label className="st-switch" title="允许卡片脚本转发自定义外部模型 API">
+                    <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
+                      disabled={pendingProxySetting !== null}
+                      onChange={async e => {
+                        const enabled = e.currentTarget.checked;
+                        setPendingProxySetting(enabled);
+                        try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
+                        finally { setPendingProxySetting(null); }
+                      }} />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+                <div className="row">
+                  <span className="muted">允许助手脚本在正文下方挂载交互面板（全局生效，仅在信任已启用的脚本时开启）</span>
+                  <label className="st-switch" title="允许助手脚本在正文下方挂载交互面板">
+                    <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
+                      onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+              </div>
 
               <ImBridgeSettings
                 config={data.config.imBridge}
@@ -4435,7 +4508,11 @@ export function AppView() {
                   setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
                 }}
               />
+                </>
+              )}
 
+              {stateSubTab === 'appearance' && (
+                <>
               <div className="card-box">
                 <div className="row">
                   <strong>外观与页面尺寸</strong>
@@ -4665,7 +4742,11 @@ export function AppView() {
                   />
                 </div>
               </div>
+                </>
+              )}
 
+              {stateSubTab === 'runtime' && (
+                <>
               {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                 <div className="card-box">
                   <div className="row">
@@ -4724,7 +4805,7 @@ export function AppView() {
                   <div>
                     <div>单窗口导演模式（已启用 · 推荐默认 Agent + <code>/rp</code>）</div>
                     <div className="muted">
-                      主窗口零注入、不刷屏左侧列表；每轮自动派发全新子智能体全量重拼上下文落笔，写完立即销毁。
+                      主窗口零注入、不刷屏左侧列表；写手子智能体跨轮复用，只在用满轮数、上下文超限或故事上下文变更（换卡、换人设、改楼层、回滚）时才销毁重建。后台分析子智能体仍然用完即毁。
                     </div>
                   </div>
                   <span className="mem-badge full" style={{ flexShrink: 0 }}>
@@ -4760,7 +4841,7 @@ export function AppView() {
                   <div>
                     <div>子智能体落盘方式</div>
                     <div className="muted">
-                      默认使用「纯文本直出 + Stop 钩子自动落盘」：子智能体全程零工具调用，直接流式输出纯文本正文，由本地 Stop 钩子自动落盘至侧边栏再返回极简 1 行回执；也可随时切回经典 <code>story_commit_turn</code> 工具提交。
+                      默认使用「纯文本直出 + Stop 钩子自动落盘」：子智能体全程零工具调用，直接流式输出纯文本正文，由本地 Stop 钩子自动落盘至侧边栏再返回极简 1 行回执；也可随时切回经典 <code>story_commit_turn</code> 工具提交。跨轮复用的写手在两种方式下都同样有效。
                     </div>
                   </div>
                   <select
@@ -4789,7 +4870,83 @@ export function AppView() {
                     <option value="mcp_tool">MCP 工具提交（经典 · story_commit_turn）</option>
                   </select>
                 </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手模型档位</div>
+                    <div className="muted">
+                      传给 <code>invoke_subagent</code> 的 <code>Model</code>：默认 <code>inherit</code> 跟随主窗口所选模型；也可让写手单独用 <code>pro</code> / <code>flash</code> / <code>flash_lite</code>，主窗口保持轻量模型。内置 <code>self</code> 始终跟随主窗口，此项不生效。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+                    value={data.config.writerModel ?? 'inherit'}
+                    disabled={
+                      Boolean(pendingSend) ||
+                      enhancedConfirmBusy ||
+                      subagentSwitching ||
+                      data.config.directorSubagentType === 'self'
+                    }
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', { writerModel: e.target.value });
+                    }}
+                  >
+                    <option value="inherit">inherit（默认 · 跟随主窗口）</option>
+                    <option value="pro">pro（强推理）</option>
+                    <option value="flash">flash（轻量快速）</option>
+                    <option value="flash_lite">flash_lite（极速低耗）</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手复用上限（轮）</div>
+                    <div className="muted">
+                      同一个写手子智能体最多连续服务多少轮。达到上限后，下一轮会销毁旧写手、重新派发一个干净写手（上下文全量重拼）。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+                    value={String(data.config.writerLeaseMaxTurns ?? 8)}
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', { writerLeaseMaxTurns: Number(e.target.value) });
+                    }}
+                  >
+                    <option value="2">2 轮</option>
+                    <option value="4">4 轮</option>
+                    <option value="8">8 轮（默认）</option>
+                    <option value="16">16 轮</option>
+                    <option value="32">32 轮</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手复用上限（上下文）</div>
+                    <div className="muted">
+                      写手子智能体的上下文占用上限（token）。达到上限后，下一轮同样销毁重建，避免上下文越滚越厚拖慢落笔。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+                    value={String(data.config.writerLeaseMaxContextTokens ?? 100000)}
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', {
+                        writerLeaseMaxContextTokens: Number(e.target.value),
+                      });
+                    }}
+                  >
+                    <option value="50000">5 万 token</option>
+                    <option value="100000">10 万 token（默认）</option>
+                    <option value="200000">20 万 token</option>
+                    <option value="400000">40 万 token</option>
+                  </select>
+                </div>
               </div>
+                </>
+              )}
             </>
           )}
 
