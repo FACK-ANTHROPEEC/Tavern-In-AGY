@@ -70,6 +70,14 @@ async function readStdin(): Promise<string> {
 
 const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
 
+/**
+ * Rides on every dispatch marker: the interim notes the director writes in the main window are
+ * read by the player. The director's own definition says the same; this keeps the rule in force
+ * even in a window opened before that definition was installed.
+ */
+const PROGRESS_NOTE_HINT =
+  ' If you post a progress note in the main window while waiting, write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
+
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
 }
@@ -604,7 +612,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: ${writerStep}${plannerRetireNote}`,
+                  `[Story Director · Two-Stage Plot + Turn Router] Step 1: Run pre-generation plot planning via call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_get_state", Arguments={"runPlotPlan": true}). Step 2: ${writerStep}${plannerRetireNote}${PROGRESS_NOTE_HINT}`,
               },
             },
           ],
@@ -626,7 +634,7 @@ export function handlePreInvocation(
           {
             systemMessage: {
               systemMessage:
-                `[Story Director · Two-Stage Plot + Turn Router] Step 1: ${plannerStep} Step 2: ${writerStep}${postCommitAnalysisNote}`,
+                `[Story Director · Two-Stage Plot + Turn Router] Step 1: ${plannerStep} Step 2: ${writerStep}${postCommitAnalysisNote}${PROGRESS_NOTE_HINT}`,
             },
           },
         ],
@@ -637,7 +645,7 @@ export function handlePreInvocation(
         {
           systemMessage: {
             systemMessage:
-              `${routerHeader} ${writerStep}${plannerRetireNote}${postCommitAnalysisNote}`,
+              `${routerHeader} ${writerStep}${plannerRetireNote}${postCommitAnalysisNote}${PROGRESS_NOTE_HINT}`,
           },
         },
       ],

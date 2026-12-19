@@ -4,7 +4,7 @@
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，不反代 AGY，不抽取账号凭据）。
 - **当前阶段**：**v0.9.1** — `dev` / `main` 的代码基线为 `bb1e869`：角色库支持搜索、激活项置顶、收藏、20 张分页与跳页；保留 v0.9.0 的 TableDB / RUBY / QRF、双向 IM、纯净/加强双子智能体与多轮审计加固。
 - **最近完成**：
-  - **提示词去身份句精简与规范化（`src/core/prompt-assembler.ts` / `plot-planner.ts` / `table-db-engine.ts` / `analyzer-engine.ts`）**：删去与 Agent 定义重复的「你是谁」身份句——写手交付块第 1 条不再以「当前处于纯净互动小说创作模式」开头，TableDB 不再自称「结构化剧情记忆数据库整理助手」，规划不再自称「前置剧情规划导演（QRF Plot Planner）」；移除 `[Story Panel Delivery]` 标签，四段规则块统一为 `[System Rule]` 置顶 + 一行置顶文案 + 编号列表项（子项 `-`），角色设定统一交给 `plugin/agents/*.md`。
+  - **提示词去身份句精简与规范化（`src/core/prompt-assembler.ts` / `plot-planner.ts` / `table-db-engine.ts` / `analyzer-engine.ts`）**：删去与 Agent 定义重复的「你是谁」身份句——写手交付块第 1 条不再以「当前处于纯净互动小说创作模式」开头，TableDB 不再自称「结构化剧情记忆数据库整理助手」，规划不再自称「前置剧情规划导演（QRF Plot Planner）」；移除 `[Story Panel Delivery]` 标签，四段规则块统一为 `[System Rule]` 置顶 + 一行置顶文案 + 编号列表项（子项 `-`），角色设定统一交给 `plugin/agents/*.md`。导演定义新增 Progress notes（主窗口的等待提示用「表情 + 可爱尾音」且不出现 id / 工具名 / 标签），并由每轮的调度标记附带同一条规则（`PROGRESS_NOTE_HINT`），这样在定义安装之前就已打开的窗口也立即生效。
   - **子智能体租约：写手与规划跨轮复用，分析子体仍用完即毁（`src/core/writer-lease.ts` / `src/agy/turn-delta.ts` / `hook-pre-invocation.ts` / `hook-session-start.ts` / `hook-pre-tool-use.ts` / `mcp-server.ts` / `App.tsx`）**：
     - 写手子智能体不再每轮销毁重建：启动时在共享 `default` 会话登记租约（子体会话 id、已服务轮数、上下文占用、故事键、上下文签名、已服务楼层滚动哈希），导演下一轮用 `send_message` 唤醒同一个写手。
     - 复用写手必须先调用 `story_get_state`（新增可选参数 `pullTurnContext: true`，MCP 工具总数仍为 7）拉取本轮增量（本轮 `turnId`、用户输入、剧情指导、脚本注入提示、新触发世界书（含角色卡内嵌世界书）、被促成词条、被规划点名召回的纪要行（`[Recalled Chronicle]`，常驻条目按已见词条去重只发一次）、实时状态）；`PreToolUse` 闸门拒绝未拉增量的复用写手。

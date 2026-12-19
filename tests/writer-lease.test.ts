@@ -217,6 +217,9 @@ describe('writer and planner leases across turns', () => {
     // A reused writer is never killed and never spawned a second time.
     expect(second).not.toContain('invoke_subagent(TypeName="story-writer"');
     expect(second).not.toContain('manage_subagents');
+    // Every dispatch marker carries the progress-note rule for the main window.
+    expect(first).toContain('喵～');
+    expect(second).toContain('喵～');
   });
 
   it('retires the lease once it served the configured number of turns', () => {
