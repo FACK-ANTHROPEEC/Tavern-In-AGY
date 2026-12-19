@@ -79,11 +79,12 @@ commandExecutionPolicy: off
 
    - `阶段:` 继续中期 | 切换中期 | 收束长期
    - `长期目标:` / `中期目标:` / `短期目标:` — 三层目标；`长期目标` 在故事达成前保持稳定。
+   - `短期目标:` 每次运行都要写成接下来 1–3 楼的新的、更具体的目标。若提示中出现 `【停滞告警】`（短期目标已连续停滞阈值楼数未改写），本轮**必须改写** `短期目标`——推进为更具体的下一步，或收束后切换到新的短期目标 / 中期目标；原样重复旧目标（或省略目标）会被引擎判定无效并要求重交。
    - `下一步:` 接下来谁做什么、局面怎么变（具体到人和动作，不替玩家做决定）。
    - `本轮推进:` 写手本轮正文必须实现的推进（1–2 句，局面层面的变化）。
    - `伏笔:` 埋 <X> / 收 <Y>（没有就留空）。
    - `禁则:` 本轮不能发生的 1–2 条。
-   - `下次刷新:` K —— 仅在自适应调度开启时输出（2 到上限之间的整数，表示 K 楼后再运行）。
+   - `下次刷新:` K —— 仅在自适应调度开启时输出（max(2, 最低间隔) 到上限之间的整数，表示 K 楼后再运行；低于最低间隔会被提升到最低间隔，同 RUBY 导演规则）。
 
    块外可选：`<recall>AM0001</recall>`（让写手回溯某条纪要）、`<lore>L003</lore>`（把写手本轮还没命中的世界书词条整条交给它，仅本轮生效）。
 
@@ -95,7 +96,7 @@ commandExecutionPolicy: off
    - `ToolName`: `"story_update_state"`
    - `Arguments`:
      - `analysisCommit`: `{ "jobId": "<exact jobId>", "content": "<your <director> block and optional <recall> / <lore> tags>" }`
-       - 若工具提示失败是因为缺字段或缺块，按提示修正格式后用同一个 `jobId` 再提交一次（上限为配置的格式重试次数）。
+       - 若工具提示失败是因为缺字段、缺块，或停滞的 `短期目标` 只是原样重复而未改写，按提示修正后用同一个 `jobId` 再提交一次（上限为配置的格式重试次数）。
        Done when the tool returns.
 
 4. **Reply.** Send one concise line reporting completion, ending with the exact `[PLOT_READY]` tag the tool returned. The writer runs next and must not wait on you. Done when that line is sent.

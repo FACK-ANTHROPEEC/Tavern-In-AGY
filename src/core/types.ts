@@ -467,12 +467,14 @@ export interface StoryDirectorState {
   /** Floor count of the last director run (-1 = never ran). */
   lastDirectorFloor: number;
   goals?: DirectorGoalSet;
+  /** Floor at which the current short-term goal was last set / rewritten (stall clock start). */
+  goalSetFloor?: number;
   /** Directive the writer follows (most recent director run). */
   directive?: string;
   directiveFloor?: number;
   /** Writer receipts since the last director run: what the writer reports it advanced. */
   receipts?: Array<{ floor: number; note: string }>;
-  history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number }>;
+  history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number; warnings?: string[] }>;
   updatedAt: string;
 }
 

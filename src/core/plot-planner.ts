@@ -4,6 +4,7 @@ import { scanLorebooks } from './lorebook-engine.js';
 import { stripThinkingBlocks } from './table-db-engine.js';
 import type { PlotPlannerConfig } from './table-db-types.js';
 import type { CharacterCard, LiveCharacterState, Lorebook, StoryDirectorState, StoryTurn } from './types.js';
+import type { DirectorStallInfo } from './story-director.js';
 
 /** One world-book entry whose full text is shown to the planner this turn. */
 export interface PlannerMatchedLoreEntry {
@@ -311,6 +312,12 @@ export interface DirectorPromptContext {
   interval: number;
   adaptive: boolean;
   maxInterval: number;
+  /** Minimum floors between two director runs (0 = no limit, RUBY's minSpacing). */
+  minSpacing?: number;
+  /** Stall threshold in floors (0 = off). */
+  stallFloors?: number;
+  /** Pre-computed stall view of the ledger for this run (see computeDirectorStall). */
+  stall?: DirectorStallInfo;
 }
 
 export function buildPlotPlannerPrompt(params: {
@@ -359,6 +366,10 @@ export function buildPlotPlannerPrompt(params: {
   const loreIndexDigest = hasLoreIndex ? shortDigest(loreIndexText!.trim()) : '';
   const recallAllowed = Boolean(hasChronicleCodes && config.enableChronicleRecall);
   const maxInterval = director?.maxInterval ?? 60;
+  // RUBY's minSpacing: the smallest allowed gap between two director runs (2..maxInterval window).
+  const spacingFloor = Math.floor(Number(director?.minSpacing) || 0) >= 2 ? Math.floor(Number(director?.minSpacing)) : 0;
+  const minGapFloor = Math.min(maxInterval, Math.max(2, spacingFloor));
+  const stallThreshold = Math.max(0, Math.floor(Number(director?.stallFloors) || 0));
   const defaultSystem = [
     '[System Rule]',
     '你是本故事的剧情导演（阶段目标生成器）：不写正文，也不写逐场景的写作提纲。你在正文写手落笔之前运行，职责只有两件事——维护一份「长期 / 中期 / 短期」目标账本，并下达本轮指令，让剧情持续朝目标推进。',
@@ -366,13 +377,16 @@ export function buildPlotPlannerPrompt(params: {
     '阶段: 继续中期 | 切换中期 | 收束长期（三选一）',
     '长期目标: 本卷 / 最终要达成的局面（未到收束阶段保持稳定，不轻易改）',
     '中期目标: 当前阶段（通常 3–10 楼）要达成的目标',
-    '短期目标: 接下来 1–3 楼要达成的目标',
+    '短期目标: 接下来 1–3 楼要达成的目标（每次运行都写成新的、更具体的目标；出现【停滞告警】时必须改写，不得原样重复）',
     '下一步: 本轮之后谁做什么、局面怎么变（具体到人和动作，不替玩家做决定）',
     '本轮推进: 写手本轮正文必须实现的推进（1–2 句，局面层面的变化）',
     '伏笔: 埋 <新伏笔> / 收 <已有伏笔>（无则留空）',
     '禁则: 本轮不能发生的 1–2 条（如提前兑现长期目标、替玩家决定行动、违背设定）',
+    `规则: 短期目标只能有效有限楼数${stallThreshold > 0 ? `（停滞阈值 ${stallThreshold} 楼）` : ''}；若提示中出现【停滞告警】，本轮必须改写短期目标——推进为更具体的下一步，或收束后切换——原样重复或省略会被引擎拒绝并要求重交。`,
     ...(director?.adaptive
-      ? [`下次刷新: K（可选；2–${maxInterval} 的整数，表示 K 楼后再运行导演）`]
+      ? [
+          `下次刷新: K（可选；${minGapFloor}–${maxInterval} 的整数，表示 K 楼后再运行导演${spacingFloor > 0 ? `；最低间隔 ${spacingFloor} 楼，不得低于此值` : ''}）`,
+        ]
       : []),
     ...(hasLoreIndex
       ? [`如需给写手临时看某条尚未命中的世界书词条，可在块外附 \`<lore>L003, L017</lore>\`（最多 ${PLANNER_LORE_MAX_PROMOTIONS} 条）。`]
@@ -439,6 +453,22 @@ export function buildPlotPlannerPrompt(params: {
         `【上一次导演指令（第 ${dstate.directiveFloor ?? dstate.lastDirectorFloor} 楼）】\n${dstate.directive}`,
       );
     }
+    const stall = director.stall;
+    if (stall && stall.threshold > 0 && g?.short) {
+      if (stall.stalled) {
+        directorSections.push(
+          [
+            '【停滞告警】',
+            `短期目标「${g.short}」自第 ${stall.goalSetFloor ?? 0} 楼设定以来已连续 ${stall.age} 楼未改写（停滞阈值 ${stall.threshold} 楼；期间写手回执 ${stall.receipts} 条）。`,
+            '本轮必须改写短期目标：把它推进为更具体、更小的下一步，或收束旧目标后切换到新的短期目标 / 中期目标。原样重复旧短期目标（或省略短期目标）会被引擎拒绝并要求重交。',
+          ].join('\n'),
+        );
+      } else {
+        directorSections.push(
+          `【账本时效】短期目标自第 ${stall.goalSetFloor ?? 0} 楼设定，已保持 ${stall.age} 楼（停滞阈值 ${stall.threshold} 楼，期间写手回执 ${stall.receipts} 条）。`,
+        );
+      }
+    }
     const receipts = (dstate?.receipts ?? []).filter((r) => r.floor > (dstate?.lastDirectorFloor ?? -1));
     if (receipts.length > 0) {
       directorSections.push(
@@ -451,8 +481,8 @@ export function buildPlotPlannerPrompt(params: {
         `当前已提交楼层：${director.floors}`,
         `上次导演运行：${dstate && dstate.lastDirectorFloor >= 0 ? `第 ${dstate.lastDirectorFloor} 楼` : '尚未运行'}`,
         director.adaptive
-          ? `调度：自适应（可在输出里给「下次刷新: K」，2–${director.maxInterval} 楼；不给则按每 ${director.interval} 楼）。`
-          : `调度：固定每 ${director.interval} 楼运行一次。`,
+          ? `调度：自适应（可在输出里给「下次刷新: K」，${minGapFloor}–${director.maxInterval} 楼；不给则按每 ${director.interval} 楼）${spacingFloor > 0 ? `；最低间隔 ${spacingFloor} 楼，K 低于此值会被提升到 ${spacingFloor} 楼` : ''}。`
+          : `调度：固定每 ${Math.max(director.interval, spacingFloor)} 楼运行一次${spacingFloor > 0 ? `（最低间隔 ${spacingFloor} 楼）` : ''}。`,
       ].join('\n'),
     );
   }

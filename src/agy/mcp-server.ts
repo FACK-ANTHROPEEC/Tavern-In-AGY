@@ -1263,7 +1263,7 @@ server.registerTool(
               ? committed.ok
                 ? `Plot plan saved: ${committed.displayName ?? 'QRF'} [PLOT_READY]`
                 : committed.retryable
-                  ? `Plot plan failed: ${committed.reason ?? 'unknown error'}. Fix the format (one <director>...</director> block with 本轮推进) and submit the same jobId again; do not reply [PLOT_READY] until it is saved.`
+                  ? `Plot plan failed: ${committed.reason ?? 'unknown error'}. Fix the problem (one valid <director>...</director> block with 本轮推进; a stalled 短期目标 must be rewritten, not repeated) and submit the same jobId again; do not reply [PLOT_READY] until it is saved.`
                   : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
               : committed.ok
                 ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]${budgetTag}`
@@ -4709,8 +4709,8 @@ registerAppAction(
 registerAppAction(
   'story_app_update_table_db_config',
   {
-    title: 'Update Structured Memory Database & QRF Plot Planner Config',
-    description: 'Persist TableDB settings, QRF Plot Planner settings, or optional directorMode linkage.',
+    title: 'Update Structured Memory Database & Story Director Config',
+    description: 'Persist TableDB settings, story director (剧情导演) settings, or optional directorMode linkage.',
     inputSchema: {
       tableDatabase: z
         .object({
@@ -4738,6 +4738,8 @@ registerAppAction(
           adaptive: z.boolean().optional(),
           maxInterval: z.number().int().min(2).max(60).optional(),
           retryLimit: z.number().int().min(0).max(5).optional(),
+          minSpacing: z.number().int().min(0).max(60).optional(),
+          stallFloors: z.number().int().min(0).max(200).optional(),
         })
         .optional(),
       enableDirectorMode: z.boolean().optional(),

@@ -14,14 +14,21 @@ import {
   applyDirectorFailure,
   applyDirectorSuccess,
   clampDirectorInterval,
+  computeDirectorStall,
   createDirectorState,
   directorFloorShift,
+  directorSpacingFloor,
   ensureDirectorState,
   formatDirectorLedgerText,
   isDirectorDue,
   parseDirectorOutput,
   shiftDirectorStateOnRollback,
 } from '../src/core/story-director.js';
+import {
+  buildPlotPlanSubagentJobPrompt,
+  commitPlotPlanSubagentResult,
+  enqueuePlotPlanSubagentJob,
+} from '../src/agy/table-db-runner.js';
 
 describe('story director: output parsing', () => {
   it('reads the goal ledger and the directive out of a <director> block', () => {
@@ -126,12 +133,106 @@ describe('story director: scheduling', () => {
     expect(directorFloorShift([2, 3], 5, 4)).toBe(3);
     expect(directorFloorShift([2, 3], 2, 4)).toBe(2);
     const state = ensureDirectorState(
-      { ...createDirectorState(0), nextDirectorFloor: 8, lastDirectorFloor: 4 },
+      { ...createDirectorState(0), nextDirectorFloor: 8, lastDirectorFloor: 4, goalSetFloor: 4 },
       0,
     );
     const shifted = shiftDirectorStateOnRollback(state, [1, 2], 3);
     expect(shifted.nextDirectorFloor).toBe(6);
     expect(shifted.lastDirectorFloor).toBe(2);
+    expect(shifted.goalSetFloor).toBe(2);
+  });
+
+  it('raises an adaptive 下次刷新 below minSpacing and records a warning', () => {
+    const parsed = parseDirectorOutput('<director>\n本轮推进: 推进\n下次刷新: 7\n</director>', {
+      enableChronicleRecall: false,
+      adaptive: true,
+      maxInterval: 60,
+      minSpacing: 12,
+    });
+    expect(parsed.ok).toBe(true);
+    expect(parsed.nextRefresh).toBe(12);
+    expect(parsed.warnings.join('\n')).toContain('低于最低间隔 12 楼');
+    const enough = parseDirectorOutput('<director>\n本轮推进: 推进\n下次刷新: 15\n</director>', {
+      enableChronicleRecall: false,
+      adaptive: true,
+      maxInterval: 60,
+      minSpacing: 12,
+    });
+    expect(enough.nextRefresh).toBe(15);
+    expect(enough.warnings).toEqual([]);
+  });
+
+  it('rejects a stalled short-term goal that is repeated (even with punctuation changes) or omitted', () => {
+    const stall = { age: 44, threshold: 40, stalled: true, receipts: 2, prevShort: '潜入钟楼' };
+    const base = ['阶段: 继续中期', '长期目标: L', '中期目标: M', '下一步: N', '本轮推进: 推进'];
+    const wrap = (lines: string[]) => `<director>\n${lines.join('\n')}\n</director>`;
+
+    const same = parseDirectorOutput(wrap([...base, '短期目标: 潜入钟楼。']), { enableChronicleRecall: false, stall });
+    expect(same.ok).toBe(false);
+    expect(same.retryable).toBe(true);
+    expect(same.reason).toContain('原样重复');
+    expect(same.reason).toContain('已连续 44 楼未改写（停滞阈值 40 楼）');
+
+    const omitted = parseDirectorOutput(wrap(base), { enableChronicleRecall: false, stall });
+    expect(omitted.ok).toBe(false);
+    expect(omitted.retryable).toBe(true);
+    expect(omitted.reason).toContain('缺省');
+
+    const rewritten = parseDirectorOutput(wrap([...base, '短期目标: 打开钟楼侧门并摸上二层楼梯']), {
+      enableChronicleRecall: false,
+      stall,
+    });
+    expect(rewritten.ok).toBe(true);
+
+    // Before the threshold the same goal is accepted.
+    const fresh = parseDirectorOutput(wrap([...base, '短期目标: 潜入钟楼']), {
+      enableChronicleRecall: false,
+      stall: { ...stall, age: 10, stalled: false },
+    });
+    expect(fresh.ok).toBe(true);
+  });
+
+  it('resets the stall clock only when the short-term goal changes', () => {
+    const g = (short: string) => ({ long: 'L', mid: 'M', short, next: 'N' });
+    const params = { interval: 20, adaptive: false, maxInterval: 60 };
+    const first = applyDirectorSuccess(createDirectorState(0), { runFloor: 0, goals: g('S1'), directive: 'd', ...params });
+    expect(first.goalSetFloor).toBe(0);
+    const same = applyDirectorSuccess(first, { runFloor: 20, goals: g('S1'), directive: 'd', ...params });
+    expect(same.goalSetFloor).toBe(0);
+    expect(computeDirectorStall(same, 39, 40).stalled).toBe(false);
+    expect(computeDirectorStall(same, 40, 40).stalled).toBe(true);
+    expect(computeDirectorStall(same, 40, 0).stalled).toBe(false);
+    const changed = applyDirectorSuccess(same, { runFloor: 40, goals: g('S2'), directive: 'd', ...params });
+    expect(changed.goalSetFloor).toBe(40);
+    expect(computeDirectorStall(changed, 60, 40).stalled).toBe(false);
+  });
+
+  it('never schedules two director runs closer than minSpacing', () => {
+    expect(directorSpacingFloor(0)).toBe(0);
+    expect(directorSpacingFloor(1)).toBe(0);
+    expect(directorSpacingFloor(12)).toBe(12);
+    expect(clampDirectorInterval(7, 60, 12)).toBe(12);
+    expect(clampDirectorInterval(5, 10, 30)).toBe(10);
+    const state = createDirectorState(0);
+    const adaptive = applyDirectorSuccess(state, {
+      runFloor: 10,
+      directive: 'd',
+      nextRefresh: 5,
+      interval: 20,
+      adaptive: true,
+      maxInterval: 60,
+      minSpacing: 12,
+    });
+    expect(adaptive.nextDirectorFloor).toBe(22);
+    const fixed = applyDirectorSuccess(state, {
+      runFloor: 10,
+      directive: 'd',
+      interval: 4,
+      adaptive: false,
+      maxInterval: 60,
+      minSpacing: 12,
+    });
+    expect(fixed.nextDirectorFloor).toBe(22);
   });
 
   it('renders the ledger block for the writer', () => {
@@ -317,5 +418,151 @@ describe('story director: end-to-end loop', () => {
     const prompt3 = boot3.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
     expect(prompt3).toContain('写手回执');
     expect(prompt3).toContain('侧门打开了一半');
+  });
+});
+
+describe('story director: stall guard (minSpacing style)', () => {
+  let dataDir: string;
+  let storage: TavernStorage;
+
+  beforeEach(() => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-director-stall-'));
+    vi.stubEnv('TAVERN_DATA_DIR', dataDir);
+    storage = new TavernStorage(dataDir);
+    storage.saveCard({
+      id: 'hero',
+      name: '林雾',
+      description: '海港书店店主。',
+      personality: '沉稳。',
+      scenario: '雨夜书店。',
+      firstMessage: '雨。',
+      messageExample: '',
+      systemPrompt: '',
+      postHistoryInstructions: '',
+      tags: [],
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({
+      activeCardId: 'hero',
+      directorMode: true,
+      plotPlanner: {
+        enabled: true,
+        contextTurns: 6,
+        includeTableDbContext: false,
+        enableChronicleRecall: false,
+        customPrompt: '',
+        interval: 20,
+        stallFloors: 40,
+      },
+    });
+    const log = new StoryLogStore(dataDir);
+    log.appendTurn('hero', { userMessage: '第一句', narrative: '一。' });
+    log.appendTurn('hero', { userMessage: '第二句', narrative: '二。' });
+    storage.saveStoryDirectorState('hero', {
+      anchor: 0,
+      nextDirectorFloor: 20,
+      lastDirectorFloor: 0,
+      goals: { long: '查清钟楼真相', mid: '拿到钟楼钥匙', short: '潜入钟楼', next: '用旧铜钥匙开侧门' },
+      goalSetFloor: 0,
+      directive: '【本轮推进】侧门被打开一半',
+      directiveFloor: 0,
+      receipts: [{ floor: 1, note: '侧门开了一条缝' }],
+      history: [{ floor: 0, ok: true, nextRefresh: 20 }],
+      updatedAt: new Date().toISOString(),
+    });
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it('flags the stalled goal in the task prompt and rejects a verbatim repeat until it is rewritten', () => {
+    // The goal was set at floor 0; the job runs at floor 42 → 42 floors without a rewrite (threshold 40).
+    const job = enqueuePlotPlanSubagentJob(storage, {
+      storyKey: 'hero',
+      cardId: 'hero',
+      userInput: '第三句',
+      inputHash: 'h',
+      runFloor: 42,
+    });
+    const built = buildPlotPlanSubagentJobPrompt(storage, job, 0);
+    expect(built).not.toBeNull();
+    const promptText = built!.systemMessage;
+    expect(promptText).toContain('【停滞告警】');
+    expect(promptText).toContain('已连续 42 楼未改写（停滞阈值 40 楼');
+    expect(promptText).toContain('期间写手回执 1 条');
+    expect(promptText).toContain('Short-term goal STALLED');
+    expect(promptText).toContain('规则: 短期目标只能有效有限楼数（停滞阈值 40 楼）');
+
+    const block = (short: string) =>
+      [
+        '<director>',
+        '阶段: 继续中期',
+        '长期目标: 查清钟楼真相',
+        '中期目标: 拿到钟楼钥匙',
+        `短期目标: ${short}`,
+        '下一步: 用旧铜钥匙开侧门',
+        '本轮推进: 侧门被打开一半',
+        '</director>',
+      ].join('\n');
+
+    const repeat = commitPlotPlanSubagentResult(storage, job, block('潜入钟楼！'), 0);
+    expect(repeat.ok).toBe(false);
+    expect(repeat.retryable).toBe(true);
+    expect(repeat.reason).toContain('原样重复');
+    expect(repeat.reason).toContain('停滞阈值 40 楼');
+    // The rejected attempt keeps the ledger; only the failure is recorded.
+    const afterRepeat = storage.getStoryDirectorState('hero');
+    expect(afterRepeat?.goals?.short).toBe('潜入钟楼');
+    expect(afterRepeat?.goalSetFloor).toBe(0);
+    expect(afterRepeat?.history.at(-1)?.ok).toBe(false);
+
+    const rewritten = commitPlotPlanSubagentResult(storage, job, block('打开钟楼侧门并摸上二层楼梯'), 0);
+    expect(rewritten.ok).toBe(true);
+    const state = storage.getStoryDirectorState('hero');
+    expect(state?.goals?.short).toBe('打开钟楼侧门并摸上二层楼梯');
+    expect(state?.goalSetFloor).toBe(42);
+    expect(state?.nextDirectorFloor).toBe(62);
+    expect(state?.receipts).toEqual([]);
+  });
+
+  it('records a minSpacing warning in the history when the adaptive interval was raised', () => {
+    storage.saveConfig({ activeCardId: 'hero', plotPlanner: { enabled: true, adaptive: true, minSpacing: 12 } });
+    storage.saveStoryDirectorState('hero', {
+      ...storage.getStoryDirectorState('hero')!,
+      goalSetFloor: 0,
+    });
+    // A fresh goal at floor 2 (not stalled): age 2 < threshold 40.
+    const job = enqueuePlotPlanSubagentJob(storage, {
+      storyKey: 'hero',
+      cardId: 'hero',
+      userInput: '第三句',
+      inputHash: 'h',
+      runFloor: 2,
+    });
+    const built = buildPlotPlanSubagentJobPrompt(storage, job, 0);
+    expect(built!.systemMessage).toContain('最低间隔 12 楼');
+    const res = commitPlotPlanSubagentResult(
+      storage,
+      job,
+      [
+        '<director>',
+        '阶段: 继续中期',
+        '长期目标: 查清钟楼真相',
+        '中期目标: 拿到钟楼钥匙',
+        '短期目标: 摸到侧门钥匙孔',
+        '下一步: 试钥匙',
+        '本轮推进: 钥匙插进锁孔',
+        '下次刷新: 5',
+        '</director>',
+      ].join('\n'),
+      0,
+    );
+    expect(res.ok).toBe(true);
+    const state = storage.getStoryDirectorState('hero');
+    expect(state?.goalSetFloor).toBe(2);
+    expect(state?.nextDirectorFloor).toBe(14);
+    expect(state?.history.at(-1)?.warnings?.join('\n')).toContain('低于最低间隔 12 楼');
   });
 });

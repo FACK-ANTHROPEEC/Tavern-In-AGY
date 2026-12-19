@@ -248,6 +248,44 @@ export function TableDatabaseSettings({
             </div>
           </div>
 
+          <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+            <div>
+              <strong>导演最低间隔（相邻两次运行）</strong>
+              <div className="muted">0 = 不限制；开启后自适应「下次刷新」与固定间隔都不会低于此值（同 RUBY minSpacing）</div>
+            </div>
+            <div className="row-actions" style={{ gap: 6 }}>
+              {[0, 4, 8, 12, 20].map((n) => (
+                <button
+                  key={n}
+                  className={`btn btn-xs ${plotCfg.minSpacing === n ? 'btn-primary' : ''}`}
+                  disabled={busy}
+                  onClick={() => void runAction(() => onSaveConfig({ plotPlanner: { minSpacing: n } }))}
+                >
+                  {n === 0 ? '不限' : `${n} 楼`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+            <div>
+              <strong>短期目标停滞阈值</strong>
+              <div className="muted">短期目标连续 N 楼未改写即判定停滞，下一次导演必须改写短期目标（0 = 关闭，默认 40）</div>
+            </div>
+            <div className="row-actions" style={{ gap: 6 }}>
+              {[0, 20, 40, 60, 80].map((n) => (
+                <button
+                  key={n}
+                  className={`btn btn-xs ${plotCfg.stallFloors === n ? 'btn-primary' : ''}`}
+                  disabled={busy}
+                  onClick={() => void runAction(() => onSaveConfig({ plotPlanner: { stallFloors: n } }))}
+                >
+                  {n === 0 ? '关闭' : `${n} 楼`}
+                </button>
+              ))}
+            </div>
+          </div>
+
           <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12, marginBottom: 10 }}>
             <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
               <input

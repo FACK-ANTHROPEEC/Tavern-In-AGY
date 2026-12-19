@@ -19,6 +19,8 @@ import {
 import {
   applyDirectorFailure,
   applyDirectorSuccess,
+  computeDirectorStall,
+  directorSpacingFloor,
   ensureDirectorState,
   parseDirectorOutput,
 } from '../core/story-director.js';
@@ -1027,13 +1029,28 @@ export async function runExternalApiPlotPlan(
     }
 
     const rawText = extractAssistantTextFromProxyBody(body);
+    const floors = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(storyKey).length;
+      } catch {
+        return 0;
+      }
+    })();
+    const stateBase = ensureDirectorState(storage.getStoryDirectorState(storyKey), floors);
+    const stall = computeDirectorStall(stateBase, floors, plotCfg.stallFloors);
     const parsed = parseDirectorOutput(rawText, {
       enableChronicleRecall: plotCfg.enableChronicleRecall,
       adaptive: plotCfg.adaptive,
       maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      stall,
     });
     if (!parsed.ok) {
-      return { ok: false, summary: '剧情规划返回为空，降级直接落笔', recalledCodes: [] };
+      return {
+        ok: false,
+        summary: `剧情导演输出无效（${parsed.reason ?? '未知'}），降级直接落笔`,
+        recalledCodes: [],
+      };
     }
 
     const latestShared = storage.getSession(DEFAULT_SESSION_ID);
@@ -1048,10 +1065,9 @@ export async function runExternalApiPlotPlan(
     };
     storage.saveSession(latestShared);
 
-    const floors = new StoryLogStore(storage.rootDir).readTurns(storyKey).length;
     storage.saveStoryDirectorState(
       storyKey,
-      applyDirectorSuccess(ensureDirectorState(storage.getStoryDirectorState(storyKey), floors), {
+      applyDirectorSuccess(stateBase, {
         runFloor: floors,
         goals: parsed.goals,
         directive: parsed.directive,
@@ -1059,6 +1075,8 @@ export async function runExternalApiPlotPlan(
         interval: plotCfg.interval,
         adaptive: plotCfg.adaptive,
         maxInterval: plotCfg.maxInterval,
+        minSpacing: plotCfg.minSpacing,
+        warnings: parsed.warnings,
       }),
     );
 
@@ -1139,21 +1157,24 @@ export function buildPlotPlanSubagentJobPrompt(
       return 0;
     }
   })();
-  const directorState = ensureDirectorState(
-    storage.getStoryDirectorState(job.storyKey),
-    typeof job.runFloor === 'number' ? job.runFloor : floors,
-  );
+  const runFloorForJob = typeof job.runFloor === 'number' ? job.runFloor : floors;
+  const directorState = ensureDirectorState(storage.getStoryDirectorState(job.storyKey), runFloorForJob);
+  const stall = computeDirectorStall(directorState, runFloorForJob, plotCfg.stallFloors);
+  const spacingFloor = directorSpacingFloor(plotCfg.minSpacing);
   const prompt = assemblePlotPromptFromStorage(storage, {
     storyKey: job.storyKey,
     card,
     userInput: job.plotRequest.userInput,
     incremental,
     director: {
-      floors: typeof job.runFloor === 'number' ? job.runFloor : floors,
+      floors: runFloorForJob,
       state: directorState,
       interval: plotCfg.interval,
       adaptive: plotCfg.adaptive,
       maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      stallFloors: plotCfg.stallFloors,
+      stall,
     },
   });
 
@@ -1163,12 +1184,17 @@ export function buildPlotPlanSubagentJobPrompt(
     '[Pre-Generation Plot Plan Delivery Contract]',
     `- jobId: ${job.jobId}`,
     `- remainingAfterThis: ${remainingAfterPop}`,
-    `Output ONLY one \`<director>...</director>\` block (阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则${plotCfg.adaptive ? ' / 下次刷新' : ''}), plus optional \`<recall>AM000x</recall>\`${loreHint} outside the block when needed. Do NOT write story prose.`,
+    `Output ONLY one \`<director>...</director>\` block (阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则${plotCfg.adaptive ? ' / 下次刷新' : ''}), plus optional \`<recall>AM000x</recall>\`${loreHint} outside the block when needed. Do NOT write story prose.${plotCfg.adaptive && spacingFloor > 0 ? ` 下次刷新 must be between ${Math.min(plotCfg.maxInterval, spacingFloor)} and ${plotCfg.maxInterval} floors.` : ''}`,
+    ...(stall.stalled
+      ? [
+          `Short-term goal STALLED (【停滞告警】): 短期目标 has not been rewritten for ${stall.age} floors (threshold ${stall.threshold}). You MUST output a new, more concrete 短期目标 this run; repeating the old one is rejected.`,
+        ]
+      : []),
     'Submit it immediately via `call_mcp_tool`:',
     '  ServerName: "tavern-in-agy_tavern-in-agy"',
     '  ToolName: "story_update_state"',
     `  Arguments: { "analysisCommit": { "jobId": "${job.jobId}", "content": "<your <director> block${extraTagHint}>" } }`,
-    'If the tool answers "Plot plan failed" because of missing fields or a missing block, fix the format and submit the same jobId again (up to the configured retry limit).',
+    'If the tool answers "Plot plan failed" because of missing fields, a missing block, or a stalled 短期目标 that was not rewritten, fix the problem and submit the same jobId again (up to the configured retry limit).',
     'After the tool succeeds, reply with ONLY 1 concise line and `[PLOT_READY]`.',
   ].join('\n');
 
@@ -1197,11 +1223,6 @@ export function commitPlotPlanSubagentResult(
 } {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
-  const parsed = parseDirectorOutput(content, {
-    enableChronicleRecall: plotCfg.enableChronicleRecall,
-    adaptive: plotCfg.adaptive,
-    maxInterval: plotCfg.maxInterval,
-  });
   const floors = (() => {
     try {
       return new StoryLogStore(storage.rootDir).readTurns(job.storyKey).length;
@@ -1211,6 +1232,13 @@ export function commitPlotPlanSubagentResult(
   })();
   const runFloor = typeof job.runFloor === 'number' ? job.runFloor : floors;
   const stateBase = ensureDirectorState(storage.getStoryDirectorState(job.storyKey), runFloor);
+  const parsed = parseDirectorOutput(content, {
+    enableChronicleRecall: plotCfg.enableChronicleRecall,
+    adaptive: plotCfg.adaptive,
+    maxInterval: plotCfg.maxInterval,
+    minSpacing: plotCfg.minSpacing,
+    stall: computeDirectorStall(stateBase, runFloor, plotCfg.stallFloors),
+  });
   if (!parsed.ok) {
     const reason = parsed.reason ?? '导演输出无效';
     storage.saveStoryDirectorState(
@@ -1254,6 +1282,8 @@ export function commitPlotPlanSubagentResult(
       interval: plotCfg.interval,
       adaptive: plotCfg.adaptive,
       maxInterval: plotCfg.maxInterval,
+      minSpacing: plotCfg.minSpacing,
+      warnings: parsed.warnings,
     }),
   );
 

@@ -172,6 +172,10 @@ export interface PlotPlannerConfig {
   maxInterval: number;
   /** Retries when the director output cannot be parsed (default 2, same as RUBY's retryLimit) */
   retryLimit: number;
+  /** Minimum floors between two director runs; 0 = no limit (same default as RUBY's minSpacing) */
+  minSpacing: number;
+  /** Short-term goal stall threshold: unchanged for N floors → the next run must rewrite it (0 = off) */
+  stallFloors: number;
 }
 
 export interface PendingPlotPlan {
@@ -210,6 +214,8 @@ export const DEFAULT_PLOT_PLANNER_CONFIG: PlotPlannerConfig = {
   adaptive: false,
   maxInterval: 60,
   retryLimit: 2,
+  minSpacing: 0,
+  stallFloors: 40,
 };
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -268,5 +274,7 @@ export function resolvePlotPlannerConfig(
     adaptive: r.adaptive === true,
     maxInterval: clampInt(r.maxInterval, DEFAULT_PLOT_PLANNER_CONFIG.maxInterval, 2, 60),
     retryLimit: clampInt(r.retryLimit, DEFAULT_PLOT_PLANNER_CONFIG.retryLimit, 0, 5),
+    minSpacing: clampInt(r.minSpacing, DEFAULT_PLOT_PLANNER_CONFIG.minSpacing, 0, 60),
+    stallFloors: clampInt(r.stallFloors, DEFAULT_PLOT_PLANNER_CONFIG.stallFloors, 0, 200),
   };
 }
