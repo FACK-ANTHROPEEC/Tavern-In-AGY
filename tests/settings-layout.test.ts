@@ -36,6 +36,35 @@ describe('settings layout: analyzer merged into 记忆 → 结构化数据库', 
   });
 });
 
+describe('settings layout: shared executor controls live in the database card', () => {
+  const analyzerSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'PeriodicAnalyzerSettings.tsx'), 'utf8');
+
+  it('renders the executor / tier selection as executorSection of the database overview card', () => {
+    expect(appSrc).toContain("executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}");
+    expect(appSrc).toContain('<SharedExecutorSettings');
+    const execIdx = tableDbSrc.indexOf('{executorSection}');
+    const afterIdx = tableDbSrc.indexOf('{afterOverview}');
+    expect(execIdx).toBeGreaterThan(-1);
+    expect(execIdx).toBeLessThan(afterIdx);
+    // The executor slot belongs to the overview card, i.e. before the sheet editor / merged analyzer card.
+    expect(execIdx).toBeLessThan(tableDbSrc.indexOf('Multi-sheet tabs & interactive table editor'));
+  });
+
+  it('keeps the executor selects in SharedExecutorSettings and only a pointer in the analyzer card', () => {
+    const mainIdx = analyzerSrc.indexOf('export function PeriodicAnalyzerSettings(');
+    expect(mainIdx).toBeGreaterThan(-1);
+    const sharedSrc = analyzerSrc.slice(0, mainIdx);
+    const mainSrc = analyzerSrc.slice(mainIdx);
+    expect(sharedSrc).toContain('export function SharedExecutorSettings(');
+    expect(sharedSrc).toContain('value="external_api"');
+    expect(sharedSrc).toContain('flash_lite');
+    expect(mainSrc).not.toContain('分析执行器');
+    expect(mainSrc).not.toContain('子智能体档位');
+    expect(mainSrc).not.toContain("value={cfg.executor}");
+    expect(mainSrc).toContain('共享后台执行器');
+  });
+});
+
 describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
   it('defines the five functional groups and switches on stateSubTab', () => {
     expect(appSrc).toContain(

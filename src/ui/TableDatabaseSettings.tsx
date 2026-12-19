@@ -40,6 +40,8 @@ interface TableDatabaseSettingsProps {
   onRefresh: () => Promise<void>;
   /** Merged 「周期档案分析」 card rendered between the database overview and the sheet editor. */
   afterOverview?: React.ReactNode;
+  /** Shared background executor controls (executor / tier / external API), rendered in the overview card. */
+  executorSection?: React.ReactNode;
 }
 
 function fmtTime(ts?: number): string {
@@ -61,6 +63,7 @@ export function TableDatabaseSettings({
   onExportTemplate,
   onRefresh,
   afterOverview,
+  executorSection,
 }: TableDatabaseSettingsProps) {
   const dbCfg = resolveTableDatabaseConfig(status?.config);
   const plotCfg = resolvePlotPlannerConfig(status?.plotPlanner);
@@ -226,7 +229,7 @@ export function TableDatabaseSettings({
 
           {externalIncomplete && (
             <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-              ⚠ 共享执行器已设为外部副模型 API，但尚未在本页「周期档案分析」填写完整 API 地址/模型名（运行期将安全降级跳过）。
+              ⚠ 共享执行器已设为外部副模型 API，但尚未在「结构化数据库」栏的「共享后台执行器」填写完整 API 地址/模型名（运行期将安全降级跳过）。
             </div>
           )}
         </div>
@@ -520,9 +523,11 @@ export function TableDatabaseSettings({
 
         {status?.directorMode === false && status?.sharedExecutor === 'subagent' && dbCfg.enabled && (
           <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-            ⚠ 当前为非导演模式且执行器为子智能体：自动填表需开启「单窗口导演模式」，或在下方「周期档案分析」切换为外部副模型 API（仍支持下方手动触发）。
+            ⚠ 当前为非导演模式且执行器为子智能体：自动填表需开启「单窗口导演模式」，或在下方「共享后台执行器」切换为外部副模型 API（仍支持下方手动触发）。
           </div>
         )}
+
+        {executorSection}
 
         <div className="row-actions" style={{ flexWrap: 'wrap', gap: 6, marginTop: 8 }}>
           <button

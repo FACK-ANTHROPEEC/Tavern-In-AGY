@@ -21,6 +21,7 @@ import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
 import {
   PeriodicAnalyzerSettings,
+  SharedExecutorSettings,
   type AnalyzerStatusSummary,
 } from './PeriodicAnalyzerSettings';
 import {
@@ -3629,29 +3630,60 @@ export function AppView() {
             };
 
             // 周期档案分析（上层动态档案）并入「结构化数据库」栏，与底层表库共用同一套状态/执行器。
+            const saveAnalyzerConfig = async (payload: Record<string, unknown>) => {
+              const app = appRef.current;
+              if (!app) return;
+              const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+              const sc = res?.structuredContent as
+                | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
+                | undefined;
+              if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                setData((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                        ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                      }
+                    : prev,
+                );
+              }
+              setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+            };
+
+            const fetchAnalyzerModels = async (params: { url?: string; apiKey?: string }) => {
+              const app = appRef.current;
+              if (!app) return [];
+              const res = await callAppTool(
+                app,
+                'story_app_fetch_analyzer_models',
+                params as Record<string, unknown>,
+                { timeout: 35_000 },
+              );
+              const sc = res?.structuredContent as
+                | { ok?: boolean; models?: string[]; error?: string }
+                | undefined;
+              setStatusMsg(
+                sc?.ok
+                  ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
+                  : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
+              );
+              return sc?.models ?? [];
+            };
+
+            // 共享后台执行器（执行器选择 / 子智能体档位 / 外部 API）放在「结构化记忆数据库」主卡片内。
+            const executorSettingsNode = (
+              <SharedExecutorSettings
+                status={data.analyzerStatus}
+                onSaveConfig={saveAnalyzerConfig}
+                onFetchModels={fetchAnalyzerModels}
+              />
+            );
+
             const analyzerSettingsNode = (
               <PeriodicAnalyzerSettings
                 status={data.analyzerStatus}
-                onSaveConfig={async (payload) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
-                    setData((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
-                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
-                          }
-                        : prev,
-                    );
-                  }
-                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
-                }}
+                onSaveConfig={saveAnalyzerConfig}
                 onRunTasks={async (params) => {
                   if (pendingSend) {
                     setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
@@ -3706,25 +3738,6 @@ export function AppView() {
                     setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
                   }
                   setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
-                }}
-                onFetchModels={async (params) => {
-                  const app = appRef.current;
-                  if (!app) return [];
-                  const res = await callAppTool(
-                    app,
-                    'story_app_fetch_analyzer_models',
-                    params as Record<string, unknown>,
-                    { timeout: 35_000 },
-                  );
-                  const sc = res?.structuredContent as
-                    | { ok?: boolean; models?: string[]; error?: string }
-                    | undefined;
-                  setStatusMsg(
-                    sc?.ok
-                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
-                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
-                  );
-                  return sc?.models ?? [];
                 }}
                 onUpdateEntry={async (params) => {
                   const app = appRef.current;
@@ -3927,6 +3940,7 @@ export function AppView() {
                       }
                     }}
                     afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}
+                    executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}
                   />
                 ) : (
               <>
