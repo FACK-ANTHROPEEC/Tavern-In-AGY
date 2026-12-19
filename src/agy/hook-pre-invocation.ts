@@ -182,7 +182,7 @@ export function handlePreInvocation(
     if (shared.plannerLease?.conversationId === convId) {
       // Pops this turn's plot job (the director enqueued it at the front of the queue); once the
       // queue is empty — later model calls of the same turn — nothing is injected again.
-      const rescued = popAndBuildNextSubagentJob(storage);
+      const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
       return rescued ? inject(rescued.systemMessage) : {};
     }
     if (shared.writerLease?.conversationId === convId) {

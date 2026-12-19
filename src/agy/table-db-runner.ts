@@ -6,11 +6,14 @@ import {
 } from '../core/analyzer-engine.js';
 import {
   buildPlannerLoreIndex,
-  buildPlannerMatchedLoreText,
+  buildPlannerMatchedLoreEntries,
   buildPlotPlannerPrompt,
+  formatPlannerMatchedLoreBlocks,
   parsePlotPlanOutput,
   resolvePromotedLoreFromEntries,
+  type PlannerIncrementalState,
   type PlannerLoreEntry,
+  type PlannerPromptState,
 } from '../core/plot-planner.js';
 import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
@@ -862,7 +865,13 @@ function getPlannerLorebooks(storage: TavernStorage, card: CharacterCard, storyK
 
 function assemblePlotPromptFromStorage(
   storage: TavernStorage,
-  params: { storyKey: string; card: CharacterCard; userInput: string },
+  params: {
+    storyKey: string;
+    card: CharacterCard;
+    userInput: string;
+    /** Set for a reused planner: render only what changed since its previous task. */
+    incremental?: PlannerIncrementalState;
+  },
 ) {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
@@ -875,11 +884,13 @@ function assemblePlotPromptFromStorage(
   // Strictly respect independent switches: only read TableDB / RUBY if their own switches are ON
   let tableDbOverview = '';
   let hasChronicleCodes = false;
+  let tableDbSections: string[] = [];
   if (dbCfg.enabled && plotCfg.includeTableDbContext) {
     const dbState = storage.getStoryTableDatabase(params.storyKey);
     const ov = buildTableDbOverviewForPlanner(dbState);
     tableDbOverview = ov.overviewText;
     hasChronicleCodes = ov.hasChronicleCodes;
+    tableDbSections = ov.sections;
   }
 
   const rubyArchiveLorebook = analyzerCfg.enabled
@@ -898,7 +909,8 @@ function assemblePlotPromptFromStorage(
       .flatMap((t) => [t.userMessage ?? '', t.narrative ?? '']),
     params.userInput,
   ].filter((text) => text.trim().length > 0);
-  const loreMatchedText = buildPlannerMatchedLoreText(loreBooks, scanMessages, loreIndex);
+  const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex);
+  const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore.entries, matchedLore.skipped);
 
   return {
     ...buildPlotPlannerPrompt({
@@ -913,6 +925,9 @@ function assemblePlotPromptFromStorage(
       rubyArchiveLorebook,
       loreIndexText: loreIndex.indexText,
       loreMatchedText,
+      matchedLoreEntries: matchedLore.entries,
+      tableDbSections,
+      incremental: params.incremental,
     }),
     // The ids exactly as shown to the planner. Its answer is resolved against this list, not a
     // later rebuild: ids are positional, and the world book may change while the planner runs.
@@ -1069,14 +1084,29 @@ export function buildPlotPlanSubagentJobPrompt(
   storage: TavernStorage,
   job: PendingAnalyzerTaskJob,
   remainingAfterPop: number,
-): { systemMessage: string; loreSnapshot: PlannerLoreEntry[] } | null {
+  /** The conversation receiving the prompt (when known); only its own lease may go incremental. */
+  requesterConversationId?: string,
+): { systemMessage: string; loreSnapshot: PlannerLoreEntry[]; plannerContext: PlannerPromptState } | null {
   if (!job.plotRequest) return null;
   const card = storage.getCard(job.cardId);
   if (!card) return null;
+  // A reused planner keeps its earlier task in context, so it only receives what changed since then
+  // (new / changed entries, changed table rows, new archive entries, new turns). A freshly spawned
+  // planner has no lease yet (or its lease was just retired) and gets the full task.
+  const lease = storage.getSession(DEFAULT_SESSION_ID).plannerLease;
+  const incremental: PlannerIncrementalState | undefined =
+    lease && (!requesterConversationId || lease.conversationId === requesterConversationId)
+      ? {
+          digests: lease.plannerPromptDigests ?? {},
+          seenEntries: lease.seenLorebookKeys ?? [],
+          lastTurnIndex: lease.servedFloor ?? 0,
+        }
+      : undefined;
   const prompt = assemblePlotPromptFromStorage(storage, {
     storyKey: job.storyKey,
     card,
     userInput: job.plotRequest.userInput,
+    incremental,
   });
 
   const loreHint = prompt.loreSnapshot.length > 0 ? ' / `<lore>L00x</lore>`' : '';
@@ -1095,6 +1125,7 @@ export function buildPlotPlanSubagentJobPrompt(
   return {
     systemMessage: `${prompt.systemPrompt}\n\n---\n\n${prompt.userPrompt}\n\n---\n\n${commitContract}`,
     loreSnapshot: prompt.loreSnapshot,
+    plannerContext: prompt.state,
   };
 }
 

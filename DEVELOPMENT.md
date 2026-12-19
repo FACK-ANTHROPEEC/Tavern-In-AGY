@@ -100,7 +100,7 @@ TavernInAGY/
    - **唤醒即注入**：被导演 `send_message` 唤醒的租约子体（写手 / 规划），其本轮材料改由 `PreInvocation` 钩子**注入**（规划子体弹出当轮 plot 任务、写手生成增量并记 `lastDeltaPullTurnId`），走与全新子体 SessionStart 相同的 ≤20 KB 字节分块通道。实测中约 8.6 千字 / 19.7 KB 的工具返回也会被宿主判为过大并落盘成 `output.txt`，子体没有读文件的工具；`story_get_state{pullTurnContext}` 与 `{pullAnalyzerJob}`（过长时按 `jobPart: 2..N` 分片）只作为没收到注入时的兜底。
    - **静态块只补发一次**：Author's Note 与记忆契约随写手首轮启动包下发，租约记下它们的摘要（`staticPromptDigest`），只有摘要变化时增量里才重发这两段；脚本注入提示每轮只随增量交付一次，交付后即从共享会话清空。
    - **退役条件**（任一命中即销毁旧写手并重新派发干净写手）：服务轮数达上限（默认 8 轮）、上下文占用达上限（默认 10 万 token，取子体 transcript 最新一次模型调用的 `input_tokens + cache_read_tokens`）、故事作用域变更（换卡/换存档/换人设/换预设/换模型档位）、**卡 / 预设 / 世界书集合的内容指纹变化**（`computeLeaseContentKey`，只换 id 不换正文不触发）、已服务楼层被编辑或回滚、`/rp off` 或导演模式关闭。
-   - 前置剧情规划子智能体同样按租约跨轮复用，按增强/纯净/`self` 分别派发到独立定义 `story-plot-planner-enhanced` / `story-plot-planner`（`resolveDirectorSubagentTypes` 的 `plannerType`），不复用后台分析子体的类型；被唤醒的规划子体由 `PreInvocation` 钩子弹出当轮 plot 任务并注入，`story_get_state{pullAnalyzerJob:true}`（过长时按 `jobPart: 2..N` 分片）仅作兜底；**后台分析子智能体（`story-analyzer`）仍然用完即毁**，不登记租约。
+   - 前置剧情规划子智能体同样按租约跨轮复用，按增强/纯净/`self` 分别派发到独立定义 `story-plot-planner-enhanced` / `story-plot-planner`（`resolveDirectorSubagentTypes` 的 `plannerType`），不复用后台分析子体的类型；被唤醒的规划子体由 `PreInvocation` 钩子弹出当轮 plot 任务并注入，`story_get_state{pullAnalyzerJob:true}`（过长时按 `jobPart: 2..N` 分片）仅作兜底；任务对复用规划是**增量**的（`【本轮增量任务】`：只列新增或变化的命中词条、变化的表行、新档案条目与上次服务之后的新楼层，世界书索引仅在变化时重发），全新规划仍拿完整版；**后台分析子智能体（`story-analyzer`）仍然用完即毁**，不登记租约。
 
 3. **UI 与交互打磨（v0.7.3）**：
    - 已彻底移除旧版「无状态单轮模式」与旧内置「快捷走法选项」横条，导演模式下自动隐藏多余的「✨ 分支续写」；

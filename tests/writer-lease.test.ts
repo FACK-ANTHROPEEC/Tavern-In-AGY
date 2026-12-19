@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { TavernStorage } from '../src/core/storage.js';
+import { StoryLogStore } from '../src/core/story-log.js';
 import { formatWriterDispatch } from '../src/core/story-turn-handoff.js';
 import { buildDefaultTableTemplate } from '../src/core/table-db-defaults.js';
 import { applyTableEditCommands, createStoryTableDatabaseState } from '../src/core/table-db-engine.js';
@@ -940,5 +941,111 @@ describe('writer and planner leases across turns', () => {
       storage,
     );
     expect(wake.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n')).toContain('[Current Story Turn · Delta]');
+  });
+
+  it('sends a reused planner only what changed since its previous task', async () => {
+    storage.saveLorebook({
+      id: 'book-lh',
+      name: '灯塔书',
+      scanDepth: 4,
+      tokenBudget: 4096,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: [
+        {
+          uid: 'lh1',
+          keys: ['灯塔'],
+          secondaryKeys: [],
+          selective: false,
+          selectiveLogic: 0,
+          constant: false,
+          content: 'LIGHTHOUSE_LORE_BODY',
+          comment: '灯塔',
+          enabled: true,
+          order: 10,
+          position: 'after_char',
+        },
+      ],
+    });
+    storage.saveConfig({
+      activeLorebookIds: ['book-lh'],
+      tableDatabase: resolveTableDatabaseConfig({ enabled: true }),
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+    });
+    const db = createStoryTableDatabaseState('hero', 'hero', buildDefaultTableTemplate());
+    applyTableEditCommands(db, ['sheet_chronicle'], [
+      { op: 'insertRow', tableIdx: 0, values: { '0': '20:00', '1': '书店', '2': '初始纪要内容', '3': '初遇', '4': 'AM0001' } },
+    ]);
+    storage.saveStoryTableDatabase('hero', db);
+    const plannerConv = 'sub-plot-1';
+    const pdir = path.join(homeDir, '.gemini', 'antigravity', 'brain', plannerConv, '.system_generated', 'logs');
+    fs.mkdirSync(pdir, { recursive: true });
+    fs.writeFileSync(
+      path.join(pdir, 'transcript.jsonl'),
+      JSON.stringify({ type: 'GENERIC', input_tokens: 1200, cache_read_tokens: 300 }) + '\n',
+    );
+    const injectText = (steps?: Array<{ systemMessage: { systemMessage: string } }>) =>
+      (steps ?? []).map((s) => s.systemMessage.systemMessage).join('\n');
+
+    // Turn 1: a freshly spawned planner gets the full task.
+    const first = markerOf('灯塔 第一句');
+    const boot = handleSessionStart(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    );
+    const firstText = injectText(boot.injectSteps);
+    expect(firstText).toContain('【世界书索引');
+    expect(firstText).toContain('【本轮已命中的世界书词条（全文）】');
+    expect(firstText).toContain('LIGHTHOUSE_LORE_BODY');
+    // The planner sees the chronicle as a compact index (code, time, summary), not the full rows.
+    expect(firstText).toContain('- AM0001');
+    expect(firstText).toContain('初遇');
+    expect(firstText).not.toContain('【本轮增量任务】');
+    const job1 = firstText.match(/- jobId:\s*(\S+)/)?.[1] ?? '';
+    expect((await call('story_update_state', { analysisCommit: { jobId: job1, content: '<plot>第一轮推进占位</plot>' } })).analysisCommit.ok).toBe(true);
+    const lease1 = storage.getSession('default').plannerLease!;
+    expect(lease1.turnsServed).toBe(1);
+    expect(lease1.plannerPromptDigests?.index).toBeTruthy();
+    expect(lease1.seenLorebookKeys?.length ?? 0).toBeGreaterThan(0);
+
+    // Turn 2: the reused planner gets an incremental task without the unchanged parts.
+    const second = markerOf('灯塔 第二句');
+    expect(second).toContain(`send_message(Recipient="${plannerConv}"`);
+    const wake2 = handlePreInvocation(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: formatLeaseWakeUp('planner', turnIdOf(second)), invocationNum: 1 },
+      storage,
+    );
+    const secondText = injectText(wake2.injectSteps);
+    expect(secondText).toContain('【本轮增量任务】');
+    expect(secondText).toContain('[Pre-Generation Plot Plan Delivery Contract]');
+    expect(secondText).toContain('灯塔 第二句');
+    expect(secondText).not.toContain('【世界书索引');
+    expect(secondText).not.toContain('LIGHTHOUSE_LORE_BODY');
+    expect(secondText).not.toContain('初遇');
+    expect(secondText).not.toContain('【本轮已命中的世界书词条（全文）】');
+    const job2 = secondText.match(/- jobId:\s*(\S+)/)?.[1] ?? '';
+    expect((await call('story_update_state', { analysisCommit: { jobId: job2, content: '<plot>第二轮推进占位</plot>' } })).analysisCommit.ok).toBe(true);
+    expect(storage.getSession('default').plannerLease?.turnsServed).toBe(2);
+
+    // Turn 3: only the new floor and the new table row are sent.
+    new StoryLogStore(path.join(dataDir)).appendTurn('hero', { userMessage: 'NEW_TURN_INPUT', narrative: 'NEW_TURN_PROSE' });
+    const updatedDb = JSON.parse(JSON.stringify(storage.getStoryTableDatabase('hero')));
+    applyTableEditCommands(updatedDb, ['sheet_chronicle'], [
+      { op: 'insertRow', tableIdx: 0, values: { '0': '21:00', '1': '码头', '2': '第二阶段纪要', '3': '码头', '4': 'AM0002' } },
+    ]);
+    storage.saveStoryTableDatabase('hero', updatedDb);
+    const third = markerOf('灯塔 第三句');
+    const wake3 = handlePreInvocation(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: formatLeaseWakeUp('planner', turnIdOf(third)), invocationNum: 1 },
+      storage,
+    );
+    const thirdText = injectText(wake3.injectSteps);
+    expect(thirdText).toContain('【本轮增量任务】');
+    expect(thirdText).toContain('- AM0002');
+    expect(thirdText).toContain('【近期剧情（新增 1 轮）】');
+    expect(thirdText).toContain('NEW_TURN_PROSE');
+    expect(thirdText).not.toContain('初遇');
+    expect(thirdText).not.toContain('LIGHTHOUSE_LORE_BODY');
   });
 });

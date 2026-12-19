@@ -830,6 +830,8 @@ export interface PoppedSubagentJobBundle {
  */
 export function popAndBuildNextSubagentJob(
   storage: TavernStorage,
+  /** The conversation the prompt is handed to; a plot task is only incremental for its leased planner. */
+  options?: { conversationId?: string },
 ): PoppedSubagentJobBundle | null {
   const config = storage.getConfig();
   const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
@@ -894,13 +896,15 @@ export function popAndBuildNextSubagentJob(
 
     if (kind === 'plot_plan') {
       if (!plotActive) continue;
-      const built = buildPlotPlanSubagentJobPrompt(storage, job, freshQueue.length);
+      const built = buildPlotPlanSubagentJobPrompt(storage, job, freshQueue.length, options?.conversationId);
       if (!built) continue;
       const updatedJob: PendingAnalyzerTaskJob = {
         ...job,
         createdAt: now,
         // Keep the world-book ids the planner is being shown, so its answer resolves against them.
         ...(built.loreSnapshot.length > 0 ? { loreSnapshot: built.loreSnapshot } : {}),
+        // What this (full or incremental) task carried, applied to the planner lease on commit.
+        plannerContext: built.plannerContext,
       };
       shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
       shared.activeAnalyzerJob = updatedJob;

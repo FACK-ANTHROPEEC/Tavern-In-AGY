@@ -288,6 +288,8 @@ export interface AgentLease {
   seenLorebookKeys?: string[];
   /** Digest of the static prompt blocks (Author's Note + memory contract) the lease already holds. */
   staticPromptDigest?: string;
+  /** Planner lease only: section digests (e.g. `index`) of the task prompt it already holds, for incremental tasks. */
+  plannerPromptDigests?: Record<string, string>;
   /** Highest floor index this lease has already committed. */
   servedFloor: number;
   /** Epoch (ms) when the lease was opened. */
@@ -478,6 +480,15 @@ export interface PendingAnalyzerTaskJob {
    * made while the planner ran from pointing an id at a different entry.
    */
   loreSnapshot?: Array<{ id: string; bookId: string; uid: string; comment: string }>;
+  /**
+   * State of the (incremental) task prompt built for this job: applied to the planner lease when
+   * the plan is committed, so the next task only carries what changed since.
+   */
+  plannerContext?: {
+    digests: Record<string, string>;
+    seenEntries: string[];
+    lastTurnIndex: number;
+  };
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';

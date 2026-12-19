@@ -1200,6 +1200,9 @@ server.registerTool(
   },
   async (args) => {
     if (args.analysisCommit) {
+      // A plot task carries the incremental state of the prompt it was built from; the job is
+      // cleared on commit, so keep it for the lease bookkeeping below.
+      const activeJobBeforeCommit = storage.getSession(DEFAULT_SESSION_ID).activeAnalyzerJob;
       const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
       const isPlotCommit = committed.jobKind === 'plot_plan';
       // The job is over: drop any chunked task parts kept for jobPart continuations.
@@ -1215,6 +1218,13 @@ server.registerTool(
         if (leaseSession.plannerLease) {
           leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
           leaseSession.plannerLease.lastUsedAt = Date.now();
+          const ctx = activeJobBeforeCommit?.plannerContext;
+          if (ctx) {
+            // So the next task for this planner only carries what changed since this one.
+            leaseSession.plannerLease.seenLorebookKeys = ctx.seenEntries;
+            leaseSession.plannerLease.plannerPromptDigests = ctx.digests;
+            leaseSession.plannerLease.servedFloor = ctx.lastTurnIndex;
+          }
           storage.saveSession(leaseSession);
         }
       }

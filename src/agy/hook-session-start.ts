@@ -142,7 +142,7 @@ export function handleSessionStart(
     if (analyzerQueueIsNewerOrSole) {
       // A subagent that already ran a job must never pop a second one when SessionStart re-fires.
       if (session.isAnalyzerSubagent) return {};
-      const analyzerJob = popAndBuildNextSubagentJob(storage);
+      const analyzerJob = popAndBuildNextSubagentJob(storage, { conversationId: convId });
       if (analyzerJob) {
         session.isAnalyzerSubagent = true;
         session.isWriterSubagent = true;

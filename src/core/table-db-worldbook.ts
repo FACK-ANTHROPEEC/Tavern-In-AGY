@@ -646,9 +646,9 @@ export function buildShujukuSummaryFromDbState(
  */
 export function buildTableDbOverviewForPlanner(
   state: StoryTableDatabaseState | null | undefined,
-): { overviewText: string; hasChronicleCodes: boolean } {
+): { overviewText: string; hasChronicleCodes: boolean; sections: string[] } {
   if (!state || !hasAnyDbDataRows(state)) {
-    return { overviewText: '', hasChronicleCodes: false };
+    return { overviewText: '', hasChronicleCodes: false, sections: [] };
   }
 
   const sections: string[] = [];
@@ -687,5 +687,6 @@ export function buildTableDbOverviewForPlanner(
   return {
     overviewText: sections.join('\n\n').slice(0, 12_000),
     hasChronicleCodes,
+    sections,
   };
 }
