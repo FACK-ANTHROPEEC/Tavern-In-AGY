@@ -204,6 +204,7 @@ export function PromptPaddingSettings({
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span className="muted" style={{ fontSize: 12 }}>抽取模式</span>
             <select
+              className="input"
               value={cfg.mode}
               disabled={busy}
               onChange={(e) => {
@@ -221,7 +222,7 @@ export function PromptPaddingSettings({
                     : '已切换为每轮随机抽取模式',
                 );
               }}
-              style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
+              style={{ flex: 1, maxWidth: 280 }}
             >
               <option value="random">每轮随机抽取一篇</option>
               <option value="fixed">固定指定一篇（利于跨轮 KV-Cache 缓存）</option>
@@ -232,6 +233,7 @@ export function PromptPaddingSettings({
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <span className="muted" style={{ fontSize: 12 }}>固定使用篇目</span>
               <select
+                className="input"
                 value={effectiveFixedId}
                 disabled={busy || selectableEntries.length === 0}
                 onChange={(e) => {
@@ -244,7 +246,7 @@ export function PromptPaddingSettings({
                     : {};
                   void applyPatch({ ...extra, fixedEntryId }, '已更新固定前置语料篇目');
                 }}
-                style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
+                style={{ flex: 1, maxWidth: 280 }}
               >
                 {selectableEntries.length === 0 ? (
                   <option value="">（当前语料池为空）</option>
@@ -264,11 +266,11 @@ export function PromptPaddingSettings({
               隔离标签开头指令（留空则使用内置默认强忽略指令）
             </div>
             <textarea
+              className="textarea"
               rows={2}
               value={ignoreInstrDraft}
               onChange={(e) => setIgnoreInstrDraft(e.target.value)}
               placeholder={DEFAULT_IGNORE_HINT}
-              style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
             />
           </div>
 
@@ -297,11 +299,11 @@ export function PromptPaddingSettings({
               </div>
             </div>
             <textarea
+              className="textarea"
               rows={4}
               value={customCorpusDraft}
               onChange={(e) => setCustomCorpusDraft(e.target.value)}
               placeholder={'第一篇自定义语料内容…\n---\n第二篇自定义语料内容…'}
-              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
 

@@ -169,50 +169,46 @@ export function SharedExecutorSettings({
         gap: 6,
       }}
     >
-      <div className="row" style={{ alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-        <div style={{ minWidth: 180 }}>
-          <strong style={{ fontSize: 12 }}>共享后台执行器</strong>
-          <div className="muted" style={{ fontSize: 11 }}>
-            结构化填表与下方「周期档案分析」共用。子智能体执行需开启单窗口导演模式；外部副模型 API 为纯后台异步。
-          </div>
-        </div>
-        <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <span className="muted" style={{ fontSize: 12 }}>执行器</span>
-          <select
-            className="input"
-            style={{ maxWidth: 240 }}
-            value={cfg.executor}
-            disabled={busy}
-            onChange={(e) =>
-              void savePatch({ executor: e.currentTarget.value as PeriodicAnalyzerExecutor })
-            }
-          >
-            <option value="subagent">AGY 子智能体（零第三方 Key）</option>
-            <option value="external_api">外部副模型 API（纯后台异步）</option>
-          </select>
-          {cfg.executor === 'subagent' && (
-            <>
-              <span className="muted" style={{ fontSize: 12, marginLeft: 6 }}>子智能体档位</span>
-              <select
-                className="input"
-                style={{ maxWidth: 200 }}
-                value={cfg.subagentModel}
-                disabled={busy}
-                onChange={(e) =>
-                  void savePatch({
-                    subagentModel: e.currentTarget.value as PeriodicAnalyzerSubagentModel,
-                  })
-                }
-              >
-                <option value="flash">flash（推荐 · 轻量快速）</option>
-                <option value="flash_lite">flash_lite（极速低耗）</option>
-                <option value="pro">pro（强推理大杯）</option>
-                <option value="inherit">inherit（跟随主写手）</option>
-              </select>
-            </>
-          )}
+      <div>
+        <strong style={{ fontSize: 12 }}>共享后台执行器</strong>
+        <div className="muted" style={{ fontSize: 11 }}>
+          结构化填表与下方「周期档案分析」共用。子智能体执行需开启单窗口导演模式；外部副模型 API 为纯后台异步。
         </div>
       </div>
+      <div className="row">
+        <span className="muted" style={{ fontSize: 12, minWidth: 84 }}>执行器</span>
+        <select
+          className="input"
+          value={cfg.executor}
+          disabled={busy}
+          onChange={(e) =>
+            void savePatch({ executor: e.currentTarget.value as PeriodicAnalyzerExecutor })
+          }
+        >
+          <option value="subagent">AGY 子智能体（零第三方 Key）</option>
+          <option value="external_api">外部副模型 API（纯后台异步）</option>
+        </select>
+      </div>
+      {cfg.executor === 'subagent' && (
+        <div className="row">
+          <span className="muted" style={{ fontSize: 12, minWidth: 84 }}>子智能体档位</span>
+          <select
+            className="input"
+            value={cfg.subagentModel}
+            disabled={busy}
+            onChange={(e) =>
+              void savePatch({
+                subagentModel: e.currentTarget.value as PeriodicAnalyzerSubagentModel,
+              })
+            }
+          >
+            <option value="flash">flash（推荐 · 轻量快速）</option>
+            <option value="flash_lite">flash_lite（极速低耗）</option>
+            <option value="pro">pro（强推理大杯）</option>
+            <option value="inherit">inherit（跟随主写手）</option>
+          </select>
+        </div>
+      )}
 
       {cfg.executor === 'subagent' ? (
         <div className="muted" style={{ fontSize: 11 }}>

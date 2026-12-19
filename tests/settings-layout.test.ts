@@ -65,6 +65,32 @@ describe('settings layout: shared executor controls live in the database card', 
   });
 });
 
+describe('settings layout: executor rows and themed text inputs', () => {
+  const analyzerSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'PeriodicAnalyzerSettings.tsx'), 'utf8');
+
+  it('gives the executor select and the subagent tier select a row each', () => {
+    const start = analyzerSrc.indexOf('export function SharedExecutorSettings(');
+    const end = analyzerSrc.indexOf('export function PeriodicAnalyzerSettings(');
+    const shared = analyzerSrc.slice(start, end);
+    expect(/<div className="row">\s*<span[^>]*>执行器<\/span>/.test(shared)).toBe(true);
+    expect(/<div className="row">\s*<span[^>]*>子智能体档位<\/span>/.test(shared)).toBe(true);
+    // The tier label is no longer inline next to the executor select.
+    expect(shared).not.toContain('marginLeft: 6');
+  });
+
+  it('styles 文本处理 textareas / selects with the shared .textarea / .input classes (like Author\'s Note)', () => {
+    for (const file of ['SensitiveFilterSettings.tsx', 'PromptPaddingSettings.tsx']) {
+      const src = fs.readFileSync(path.join(root, 'src', 'ui', file), 'utf8');
+      const textareas = src.match(/<textarea\b/g) ?? [];
+      expect(textareas.length).toBeGreaterThan(0);
+      expect(src.match(/<textarea\s*\n\s*className="textarea"/g)?.length ?? 0).toBe(textareas.length);
+      expect(src).not.toMatch(/<textarea\s*\n\s*rows=/);
+      const selects = src.match(/<select\b/g) ?? [];
+      expect(src.match(/<select\s*\n\s*className="input"/g)?.length ?? 0).toBe(selects.length);
+    }
+  });
+});
+
 describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
   it('defines the five functional groups and switches on stateSubTab', () => {
     expect(appSrc).toContain(

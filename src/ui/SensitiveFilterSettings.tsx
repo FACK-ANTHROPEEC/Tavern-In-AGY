@@ -211,11 +211,11 @@ export function SensitiveFilterSettings({
               </div>
             </div>
             <textarea
+              className="textarea"
               rows={4}
               value={customDraft}
               onChange={(e) => setCustomDraft(e.target.value)}
               placeholder={'# 每行一词，支持原词=注音覆写多音字：\n自定义词\n重逢=ㄔㄨㄥˊ ㄈㄥˊ'}
-              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
 
@@ -224,11 +224,11 @@ export function SensitiveFilterSettings({
               排除白名单（豁免内置词库中不想被过滤的字词，每行一词）
             </div>
             <textarea
+              className="textarea"
               rows={2}
               value={excludeDraft}
               onChange={(e) => setExcludeDraft(e.target.value)}
               placeholder={'裸\n乳'}
-              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
 
@@ -269,11 +269,11 @@ export function SensitiveFilterSettings({
               </button>
             </div>
             <textarea
+              className="textarea"
               rows={2}
               value={previewInput}
               onChange={(e) => setPreviewInput(e.target.value)}
               placeholder="输入任意测试句子，检查敏感词转台湾注音的效果…"
-              style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
             />
             {previewRes && (
               <div
