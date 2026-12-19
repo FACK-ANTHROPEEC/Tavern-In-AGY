@@ -232,6 +232,10 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     expect(director).toContain('Story Director · Turn Router · Reuse');
     expect(director).toContain('Story Director · Turn Router · Replace');
     expect(director).toContain('send_message');
+    // Progress notes in the main window: playful copy, no internal ids or type names leaked.
+    expect(director).toContain('Progress notes');
+    expect(director).toContain('喵～');
+    expect(director).toContain('jobId');
   });
 
   it('splits oversized system messages into UTF-8 byte-bounded injectSteps chunks without data loss', () => {
