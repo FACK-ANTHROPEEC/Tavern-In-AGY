@@ -3669,7 +3669,7 @@ export function AppView() {
                         }
                       }}
                     >
-                      🎬 前置剧情规划 (QRF){plotActive ? ' ●' : ''}
+                      🎬 剧情导演（阶段目标）{plotActive ? ' ●' : ''}
                     </button>
                   </div>
                 </div>

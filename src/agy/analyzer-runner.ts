@@ -29,6 +29,7 @@ import {
 } from '../core/analyzer-scheduler.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { resolvePlotPlannerConfig } from '../core/table-db-types.js';
 import {
   resolvePeriodicAnalyzerConfig,
   resolveTableDatabaseConfig,
@@ -1057,6 +1058,8 @@ export interface CommitSubagentAnalysisResult {
   sanitizedSummary?: string;
   remainingCount: number;
   reason?: string;
+  /** Director output was malformed: the same jobId may be resubmitted (within retryLimit). */
+  retryable?: boolean;
 }
 
 /**
@@ -1083,9 +1086,20 @@ export function commitSubagentAnalysisResult(
   const jobKind = job.kind ?? 'ruby_archive';
   if (jobKind === 'plot_plan') {
     const res = commitPlotPlanSubagentResult(storage, job, params.content, remainingCount);
+    const plotCfg = resolvePlotPlannerConfig(storage.getConfig().plotPlanner);
+    const attempts = (job.directorAttempts ?? 0) + 1;
+    const canRetry = Boolean(res.retryable) && !res.ok && attempts <= plotCfg.retryLimit;
     const latestShared = storage.getSession(DEFAULT_SESSION_ID);
-    latestShared.activeAnalyzerJob = undefined;
-    storage.saveSession(latestShared);
+    if (canRetry) {
+      // Keep the job active so the same jobId can be resubmitted with a corrected format.
+      if (latestShared.activeAnalyzerJob) {
+        latestShared.activeAnalyzerJob = { ...latestShared.activeAnalyzerJob, directorAttempts: attempts };
+        storage.saveSession(latestShared);
+      }
+    } else {
+      latestShared.activeAnalyzerJob = undefined;
+      storage.saveSession(latestShared);
+    }
     return {
       ok: res.ok,
       jobKind: 'plot_plan',
@@ -1098,6 +1112,7 @@ export function commitSubagentAnalysisResult(
         .filter(Boolean)
         .join('；') || undefined,
       reason: res.reason,
+      ...(canRetry ? { retryable: true } : {}),
     };
   }
 

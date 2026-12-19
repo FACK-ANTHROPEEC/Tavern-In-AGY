@@ -511,6 +511,7 @@ describe('writer and planner leases across turns', () => {
         includeTableDbContext: false,
         enableChronicleRecall: false,
         customPrompt: '',
+        interval: 1,
       },
     });
     const plannerConv = 'sub-plot-1';
@@ -565,6 +566,8 @@ describe('writer and planner leases across turns', () => {
 
     // Turn 3: the planner reached its turn threshold → killed and respawned; the writer stays leased.
     storage.saveConfig({ plannerLeaseMaxTurns: 2, writerLeaseMaxTurns: 8 });
+    // The director runs on a floor cycle (interval 1): advance one committed floor so it is due.
+    new StoryLogStore(path.join(dataDir)).appendTurn('hero', { userMessage: '第二句', narrative: '第二层正文。' });
     const third = markerOf('第三句');
     expect(third).toContain('[Story Director · Two-Stage Plot + Turn Router]');
     expect(third).toContain(`manage_subagents(Action="kill", ConversationIds=["${plannerConv}"])`);
@@ -974,7 +977,7 @@ describe('writer and planner leases across turns', () => {
     storage.saveConfig({
       activeLorebookIds: ['book-lh'],
       tableDatabase: resolveTableDatabaseConfig({ enabled: true }),
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', interval: 1 },
     });
     const db = createStoryTableDatabaseState('hero', 'hero', buildDefaultTableTemplate());
     applyTableEditCommands(db, ['sheet_chronicle'], [
@@ -1013,6 +1016,8 @@ describe('writer and planner leases across turns', () => {
     expect(lease1.seenLorebookKeys?.length ?? 0).toBeGreaterThan(0);
 
     // Turn 2: the reused planner gets an incremental task without the unchanged parts.
+    // The director runs on a floor cycle (interval 1): advance one committed floor so it is due.
+    new StoryLogStore(path.join(dataDir)).appendTurn('hero', { userMessage: 'FIRST_TURN_INPUT', narrative: 'FIRST_TURN_PROSE' });
     const second = markerOf('灯塔 第二句');
     expect(second).toContain(`send_message(Recipient="${plannerConv}"`);
     const wake2 = handlePreInvocation(

@@ -169,9 +169,9 @@ export function TableDatabaseSettings({
         <div className="card-box">
           <div className="row" style={{ alignItems: 'center' }}>
             <div>
-              <strong>🎬 前置剧情规划（QRF 两阶段导演）</strong>
+              <strong>🎬 剧情导演（阶段目标生成器）</strong>
               <div className="muted" style={{ marginTop: 2 }}>
-                写手落笔前先由轻量模型生成 <code>&lt;plot&gt;</code> 推进提纲；若结构化数据库已开启，可自动点名 <code>AM000x</code> 纪要并临时提权为蓝灯回溯。可独立开关，关闭零开销。
+                按楼层周期运行（默认每 20 楼，同 RUBY 导演周期）：维护长期 / 中期 / 短期目标账本，并下达本轮推进指令；写手每轮都带账本，提交时可附一行推进回执。可自动点名 <code>AM000x</code> 纪要并临时提权为蓝灯回溯。可独立开关，关闭零开销。
               </div>
             </div>
             <button
@@ -201,7 +201,7 @@ export function TableDatabaseSettings({
                 gap: 8,
               }}
             >
-              <span>⚠ 前置剧情规划仅在「单窗口导演模式」下生效，当前导演模式已关闭。</span>
+              <span>⚠ 剧情导演仅在「单窗口导演模式」下生效，当前导演模式已关闭。</span>
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy}
@@ -211,14 +211,14 @@ export function TableDatabaseSettings({
                   )
                 }
               >
-                一键开启导演模式并启用 QRF
+                一键开启导演模式并启用剧情导演
               </button>
             </div>
           )}
 
           <div className="mem-stats-bar" style={{ marginTop: 8 }}>
             <span>共享后台执行器：<strong>{executorLabel}</strong></span>
-            <span>关联记忆库：<strong>{dbCfg.enabled ? '已接入（含纪要索引）' : '未开启（独立纯剧情规划）'}</strong></span>
+            <span>关联记忆库：<strong>{dbCfg.enabled ? '已接入（含纪要索引）' : '未开启（独立导演）'}</strong></span>
           </div>
 
           {externalIncomplete && (
@@ -231,8 +231,81 @@ export function TableDatabaseSettings({
         <div className="card-box">
           <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
             <div>
-              <strong>规划参考近几轮剧情</strong>
-              <div className="muted">传给规划模型的近期正文轮数（1-30，默认 6）</div>
+              <strong>导演触发间隔（已提交楼层）</strong>
+              <div className="muted">每 N 楼运行一次（1-200，默认 20，同 RUBY 导演周期）</div>
+            </div>
+            <div className="row-actions" style={{ gap: 6 }}>
+              {[6, 10, 20, 30, 50].map((n) => (
+                <button
+                  key={n}
+                  className={`btn btn-xs ${plotCfg.interval === n ? 'btn-primary' : ''}`}
+                  disabled={busy}
+                  onClick={() => void runAction(() => onSaveConfig({ plotPlanner: { interval: n } }))}
+                >
+                  {n} 楼
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 12, fontSize: 12, marginBottom: 10 }}>
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              <input
+                type="checkbox"
+                checked={plotCfg.adaptive}
+                disabled={busy}
+                onChange={(e) =>
+                  void runAction(() =>
+                    onSaveConfig({ plotPlanner: { adaptive: e.currentTarget.checked } }),
+                  )
+                }
+              />
+              自适应间隔（导演可在输出里给「下次刷新: K」，2–{plotCfg.maxInterval} 楼）
+            </label>
+            {plotCfg.adaptive && (
+              <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                自适应上限
+                <select
+                  className="input"
+                  style={{ maxWidth: 90 }}
+                  value={plotCfg.maxInterval}
+                  disabled={busy}
+                  onChange={(e) =>
+                    void runAction(() =>
+                      onSaveConfig({ plotPlanner: { maxInterval: Number(e.currentTarget.value) } }),
+                    )
+                  }
+                >
+                  {[10, 20, 30, 45, 60].map((n) => (
+                    <option key={n} value={n}>{n} 楼</option>
+                  ))}
+                </select>
+              </label>
+            )}
+            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+              格式重试次数
+              <select
+                className="input"
+                style={{ maxWidth: 90 }}
+                value={plotCfg.retryLimit}
+                disabled={busy}
+                onChange={(e) =>
+                  void runAction(() =>
+                    onSaveConfig({ plotPlanner: { retryLimit: Number(e.currentTarget.value) } }),
+                  )
+                }
+              >
+                {[0, 1, 2, 3].map((n) => (
+                  <option key={n} value={n}>{n} 次</option>
+                ))}
+              </select>
+            </label>
+          </div>
+
+          <div className="row" style={{ alignItems: 'center', marginBottom: 8 }}>
+            <div>
+              <strong>导演参考近几轮剧情</strong>
+              <div className="muted">传给导演模型的近期正文轮数（1-30，默认 6）</div>
             </div>
             <div className="row-actions" style={{ gap: 6 }}>
               {[4, 6, 10, 15].map((n) => (
@@ -279,7 +352,7 @@ export function TableDatabaseSettings({
 
           {status?.sharedExecutor !== 'external_api' && (
             <div className="row" style={{ gap: 6, marginBottom: 10 }}>
-              <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>规划子体档位</span>
+              <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>导演子体档位</span>
               <select
                 className="input"
                 style={{ maxWidth: 240 }}
@@ -324,7 +397,7 @@ export function TableDatabaseSettings({
 
           <div>
             <div className="row" style={{ marginBottom: 4 }}>
-              <strong style={{ fontSize: 12 }}>自定义规划导演提示词（留空使用内置标准模板）</strong>
+              <strong style={{ fontSize: 12 }}>自定义剧情导演提示词（留空使用内置标准模板）</strong>
               <button
                 className="btn btn-xs btn-primary"
                 disabled={busy}
@@ -340,7 +413,7 @@ export function TableDatabaseSettings({
             <textarea
               className="input"
               rows={4}
-              placeholder="留空即使用默认 QRF 剧情规划指令（输出 <plot>...</plot> 及按需 <recall>AM000x</recall>）"
+              placeholder="留空即使用默认剧情导演指令（输出 <director>...</director> 目标账本与本轮推进，及按需 <recall>AM000x</recall>）"
               value={plotPromptDraft}
               onChange={(e) => setPlotPromptDraft(e.currentTarget.value)}
             />

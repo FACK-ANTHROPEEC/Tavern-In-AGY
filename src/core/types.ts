@@ -447,6 +447,35 @@ export interface PeriodicAnalyzerSecrets {
 
 export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
 
+/** The goal ledger the story director (阶段目标生成器) maintains for a playthrough. */
+export interface DirectorGoalSet {
+  long: string;
+  mid: string;
+  short: string;
+  next: string;
+}
+
+/**
+ * Per-playthrough scheduling + goal state of the story director. Floors are committed-turn counts
+ * (the story log length); the director runs only when `floors >= nextDirectorFloor`.
+ */
+export interface StoryDirectorState {
+  /** Floor count when the director was first armed. */
+  anchor: number;
+  /** Absolute floor count at which the director should run next. */
+  nextDirectorFloor: number;
+  /** Floor count of the last director run (-1 = never ran). */
+  lastDirectorFloor: number;
+  goals?: DirectorGoalSet;
+  /** Directive the writer follows (most recent director run). */
+  directive?: string;
+  directiveFloor?: number;
+  /** Writer receipts since the last director run: what the writer reports it advanced. */
+  receipts?: Array<{ floor: number; note: string }>;
+  history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number }>;
+  updatedAt: string;
+}
+
 export interface PendingAnalyzerTaskJob {
   jobId: string;
   /** Unified background job kind (defaults to 'ruby_archive' for backward compatibility) */
@@ -480,6 +509,10 @@ export interface PendingAnalyzerTaskJob {
    * made while the planner ran from pointing an id at a different entry.
    */
   loreSnapshot?: Array<{ id: string; bookId: string; uid: string; comment: string }>;
+  /** Floor count (committed turns) at which this director run was scheduled. */
+  runFloor?: number;
+  /** Retries of a director task whose output could not be parsed. */
+  directorAttempts?: number;
   /**
    * State of the (incremental) task prompt built for this job: applied to the planner lease when
    * the plan is committed, so the next task only carries what changed since.

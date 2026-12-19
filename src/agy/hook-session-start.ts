@@ -20,6 +20,7 @@ import {
 } from './table-db-runner.js';
 import { readRecentTranscriptTexts } from './transcript-reader.js';
 import { computeLeaseContentKey, computeLeaseSignature, computeServedFloorsHash, computeStaticPromptDigest, constantEntryToken } from '../core/writer-lease.js';
+import { formatDirectorLedgerText } from '../core/story-director.js';
 import {
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
@@ -381,6 +382,7 @@ export function handleSessionStart(
     currentUserInput: pendingDirectorInput || undefined,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
+    directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),
   });
 
   session.variables = bundle.variables;

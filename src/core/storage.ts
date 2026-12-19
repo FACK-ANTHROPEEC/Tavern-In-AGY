@@ -15,6 +15,7 @@ import {
   type RegexScript,
   type SessionRuntime,
   type SessionSnapshot,
+  type StoryDirectorState,
   type TavernConfig,
   type TavernHelperScript,
 } from './types.js';
@@ -565,6 +566,23 @@ export class TavernStorage {
     } finally {
       this.invalidateCache(p);
     }
+  }
+
+  // --- Per-Playthrough Story Director state (`director/<storyKey>.json`) ---
+  getStoryDirectorState(storyKey: string): StoryDirectorState | null {
+    return this.readJsonCached<StoryDirectorState>(
+      this.subPath('director', `${safeId(storyKey)}.json`),
+    );
+  }
+
+  saveStoryDirectorState(storyKey: string, state: StoryDirectorState): StoryDirectorState {
+    const p = this.subPath('director', `${safeId(storyKey)}.json`);
+    try {
+      writeJsonAtomic(p, state);
+    } finally {
+      this.invalidateCache(p);
+    }
+    return state;
   }
 
   // --- Per-Playthrough Structured Memory Database (`table-db/<storyKey>.json`) ---

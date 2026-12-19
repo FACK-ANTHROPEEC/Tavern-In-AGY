@@ -150,20 +150,28 @@ export interface TableDatabaseConfig {
 }
 
 export interface PlotPlannerConfig {
-  /** Master enable switch for QRF pre-generation plot planning (requires directorMode; false = strict zero-footprint) */
+  /** Master enable switch for the story director / stage-goal generator (requires directorMode; false = strict zero-footprint) */
   enabled: boolean;
-  /** Recent story turns fed to the plot planner (default 6) */
+  /** Recent story turns fed to the director (default 6) */
   contextTurns: number;
   /** Include active TableDB summary + chronicle index when TableDB is enabled (default true) */
   includeTableDbContext: boolean;
-  /** Automatically promote AM000x chronicle rows mentioned by the planner to temporary blue-light (default true) */
+  /** Automatically promote AM000x chronicle rows named by the director to temporary blue-light (default true) */
   enableChronicleRecall: boolean;
-  /** Custom system/director prompt override (empty = clean-room default plot planning prompt) */
+  /** Custom system prompt override (empty = clean-room default director prompt) */
   customPrompt: string;
-  /** Model tier passed to invoke_subagent for the plot-planner subagent (default 'inherit') */
+  /** Model tier passed to invoke_subagent for the director subagent (default 'inherit') */
   subagentModel?: SubagentModelTier;
   /** Optional model ID override when using shared external_api executor */
   externalModelOverride?: string;
+  /** Fixed scheduling interval in committed floors (same default as RUBY's director cycleLength: 20) */
+  interval: number;
+  /** Adaptive mode: the director may pick the next interval itself ("下次刷新: K", 2..maxInterval) */
+  adaptive: boolean;
+  /** Upper bound of the adaptive interval (default 60, same as RUBY's aggressive range) */
+  maxInterval: number;
+  /** Retries when the director output cannot be parsed (default 2, same as RUBY's retryLimit) */
+  retryLimit: number;
 }
 
 export interface PendingPlotPlan {
@@ -198,6 +206,10 @@ export const DEFAULT_PLOT_PLANNER_CONFIG: PlotPlannerConfig = {
   customPrompt: '',
   subagentModel: 'inherit',
   externalModelOverride: '',
+  interval: 20,
+  adaptive: false,
+  maxInterval: 60,
+  retryLimit: 2,
 };
 
 function clampInt(val: unknown, fallback: number, min: number, max: number): number {
@@ -252,5 +264,9 @@ export function resolvePlotPlannerConfig(
     customPrompt: typeof r.customPrompt === 'string' ? r.customPrompt : '',
     subagentModel: resolveSubagentModelTier(r.subagentModel, 'inherit'),
     externalModelOverride: typeof r.externalModelOverride === 'string' ? r.externalModelOverride.trim() : '',
+    interval: clampInt(r.interval, DEFAULT_PLOT_PLANNER_CONFIG.interval, 1, 200),
+    adaptive: r.adaptive === true,
+    maxInterval: clampInt(r.maxInterval, DEFAULT_PLOT_PLANNER_CONFIG.maxInterval, 2, 60),
+    retryLimit: clampInt(r.retryLimit, DEFAULT_PLOT_PLANNER_CONFIG.retryLimit, 0, 5),
   };
 }

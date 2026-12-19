@@ -11,10 +11,17 @@ import {
   formatPlannerMatchedLoreBlocks,
   parsePlotPlanOutput,
   resolvePromotedLoreFromEntries,
+  type DirectorPromptContext,
   type PlannerIncrementalState,
   type PlannerLoreEntry,
   type PlannerPromptState,
 } from '../core/plot-planner.js';
+import {
+  applyDirectorFailure,
+  applyDirectorSuccess,
+  ensureDirectorState,
+  parseDirectorOutput,
+} from '../core/story-director.js';
 import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
@@ -871,6 +878,8 @@ function assemblePlotPromptFromStorage(
     userInput: string;
     /** Set for a reused planner: render only what changed since its previous task. */
     incremental?: PlannerIncrementalState;
+    /** Story director ledger + schedule context. */
+    director?: DirectorPromptContext;
   },
 ) {
   const config = storage.getConfig();
@@ -928,6 +937,7 @@ function assemblePlotPromptFromStorage(
       matchedLoreEntries: matchedLore.entries,
       tableDbSections,
       incremental: params.incremental,
+      director: params.director,
     }),
     // The ids exactly as shown to the planner. Its answer is resolved against this list, not a
     // later rebuild: ids are positional, and the world book may change while the planner runs.
@@ -1017,8 +1027,12 @@ export async function runExternalApiPlotPlan(
     }
 
     const rawText = extractAssistantTextFromProxyBody(body);
-    const parsed = parsePlotPlanOutput(rawText, plotCfg.enableChronicleRecall);
-    if (!parsed.planText) {
+    const parsed = parseDirectorOutput(rawText, {
+      enableChronicleRecall: plotCfg.enableChronicleRecall,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+    });
+    if (!parsed.ok) {
       return { ok: false, summary: '剧情规划返回为空，降级直接落笔', recalledCodes: [] };
     }
 
@@ -1026,7 +1040,7 @@ export async function runExternalApiPlotPlan(
     const promotedLore = resolvePromotedLoreFromEntries(parsed.promotedLoreCodes, prompt.loreSnapshot);
     latestShared.pendingPlotPlan = {
       inputHash,
-      planText: parsed.planText,
+      planText: parsed.directive,
       recalledCodes: parsed.recalledCodes,
       ...(promotedLore.length > 0 ? { promotedLore } : {}),
       createdAt: Date.now(),
@@ -1034,9 +1048,23 @@ export async function runExternalApiPlotPlan(
     };
     storage.saveSession(latestShared);
 
+    const floors = new StoryLogStore(storage.rootDir).readTurns(storyKey).length;
+    storage.saveStoryDirectorState(
+      storyKey,
+      applyDirectorSuccess(ensureDirectorState(storage.getStoryDirectorState(storyKey), floors), {
+        runFloor: floors,
+        goals: parsed.goals,
+        directive: parsed.directive,
+        nextRefresh: parsed.nextRefresh,
+        interval: plotCfg.interval,
+        adaptive: plotCfg.adaptive,
+        maxInterval: plotCfg.maxInterval,
+      }),
+    );
+
     return {
       ok: true,
-      summary: `剧情规划完成（${parsed.planText.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}${promotedLore.length > 0 ? `，点名提权 ${promotedLore.length} 条世界书` : ''}）`,
+      summary: `剧情规划完成（${parsed.directive.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}${promotedLore.length > 0 ? `，点名提权 ${promotedLore.length} 条世界书` : ''}）`,
       recalledCodes: parsed.recalledCodes,
     };
   } catch (err) {
@@ -1050,7 +1078,7 @@ export async function runExternalApiPlotPlan(
 
 export function enqueuePlotPlanSubagentJob(
   storage: TavernStorage,
-  params: { storyKey: string; cardId: string; userInput: string; inputHash: string },
+  params: { storyKey: string; cardId: string; userInput: string; inputHash: string; runFloor?: number },
 ): PendingAnalyzerTaskJob {
   const now = Date.now();
   const job: PendingAnalyzerTaskJob = {
@@ -1060,9 +1088,10 @@ export function enqueuePlotPlanSubagentJob(
     cardId: params.cardId,
     presetId: '',
     taskKey: 'plot_plan',
-    displayName: '前置剧情规划 (QRF)',
+    displayName: '剧情导演（阶段目标）',
     source: 'auto',
     endOrdinal: 0,
+    ...(typeof params.runFloor === 'number' ? { runFloor: params.runFloor } : {}),
     createdAt: now,
     plotRequest: {
       userInput: params.userInput,
@@ -1102,23 +1131,44 @@ export function buildPlotPlanSubagentJobPrompt(
           lastTurnIndex: lease.servedFloor ?? 0,
         }
       : undefined;
+  const plotCfg = resolvePlotPlannerConfig(storage.getConfig().plotPlanner);
+  const floors = (() => {
+    try {
+      return new StoryLogStore(storage.rootDir).readTurns(job.storyKey).length;
+    } catch {
+      return 0;
+    }
+  })();
+  const directorState = ensureDirectorState(
+    storage.getStoryDirectorState(job.storyKey),
+    typeof job.runFloor === 'number' ? job.runFloor : floors,
+  );
   const prompt = assemblePlotPromptFromStorage(storage, {
     storyKey: job.storyKey,
     card,
     userInput: job.plotRequest.userInput,
     incremental,
+    director: {
+      floors: typeof job.runFloor === 'number' ? job.runFloor : floors,
+      state: directorState,
+      interval: plotCfg.interval,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+    },
   });
 
   const loreHint = prompt.loreSnapshot.length > 0 ? ' / `<lore>L00x</lore>`' : '';
+  const extraTagHint = loreHint ? ' and optional <recall>/<lore> tags' : '';
   const commitContract = [
     '[Pre-Generation Plot Plan Delivery Contract]',
     `- jobId: ${job.jobId}`,
     `- remainingAfterThis: ${remainingAfterPop}`,
-    `Output ONLY the \`<plot>...</plot>\` guidance block (and optional \`<recall>AM000x</recall>\`${loreHint} when needed). Do NOT write story prose.`,
+    `Output ONLY one \`<director>...</director>\` block (阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则${plotCfg.adaptive ? ' / 下次刷新' : ''}), plus optional \`<recall>AM000x</recall>\`${loreHint} outside the block when needed. Do NOT write story prose.`,
     'Submit it immediately via `call_mcp_tool`:',
     '  ServerName: "tavern-in-agy_tavern-in-agy"',
     '  ToolName: "story_update_state"',
-    `  Arguments: { "analysisCommit": { "jobId": "${job.jobId}", "content": "<your <plot> and optional <recall> output>" } }`,
+    `  Arguments: { "analysisCommit": { "jobId": "${job.jobId}", "content": "<your <director> block${extraTagHint}>" } }`,
+    'If the tool answers "Plot plan failed" because of missing fields or a missing block, fix the format and submit the same jobId again (up to the configured retry limit).',
     'After the tool succeeds, reply with ONLY 1 concise line and `[PLOT_READY]`.',
   ].join('\n');
 
@@ -1142,18 +1192,39 @@ export function commitPlotPlanSubagentResult(
   /** Titles of the world-book entries promoted for this turn's writer */
   promotedLore: string[];
   reason?: string;
+  /** Format failure a retry may fix (missing <director> block / fields). */
+  retryable?: boolean;
 } {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
-  const parsed = parsePlotPlanOutput(content, plotCfg.enableChronicleRecall);
-  if (!parsed.planText) {
+  const parsed = parseDirectorOutput(content, {
+    enableChronicleRecall: plotCfg.enableChronicleRecall,
+    adaptive: plotCfg.adaptive,
+    maxInterval: plotCfg.maxInterval,
+  });
+  const floors = (() => {
+    try {
+      return new StoryLogStore(storage.rootDir).readTurns(job.storyKey).length;
+    } catch {
+      return 0;
+    }
+  })();
+  const runFloor = typeof job.runFloor === 'number' ? job.runFloor : floors;
+  const stateBase = ensureDirectorState(storage.getStoryDirectorState(job.storyKey), runFloor);
+  if (!parsed.ok) {
+    const reason = parsed.reason ?? '导演输出无效';
+    storage.saveStoryDirectorState(
+      job.storyKey,
+      applyDirectorFailure(stateBase, { runFloor, reason }),
+    );
     return {
       ok: false,
       displayName: job.displayName,
       remainingCount,
       recalledCodes: [],
       promotedLore: [],
-      reason: '剧情规划输出为空',
+      reason,
+      retryable: parsed.retryable,
     };
   }
 
@@ -1164,13 +1235,27 @@ export function commitPlotPlanSubagentResult(
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   shared.pendingPlotPlan = {
     inputHash: job.plotRequest?.inputHash || '',
-    planText: parsed.planText,
+    planText: parsed.directive,
     recalledCodes: parsed.recalledCodes,
     ...(promotedLore.length > 0 ? { promotedLore } : {}),
     createdAt: Date.now(),
     storyKey: job.storyKey,
   };
   storage.saveSession(shared);
+
+  // Story director bookkeeping: the goal ledger + directive, and the next scheduled run.
+  storage.saveStoryDirectorState(
+    job.storyKey,
+    applyDirectorSuccess(stateBase, {
+      runFloor,
+      goals: parsed.goals,
+      directive: parsed.directive,
+      nextRefresh: parsed.nextRefresh,
+      interval: plotCfg.interval,
+      adaptive: plotCfg.adaptive,
+      maxInterval: plotCfg.maxInterval,
+    }),
+  );
 
   return {
     ok: true,

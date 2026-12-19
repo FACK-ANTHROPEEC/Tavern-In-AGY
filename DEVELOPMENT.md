@@ -65,7 +65,7 @@ TavernInAGY/
 │   ├── agents/story-writer.md     # 纯净互动小说写手 Agent（内联 story_commit_turn 签名，禁止动笔前查库）
 │   ├── agents/story-director.md   # 单窗口导演调度 Agent（中性 Turn Router；写手/规划跨轮复用租约，用满才销毁）
 │   ├── agents/story-writer-enhanced.md / story-analyzer*.md # 可选加强写手与周期分析子体
-│   ├── agents/story-plot-planner*.md # 前置剧情规划子体（纯净 / 加强；租约跨轮复用，经 story_update_state 提交 <plot>）
+│   ├── agents/story-plot-planner*.md # 剧情导演（阶段目标生成器）子体：维护目标账本并下达本轮推进指令
 │   ├── sidecars/im-bridge/sidecar.json # IM sidecar 清单
 │   ├── skills/rp/SKILL.md         # `/rp` 一键开玩与 `/rp off` 退出规范（单窗口零污染隔离）
 │   └── assets/logo.svg
@@ -100,6 +100,7 @@ TavernInAGY/
    - **唤醒即注入**：被导演 `send_message` 唤醒的租约子体（写手 / 规划），其本轮材料改由 `PreInvocation` 钩子**注入**（规划子体弹出当轮 plot 任务、写手生成增量并记 `lastDeltaPullTurnId`），走与全新子体 SessionStart 相同的 ≤20 KB 字节分块通道。实测中约 8.6 千字 / 19.7 KB 的工具返回也会被宿主判为过大并落盘成 `output.txt`，子体没有读文件的工具；`story_get_state{pullTurnContext}` 与 `{pullAnalyzerJob}`（过长时按 `jobPart: 2..N` 分片）只作为没收到注入时的兜底。
    - **静态块只补发一次**：Author's Note 与记忆契约随写手首轮启动包下发，租约记下它们的摘要（`staticPromptDigest`），只有摘要变化时增量里才重发这两段；脚本注入提示每轮只随增量交付一次，交付后即从共享会话清空。
    - **退役条件**（任一命中即销毁旧写手并重新派发干净写手）：服务轮数达上限（默认 8 轮）、上下文占用达上限（默认 10 万 token，取子体 transcript 最新一次模型调用的 `input_tokens + cache_read_tokens`）、故事作用域变更（换卡/换存档/换人设/换预设/换模型档位）、**卡 / 预设 / 世界书集合的内容指纹变化**（`computeLeaseContentKey`，只换 id 不换正文不触发）、已服务楼层被编辑或回滚、`/rp off` 或导演模式关闭。
+   - **剧情导演（阶段目标生成器）**：原先每轮都跑的 QRF「前置剧情规划」已改造为按楼层周期运行的剧情导演——默认每 20 楼一次（与 RUBY 导演的 `cycleLength` 一致），可开自适应（导演在输出里给「下次刷新: K」，夹到 2–上限），输出改为一个 `<director>` 块（阶段 / 长期 / 中期 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则）。导演维护每存档的**目标账本**（`director/<storyKey>.json`：目标、指令、调度、历史上限、写手回执），写手每轮都从启动包与增量里拿到 `[Director Ledger]`，本轮指令以 `[Director Plot Guidance]` 下发；写手提交时可用 `plotAdvance` 附一行回执，导演下轮读到。格式不合规时按 `retryLimit`（默认 2，同 RUBY）重试；楼层回滚时按 RUBY 的 `floorShift` 规则顺移调度楼层。设置项在「记忆 → 剧情导演（阶段目标）」。
    - 前置剧情规划子智能体同样按租约跨轮复用，按增强/纯净/`self` 分别派发到独立定义 `story-plot-planner-enhanced` / `story-plot-planner`（`resolveDirectorSubagentTypes` 的 `plannerType`），不复用后台分析子体的类型；被唤醒的规划子体由 `PreInvocation` 钩子弹出当轮 plot 任务并注入，`story_get_state{pullAnalyzerJob:true}`（过长时按 `jobPart: 2..N` 分片）仅作兜底；任务对复用规划是**增量**的（`【本轮增量任务】`：只列新增或变化的命中词条、变化的表行、新档案条目与上次服务之后的新楼层，世界书索引仅在变化时重发），全新规划仍拿完整版；**后台分析子智能体（`story-analyzer`）仍然用完即毁**，不登记租约。
 
 3. **UI 与交互打磨（v0.7.3）**：

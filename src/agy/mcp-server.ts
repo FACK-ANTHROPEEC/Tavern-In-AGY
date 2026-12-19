@@ -42,6 +42,11 @@ import {
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
+import {
+  appendDirectorReceipt,
+  ensureDirectorState,
+  shiftDirectorStateOnRollback,
+} from '../core/story-director.js';
 import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
@@ -822,6 +827,7 @@ server.registerTool(
       inventory: z.array(z.union([z.string(), z.number()])).nullish(),
       activeGoals: z.array(z.union([z.string(), z.number()])).nullish(),
       summary: z.string().nullish(),
+      plotAdvance: z.string().nullish().describe('One-line receipt for the story director: what did this floor advance or fulfil against the short-term goal?'),
       customFields: z.record(z.unknown()).nullish(),
       options: z
         .array(
@@ -947,6 +953,20 @@ server.registerTool(
         turn.index,
       );
       session.writerLease.lastUsedAt = Date.now();
+    }
+    // Story director receipt: the writer's one-line report of what this floor advanced.
+    const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';
+    if (plotAdvanceNote) {
+      const existingDirector = storage.getStoryDirectorState(storyKey);
+      if (existingDirector || resolvePlotPlannerConfig(config.plotPlanner).enabled) {
+        storage.saveStoryDirectorState(
+          storyKey,
+          appendDirectorReceipt(ensureDirectorState(existingDirector, turn.index), {
+            floor: turn.index,
+            note: plotAdvanceNote,
+          }),
+        );
+      }
     }
     session.latestOptions = normalizedOptions;
     session.directorTurnState = 'committed';
@@ -1242,7 +1262,9 @@ server.registerTool(
             text: isPlotCommit
               ? committed.ok
                 ? `Plot plan saved: ${committed.displayName ?? 'QRF'} [PLOT_READY]`
-                : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
+                : committed.retryable
+                  ? `Plot plan failed: ${committed.reason ?? 'unknown error'}. Fix the format (one <director>...</director> block with 本轮推进) and submit the same jobId again; do not reply [PLOT_READY] until it is saved.`
+                  : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
               : committed.ok
                 ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]${budgetTag}`
                 : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]${budgetTag}`,
@@ -4036,8 +4058,19 @@ registerAppAction(
   async ({ turnId, inclusive }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
+    const beforeRollback = storyLog.readTurns(storyKey);
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
     const remainingAfterRollback = storyLog.readTurns(storyKey);
+    // Story director schedule/goal floors follow the surviving indexes (RUBY floorShift rule).
+    const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
+    const deletedOldIndexes = beforeRollback.filter((t) => !survivingIds.has(t.turnId)).map((t) => t.index);
+    const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
+    if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
+      storage.saveStoryDirectorState(
+        storyKey,
+        shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
+      );
+    }
     const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
     syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
@@ -4701,6 +4734,10 @@ registerAppAction(
           customPrompt: z.string().optional(),
           subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
           externalModelOverride: z.string().optional(),
+          interval: z.number().int().min(1).max(200).optional(),
+          adaptive: z.boolean().optional(),
+          maxInterval: z.number().int().min(2).max(60).optional(),
+          retryLimit: z.number().int().min(0).max(5).optional(),
         })
         .optional(),
       enableDirectorMode: z.boolean().optional(),

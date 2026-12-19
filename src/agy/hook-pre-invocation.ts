@@ -51,6 +51,7 @@ import {
   resolveLeasePolicy,
 } from '../core/writer-lease.js';
 import type { HookOutput } from './hook-session-start.js';
+import { ensureDirectorState, isDirectorDue } from '../core/story-director.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
@@ -549,8 +550,21 @@ export function handlePreInvocation(
       storage.saveSession(shared);
     }
 
+    // ---- Story director schedule -----------------------------------------------------------
+    // The director runs on a cycle (fixed interval in committed floors, or an adaptive interval it
+    // chooses itself), not every turn like the old QRF planner.
+    const directorFloors = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey).length;
+      } catch {
+        return 0;
+      }
+    })();
+    const directorState = ensureDirectorState(storage.getStoryDirectorState(leaseStoryKey), directorFloors);
+    const directorDue = plotPlannerActive && isDirectorDue(directorState, directorFloors);
+
     // ---- Planner lease --------------------------------------------------------------------
-    // The plot planner is leased the same way as the writer; the background analyzer stays disposable.
+    // The story director subagent is leased the same way as the writer; the background analyzer stays disposable.
     const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
     const existingPlannerLease = shared.plannerLease;
     const plannerMeasured = existingPlannerLease
@@ -575,13 +589,13 @@ export function handlePreInvocation(
     });
     const reusePlanner = plannerSubagentActive && plannerVerdict.usable && Boolean(existingPlannerLease);
     // Set only when the retired planner is not named by a two-stage subagent marker below: the
-    // director still has to kill it (planner switched off, external_api executor, or no turn).
+    // director still has to kill it (planner switched off, external_api executor, or no run this turn).
     let plannerRetireNote = '';
     if (!reusePlanner && existingPlannerLease) {
       // Forget it, so the next turn does not try to kill it twice.
       shared.plannerLease = undefined;
       storage.saveSession(shared);
-      if (!plannerSubagentActive || !shared.pendingDirectorInput) {
+      if (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue) {
         plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
       }
     }
@@ -603,7 +617,7 @@ export function handlePreInvocation(
       (analyzerEnabled || tableDbEnabled) && analyzerCfg.executor === 'subagent'
         ? ` If the writer reply includes [PENDING_ANALYSIS:<count> model=<tier>...] (optional type=<agent>), dispatch \`${analyzerType}\` (or the specified type) via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="<tier>", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill it, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then strip the tag and reply with only the 1-line floor index.`
         : '';
-    if (plotPlannerActive && shared.pendingDirectorInput) {
+    if (directorDue && shared.pendingDirectorInput) {
       const activeSlotForPlot = config.activeChatSlots?.[card.id] || 'default';
       const storyKeyForPlot = resolveStoryKey(card.id, activeSlotForPlot);
       if (analyzerCfg.executor === 'external_api') {
@@ -623,6 +637,7 @@ export function handlePreInvocation(
         cardId: card.id,
         userInput: shared.pendingDirectorInput,
         inputHash: hashText(shared.pendingDirectorInput),
+        runFloor: directorFloors,
       });
       const plannerStep = reusePlanner && existingPlannerLease
         ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', turnId))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`

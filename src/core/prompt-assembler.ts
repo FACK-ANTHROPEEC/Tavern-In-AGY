@@ -145,8 +145,10 @@ export function assembleSessionStart(params: {
   currentUserInput?: string;
   /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
-  /** Optional QRF pre-generation plot plan guidance for this turn */
+  /** Optional director directive for this turn */
   plotPlanText?: string;
+  /** The story director's goal ledger (long / mid / short term + next step), sent every turn */
+  directorLedgerText?: string;
 }): SessionStartBundle {
   const {
     config,
@@ -159,6 +161,7 @@ export function assembleSessionStart(params: {
     currentUserInput,
     scriptInjectedPrompts,
     plotPlanText,
+    directorLedgerText,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -358,7 +361,10 @@ export function assembleSessionStart(params: {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
   }
 
-  // Optional QRF pre-generation plot guidance (only present when Plot Planner ran for this turn)
+  // Story director: the goal ledger is sent every turn; the directive only on a run's turn.
+  if (directorLedgerText && directorLedgerText.trim()) {
+    parts.push(directorLedgerText.trim());
+  }
   if (plotPlanText && plotPlanText.trim()) {
     parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
   }

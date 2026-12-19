@@ -3,7 +3,7 @@ import { cleanAnalyzerBodyText, extractAnalyzerBodyContent } from './analyzer-en
 import { scanLorebooks } from './lorebook-engine.js';
 import { stripThinkingBlocks } from './table-db-engine.js';
 import type { PlotPlannerConfig } from './table-db-types.js';
-import type { CharacterCard, LiveCharacterState, Lorebook, StoryTurn } from './types.js';
+import type { CharacterCard, LiveCharacterState, Lorebook, StoryDirectorState, StoryTurn } from './types.js';
 
 /** One world-book entry whose full text is shown to the planner this turn. */
 export interface PlannerMatchedLoreEntry {
@@ -303,6 +303,16 @@ export function resolvePromotedLoreFromEntries(
   return resolved;
 }
 
+/** Director (阶段目标生成器) context fed into the task prompt. */
+export interface DirectorPromptContext {
+  /** Committed floors (story turns) at the moment this run is dispatched. */
+  floors: number;
+  state?: StoryDirectorState;
+  interval: number;
+  adaptive: boolean;
+  maxInterval: number;
+}
+
 export function buildPlotPlannerPrompt(params: {
   config: PlotPlannerConfig;
   userInput: string;
@@ -323,6 +333,8 @@ export function buildPlotPlannerPrompt(params: {
   tableDbSections?: string[];
   /** Set for a reused planner: render only what changed since its previous task */
   incremental?: PlannerIncrementalState;
+  /** Story director goal ledger + schedule context. */
+  director?: DirectorPromptContext;
 }): PlotPlannerPromptBundle {
   const {
     config,
@@ -339,22 +351,35 @@ export function buildPlotPlannerPrompt(params: {
     matchedLoreEntries,
     tableDbSections,
     incremental,
+    director,
   } = params;
 
   const charName = card?.name || '角色';
   const hasLoreIndex = Boolean(loreIndexText && loreIndexText.trim());
   const loreIndexDigest = hasLoreIndex ? shortDigest(loreIndexText!.trim()) : '';
+  const recallAllowed = Boolean(hasChronicleCodes && config.enableChronicleRecall);
+  const maxInterval = director?.maxInterval ?? 60;
   const defaultSystem = [
     '[System Rule]',
-    '本轮前置剧情规划：在正文写手落笔之前，结合当前状态、近期剧情与本轮玩家行动，拟定一份简洁、高信息密度的本轮剧情推进提纲，严格遵循以下输出规范：',
-    '1. 将本轮推进提纲完整包裹在 `<plot>...</plot>` 标签内（建议 180-450 字），包含：',
-    '   - 本轮场景承接与即时反应（承接玩家输入，不越权替玩家做新决定）',
-    '   - 关键角色情绪/潜台词与互动张力点',
-    '   - 场景细节、节奏推进方向与可自然带出的伏笔/线索',
-    '   - 需严格避免的 OOC 或设定冲突点',
-    hasChronicleCodes && config.enableChronicleRecall
-      ? '2. 如本轮剧情需要回溯【纪要索引】中某几条较早的完整历史细节，请额外输出 `<recall>AM0001, AM0003</recall>`（仅列出确有必要回溯的 1-4 个编码；无需回溯则不要输出 `<recall>`）。'
-      : '2. 不要输出正文小说段落，不要替写手写对话全文，仅输出结构化导演提纲。',
+    '你是本故事的剧情导演（阶段目标生成器）：不写正文，也不写逐场景的写作提纲。你在正文写手落笔之前运行，职责只有两件事——维护一份「长期 / 中期 / 短期」目标账本，并下达本轮指令，让剧情持续朝目标推进。',
+    '输出规范（只输出一个 `<director>...</director>` 块；块内每项一行「键: 值」，块外不要写解释）：',
+    '阶段: 继续中期 | 切换中期 | 收束长期（三选一）',
+    '长期目标: 本卷 / 最终要达成的局面（未到收束阶段保持稳定，不轻易改）',
+    '中期目标: 当前阶段（通常 3–10 楼）要达成的目标',
+    '短期目标: 接下来 1–3 楼要达成的目标',
+    '下一步: 本轮之后谁做什么、局面怎么变（具体到人和动作，不替玩家做决定）',
+    '本轮推进: 写手本轮正文必须实现的推进（1–2 句，局面层面的变化）',
+    '伏笔: 埋 <新伏笔> / 收 <已有伏笔>（无则留空）',
+    '禁则: 本轮不能发生的 1–2 条（如提前兑现长期目标、替玩家决定行动、违背设定）',
+    ...(director?.adaptive
+      ? [`下次刷新: K（可选；2–${maxInterval} 的整数，表示 K 楼后再运行导演）`]
+      : []),
+    ...(hasLoreIndex
+      ? [`如需给写手临时看某条尚未命中的世界书词条，可在块外附 \`<lore>L003, L017</lore>\`（最多 ${PLANNER_LORE_MAX_PROMOTIONS} 条）。`]
+      : []),
+    ...(recallAllowed
+      ? ['如需回溯纪要里的某段完整历史，可在块外附 `<recall>AM0001, AM0003</recall>`（1–4 个编码）。']
+      : []),
   ].join('\n');
 
   const systemPrompt = config.customPrompt.trim() || defaultSystem;
@@ -390,6 +415,47 @@ export function buildPlotPlannerPrompt(params: {
         liveState.activeGoals?.length ? `目标: ${liveState.activeGoals.join('；')}` : '',
       ].filter(Boolean)
     : [];
+
+  // Story director: goal ledger, last directive, writer receipts and schedule context.
+  const directorSections: string[] = [];
+  if (director) {
+    const dstate = director.state;
+    const g = dstate?.goals;
+    directorSections.push(
+      g
+        ? [
+            '【当前目标账本】',
+            g.long ? `长期目标: ${g.long}` : '',
+            g.mid ? `中期目标: ${g.mid}` : '',
+            g.short ? `短期目标: ${g.short}` : '',
+            g.next ? `下一步: ${g.next}` : '',
+          ]
+            .filter(Boolean)
+            .join('\n')
+        : '【当前目标账本】\n（尚未建立：这是你第一次运行，请先立下长期 / 中期 / 短期目标。）',
+    );
+    if (dstate?.directive) {
+      directorSections.push(
+        `【上一次导演指令（第 ${dstate.directiveFloor ?? dstate.lastDirectorFloor} 楼）】\n${dstate.directive}`,
+      );
+    }
+    const receipts = (dstate?.receipts ?? []).filter((r) => r.floor > (dstate?.lastDirectorFloor ?? -1));
+    if (receipts.length > 0) {
+      directorSections.push(
+        '【写手回执（上次导演之后，每楼写手自报的推进）】\n' + receipts.map((r) => `- 第 ${r.floor} 楼：${r.note}`).join('\n'),
+      );
+    }
+    directorSections.push(
+      [
+        '【导演调度】',
+        `当前已提交楼层：${director.floors}`,
+        `上次导演运行：${dstate && dstate.lastDirectorFloor >= 0 ? `第 ${dstate.lastDirectorFloor} 楼` : '尚未运行'}`,
+        director.adaptive
+          ? `调度：自适应（可在输出里给「下次刷新: K」，2–${director.maxInterval} 楼；不给则按每 ${director.interval} 楼）。`
+          : `调度：固定每 ${director.interval} 楼运行一次。`,
+      ].join('\n'),
+    );
+  }
 
   const digests: Record<string, string> = { ...(incremental?.digests ?? {}) };
   if (hasLoreIndex) digests.index = loreIndexDigest;
@@ -435,6 +501,7 @@ export function buildPlotPlannerPrompt(params: {
     const prevSeen = new Set(incremental.seenEntries ?? []);
     const parts: string[] = [
       '【本轮增量任务】\n这是你的本轮任务增量：下面只列出与上一条任务相比新增或变化的部分；未列出的内容（角色基础信息、未变化的世界书索引、已读词条、未变化的表与档案、此前楼层）与上一条任务一致，仍然有效。',
+      ...directorSections,
     ];
     if (hasLoreIndex && incremental.digests?.index !== loreIndexDigest) {
       parts.push(
@@ -469,13 +536,11 @@ export function buildPlotPlannerPrompt(params: {
       parts.push(`【近期剧情（新增 ${newTurns.length} 轮）】\n${newLines.join('\n\n')}`);
     }
     parts.push(`【本轮玩家输入】\n${userInput}`);
-    parts.push(
-      `请输出本轮 \`<plot>...</plot>\` 推进提纲（及必要时的 \`<recall>...</recall>\`${hasLoreIndex ? '、`<lore>L00x</lore>`' : ''}）：`,
-    );
+    parts.push('请输出 `<director>...</director>` 块（字段见输出规范）：');
     return {
       systemPrompt: [
         '[System Rule]',
-        '本轮前置剧情规划（增量任务）：沿用此前已给出的输出规范——只输出 `<plot>...</plot>` 推进提纲（180-450 字），必要时附 `<recall>…</recall>` / `<lore>…</lore>`，不写正文、不续写场景；以下是本轮新增或变化的信息。',
+        '你是本故事的剧情导演（阶段目标生成器）。沿用此前已给出的输出规范：只输出一个 `<director>...</director>` 块（阶段 / 长期目标 / 中期目标 / 短期目标 / 下一步 / 本轮推进 / 伏笔 / 禁则），不写正文、不写场景提纲；以下是本轮新增或变化的信息。',
       ].join('\n'),
       userPrompt: parts.join('\n\n'),
       state: finishState(),
@@ -495,6 +560,7 @@ export function buildPlotPlannerPrompt(params: {
       .join('\n');
     if (cardBrief) userParts.push(`【角色基础信息】\n${cardBrief}`);
   }
+  if (directorSections.length > 0) userParts.push(...directorSections);
 
   if (hasLoreIndex) {
     // The instruction lives with the index, not in the system prompt, so it also reaches a planner
@@ -525,9 +591,7 @@ export function buildPlotPlannerPrompt(params: {
   }
 
   userParts.push(`【本轮玩家输入】\n${userInput}`);
-  userParts.push(
-    `请输出本轮 \`<plot>...</plot>\` 推进提纲（及必要时的 \`<recall>...</recall>\`${hasLoreIndex ? '、`<lore>L00x</lore>`' : ''}）：`,
-  );
+  userParts.push('请输出 `<director>...</director>` 块（字段见输出规范）：');
 
   // Record what this full task showed so the next task of the same lease can be incremental.
   if (matchedLoreEntries) for (const e of matchedLoreEntries) addSeen(e.token);

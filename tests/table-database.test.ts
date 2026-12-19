@@ -507,7 +507,7 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       activeCardId: card.id,
       directorMode: false,
       tableDatabase: resolveTableDatabaseConfig({ enabled: false }),
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', interval: 1 },
       periodicAnalyzer: {
         enabled: false,
         executor: 'subagent',
@@ -572,9 +572,11 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
 
     // A saved tier for each subagent reaches the next turn's dispatch marker.
     storage.saveConfig({
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', subagentModel: 'flash' },
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', subagentModel: 'flash', interval: 1 },
       writerModel: 'pro',
     });
+    // The director runs on a floor cycle: advance one committed floor so the next run is due.
+    new StoryLogStore(dir).appendTurn(card.id, { userMessage: '翻开柜台上的旧账本', narrative: '雨还在下。' });
     const tieredMsg = handlePreInvocation(
       { conversationId: 'conv-qrf-solo', lastUserInput: '翻开柜台上的旧账本' },
       storage,
@@ -919,7 +921,7 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
         calls.push({ role: 'req', system: sys, user: usr });
 
         let content = '';
-        if (sys.includes('前置剧情规划')) {
+        if (sys.includes('剧情导演')) {
           content = '<plot>引导探索灯塔地下室，重提旧铜钥匙线索。</plot>\n<recall>AM0001</recall>';
         } else if (sys.includes('<tableEdit>')) {
           const chronMatch = usr.match(/### \[(\d+)\] 纪要表/);
@@ -1006,7 +1008,7 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
       await new Promise((r) => setTimeout(r, 250));
       // 1) QRF, 2) TableDB group A (uninitialized sheets 1..2), 3) TableDB group B (chronicle 2..2), 4) RUBY
       expect(calls.length).toBe(4);
-      expect(calls[0].system).toContain('前置剧情规划');
+      expect(calls[0].system).toContain('剧情导演');
       expect(calls[1].system).toContain('<tableEdit>');
       expect(calls[2].system).toContain('<tableEdit>');
       expect(calls[3].user).toContain('打开灯塔暗门'); // RUBY ran LAST and saw freshly written TableDB row!

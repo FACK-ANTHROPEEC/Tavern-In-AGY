@@ -13,6 +13,7 @@ import {
   constantEntryToken,
   recalledEntryToken,
 } from '../core/writer-lease.js';
+import { formatDirectorLedgerText } from '../core/story-director.js';
 import { loadActiveTableDbLorebook } from './table-db-runner.js';
 
 const DEFAULT_SESSION_ID = 'default';
@@ -80,6 +81,8 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   const plan = shared.pendingPlotPlan;
   const activePlan = plan && (!plan.storyKey || plan.storyKey === storyKey) ? plan : undefined;
+  const directorLedgerText = formatDirectorLedgerText(storage.getStoryDirectorState(storyKey));
+  if (directorLedgerText) parts.push(directorLedgerText);
   if (activePlan?.planText?.trim()) {
     parts.push(`[Director Plot Guidance]\n${activePlan.planText.trim()}`);
   }
