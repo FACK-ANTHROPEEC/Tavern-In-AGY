@@ -894,4 +894,51 @@ describe('writer and planner leases across turns', () => {
     // The job is gone: a later model call of the same turn injects nothing.
     expect(handlePreInvocation({ ...wake, invocationNum: 2 }, storage).injectSteps).toBeUndefined();
   });
+
+  it('binds the writer by root metadata even when the host delivers the dispatch as a message note, and accepts quoted tool args', () => {
+    const first = markerOf('第一句');
+    const turnId = turnIdOf(first);
+    const liveWriter = 'sub-writer-live';
+    // The live host puts the dispatch prompt in a [Message] system note, not in the hook's lastUserInput.
+    handleSessionStart(
+      { conversationId: liveWriter, rootConversationId: mainWindow, lastUserInput: 'Story Turn Writer' },
+      storage,
+    );
+    expect(storage.getSession('default').writerLease?.conversationId).toBe(liveWriter);
+    expect(storage.getSession(liveWriter).writerTurnBinding).toMatchObject({ turnId, rootConversationId: mainWindow });
+
+    // Quoted JSON-string arguments (as the host hands them over) still match the commit gate.
+    const gate = handlePreToolUse(
+      {
+        conversationId: liveWriter,
+        rootConversationId: mainWindow,
+        toolCall: {
+          name: 'call_mcp_tool',
+          args: {
+            ServerName: '"tavern-in-agy_tavern-in-agy"',
+            ToolName: '"story_commit_turn"',
+            Arguments: JSON.stringify({ narrative: '占位正文。' }),
+          },
+        },
+      },
+      storage,
+    );
+    expect(gate.decision).toBe('allow');
+    expect(gate.overwrite?.Arguments).toMatchObject({ turnId, narrative: '占位正文。' });
+
+    // Next turn the writer lease is reused and the wake-up injects the delta.
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    expect(second).toContain(`send_message(Recipient="${liveWriter}"`);
+    const wake = handlePreInvocation(
+      {
+        conversationId: liveWriter,
+        rootConversationId: mainWindow,
+        lastUserInput: formatLeaseWakeUp('writer', turnIdOf(second)),
+        invocationNum: 1,
+      },
+      storage,
+    );
+    expect(wake.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n')).toContain('[Current Story Turn · Delta]');
+  });
 });

@@ -221,7 +221,10 @@ export function handleSessionStart(
       ? readTurnPersona(shared, resolveStoryKey(card.id, config.activeChatSlots?.[card.id])) : undefined;
     if (dispatchedPersona) {
       turnId = shared.lastIssuedCommitId;
-      if (turnId && rootId && rootId === originId && convId !== rootId && hasMarker) {
+      // The live host delivers the dispatch prompt as a `[Message]` system note rather than as the
+      // hook's `lastUserInput`, so the root metadata — this child was spawned from the director
+      // window for the turn being handed off — is what binds it, not the marker text.
+      if (turnId && rootId && rootId === originId && convId !== rootId) {
         session.writerTurnBinding = { turnId, rootConversationId: rootId };
         hostBoundWriter = true;
       }
