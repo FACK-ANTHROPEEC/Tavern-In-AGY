@@ -92,6 +92,7 @@ function syncSessionAfterStoryChange(storage: TavernStorage, storyLog: StoryLogS
     session.state = createDefaultState();
   }
   session.latestOptions = lastTurn?.options ?? [];
+  session.turnCount = turns.length;
   session.directorTurnState = 'idle';
   storage.saveSession(session);
 }

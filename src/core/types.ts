@@ -23,6 +23,11 @@ export interface LorebookEntry {
   preventRecursion?: boolean;
   delayUntilRecursion?: boolean;
   scanDepth?: number;
+  /**
+   * Derived only (never persisted): the chronicle codes (`AM0001` …) that promoted this TableDB
+   * row to a constant entry because the plot planner named them in `<recall>`.
+   */
+  recallCodes?: string[];
 }
 
 export interface Lorebook {
@@ -55,7 +60,6 @@ export interface TavernHelperScript {
 }
 
 import type {
-  MemoryLongTermMode,
   PendingPlotPlan,
   PlotPlannerConfig,
   TableDatabaseConfig,
@@ -194,8 +198,6 @@ export interface MemoryPluginConfig {
   customPrompt?: string;
   /** How <memory_summary> is displayed in the side-pane reader: 'fold' (collapsible chip) or 'hide' */
   summaryDisplayMode?: 'fold' | 'hide';
-  /** Long-term memory strategy for floors outside recentFullFloors */
-  longTermMode?: MemoryLongTermMode;
 }
 
 export interface SensitiveWordFilterConfig {
@@ -259,6 +261,41 @@ export interface ScriptInjectedPrompt {
   should_scan?: boolean;
 }
 
+/** Which reusable subagent role a lease belongs to. The background analyzer is deliberately absent: it is disposable. */
+export type LeaseRole = 'writer' | 'planner';
+
+/**
+ * A reusable subagent lease: the subagent survives across story turns and is retired only when
+ * the policy threshold is reached or the story context it was opened with changes.
+ */
+export interface AgentLease {
+  role: LeaseRole;
+  /** AGY conversation id of the leased subagent. */
+  conversationId: string;
+  /** Root (director window) conversation the subagent was spawned from. */
+  rootConversationId?: string;
+  /** Turns this subagent has already served. */
+  turnsServed: number;
+  /** Latest measured context size (tokens) of the subagent. */
+  contextTokens: number;
+  /** Story key (card#slot) the lease was opened for. */
+  storyKey: string;
+  /** Signature of the story context the lease was opened with; a change invalidates the lease. */
+  contextSignature: string;
+  /** Rolling hash of the floors the lease has already served; an edit/rollback invalidates it. */
+  servedFloorsHash: string;
+  /** World-book entry keys the leased subagent has already seen, so the delta only sends new ones. */
+  seenLorebookKeys?: string[];
+  /** Digest of the static prompt blocks (Author's Note + memory contract) the lease already holds. */
+  staticPromptDigest?: string;
+  /** Highest floor index this lease has already committed. */
+  servedFloor: number;
+  /** Epoch (ms) when the lease was opened. */
+  spawnedAt: number;
+  /** Epoch (ms) of the latest dispatch to this lease. */
+  lastUsedAt: number;
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -303,7 +340,7 @@ export interface SessionRuntime {
   /** Assigned by the RP origin hook, not provided by the writer. */
   directorOriginConversationId?: string;
   /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
-  writerTurnBinding?: { turnId: string; rootConversationId: string };
+  writerTurnBinding?: { turnId: string; rootConversationId: string; requiresDelta?: boolean };
   /** Persona that was active when lastUserInputForCommit entered the RP hooks. */
   lastTurnPersona?: {
     storyKey: string;
@@ -346,8 +383,16 @@ export interface SessionRuntime {
   pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
   /** Currently popped job being executed by an active story-analyzer subagent */
   activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  /** Background jobs dispatched through the queue since the current turn's post-commit phase began (code-enforced cap) */
+  analyzerDispatchCount?: number;
   /** Pre-generation QRF plot plan staged for the upcoming story-writer SessionStart */
   pendingPlotPlan?: PendingPlotPlan;
+  /** Reusable story-writer subagent: it survives turns and is retired by the lease policy. */
+  writerLease?: AgentLease;
+  /** Reusable story-plot-planner subagent: it survives turns and is retired by the lease policy. */
+  plannerLease?: AgentLease;
+  /** Turn id whose per-turn delta a reused writer has already pulled. */
+  lastDeltaPullTurnId?: string;
 }
 
 export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
@@ -425,6 +470,12 @@ export interface PendingAnalyzerTaskJob {
     userInput: string;
     inputHash: string;
   };
+  /**
+   * World-book index ids exactly as shown to the plot planner when its prompt was built. Ids are
+   * positional, so resolving the planner's answer against this snapshot keeps a world-book edit
+   * made while the planner ran from pointing an id at a different entry.
+   */
+  loreSnapshot?: Array<{ id: string; bookId: string; uid: string; comment: string }>;
 }
 
 export type ImProvider = 'telegram' | 'feishu' | 'discord' | 'matrix';
@@ -643,6 +694,16 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
   directorSubagentType?: DirectorSubagentType;
+  /** Model tier passed to invoke_subagent for the writer subagent (default 'inherit' = follow the main window) */
+  writerModel?: DirectorWriterModel;
+  /** Turns one story-writer subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
+  writerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-writer subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  writerLeaseMaxContextTokens?: number;
+  /** Turns one story-plot-planner subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
+  plannerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-plot-planner subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  plannerLeaseMaxContextTokens?: number;
   /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
   enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
@@ -957,20 +1018,33 @@ export function createDefaultState(): LiveCharacterState {
 }
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
+export type DirectorWriterModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+export type DirectorPlannerType = 'story-plot-planner' | 'story-plot-planner-enhanced';
 
 export function resolveDirectorSubagentTypes(
   type?: DirectorSubagentType | string,
 ): {
   writerType: DirectorSubagentType;
   analyzerType: 'story-analyzer' | 'story-analyzer-enhanced';
+  plannerType: DirectorPlannerType;
 } {
-  if (type === 'self') {
-    return { writerType: 'self', analyzerType: 'story-analyzer' };
-  }
+  // The enhanced suite is all-or-nothing: picking the enhanced writer switches the background
+  // analyzer and the pre-generation plot planner to their enhanced definitions as well.
   if (type === 'story-writer-enhanced') {
-    return { writerType: 'story-writer-enhanced', analyzerType: 'story-analyzer-enhanced' };
+    return {
+      writerType: 'story-writer-enhanced',
+      analyzerType: 'story-analyzer-enhanced',
+      plannerType: 'story-plot-planner-enhanced',
+    };
   }
-  return { writerType: 'story-writer', analyzerType: 'story-analyzer' };
+  if (type === 'self') {
+    return { writerType: 'self', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
+  }
+  return { writerType: 'story-writer', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
+}
+
+export function resolveDirectorWriterModel(raw?: DirectorWriterModel | string): DirectorWriterModel {
+  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' ? raw : 'inherit';
 }
 
 export function createDefaultConfig(): TavernConfig {
@@ -990,6 +1064,11 @@ export function createDefaultConfig(): TavernConfig {
     statelessPerTurn: false,
     directorMode: true,
     directorSubagentType: 'story-writer',
+    writerModel: 'inherit',
+    writerLeaseMaxTurns: 8,
+    writerLeaseMaxContextTokens: 100000,
+    plannerLeaseMaxTurns: 8,
+    plannerLeaseMaxContextTokens: 100000,
     enhancedSubagentAcknowledged: false,
     uiScale: 100,
     proseFontSize: 14,

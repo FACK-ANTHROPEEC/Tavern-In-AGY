@@ -63,8 +63,9 @@ TavernInAGY/
 │   ├── mcp_config.json            # 挂载 dist/agy/mcp-server.js
 │   ├── hooks.json                 # SessionStart / PreInvocation（20s），另含 PreToolUse（5s）
 │   ├── agents/story-writer.md     # 纯净互动小说写手 Agent（内联 story_commit_turn 签名，禁止动笔前查库）
-│   ├── agents/story-director.md   # 单窗口导演调度 Agent（温和中性 Turn Router，每轮派发 story-writer 写完即毁）
+│   ├── agents/story-director.md   # 单窗口导演调度 Agent（中性 Turn Router；写手/规划跨轮复用租约，用满才销毁）
 │   ├── agents/story-writer-enhanced.md / story-analyzer*.md # 可选加强写手与周期分析子体
+│   ├── agents/story-plot-planner*.md # 前置剧情规划子体（纯净 / 加强；租约跨轮复用，经 story_update_state 提交 <plot>）
 │   ├── sidecars/im-bridge/sidecar.json # IM sidecar 清单
 │   ├── skills/rp/SKILL.md         # `/rp` 一键开玩与 `/rp off` 退出规范（单窗口零污染隔离）
 │   └── assets/logo.svg
@@ -84,14 +85,22 @@ TavernInAGY/
 - **AGY 缓存优化**：新建配置默认 `postHistoryRefreshInterval = 0`（`postHistoryText` 仅开局钉死一次，普通续聊轮次 `PreInvocation` 零冗余注入）；首轮注入后自动推进 `lastPostHistoryTurn = turnCount + 1`，防止旧配置 `interval = 1` 在第 1 轮双重注入。
 
 ### 2.2 单窗口子智能体导演模式（`story-director` + `directorMode`，默认开启）
-为在不污染左侧历史会话列表的前提下，实现「每轮 100% 干净全量上下文（编楼/重Roll/切存档/深度正则压缩即时生效）」：
+为在不污染左侧历史会话列表的前提下，实现「上下文始终新鲜且可控（换卡/换人设/改楼层/回滚即时生效，同时把重复的上下文重拼成本压下来）」：
 1. **导演主窗口（`story-director`）**：
    - 在 [story-director.md](./plugin/agents/story-director.md) 的 YAML frontmatter 显式声明 `mainAgent: true` 与 `tools: [invoke_subagent, manage_subagents, send_message]`（既获得子智能体调度权，又从源头剥离编程/查库/写作工具）。
+   - **`tools:` 的取舍**：导演（主 Agent）必须保留 `call_mcp_tool`，它靠它调 `story_open_panel` / `story_get_state` / `story_save_snapshot`；**子智能体一律不写 `call_mcp_tool`**——宿主会报 `[unknown component: tool "call_mcp_tool" not found in registry]`，而 MCP 工具不走这份白名单，不列时子智能体反而能正常调用 `call_mcp_tool` 与 `story_*` 工具。
    - 主窗口新开时，由于 `shared.pendingDirectorInput` 为空，`SessionStart` 直接返回 `{}`（**0 字节剧情设定注入**），避免导演被长篇设定洗脑成写手。
 2. **5 分钟 TTL 握手与防漏传兜底协议**：
    - 用户发送消息 → 主窗口 `PreInvocation` 捕获 `lastUserInput`，写入共享 `default` 会话的 `pendingDirectorInput`、`pendingDirectorInputAt`（5 分钟 TTL）与 `lastUserInputForCommit`（防止 `story_commit_turn` 漏传 `userMessage` 导致丢气泡/重Roll无法填回），仅向主窗口注入 1 行极短调度锚点（优先用会话与 transcript 的用户输入步号辨认同轮，重复输入同一文案仍可以是新的一轮）。
    - 导演立刻调用 `invoke_subagent(TypeName="story-writer", Model="inherit")` → `story-writer` 子智能体启动触发 `SessionStart` → 消费清空 `pendingDirectorInput`，注入完整 20 KB 分块设定（含 Author's Note、15 万上下文预算内的当前周目存档与动态世界书）。
-   - `story-writer` 单轮直出调用 `story_commit_turn` 落笔 → 回报 1 行楼层索引 → 导演立刻 `kill` 销毁子智能体，主窗口永远只留 1 行索引（无任何正文残留）。
+   - `story-writer` 单轮直出调用 `story_commit_turn` 落笔 → 回报 1 行楼层索引，主窗口永远只留 1 行索引（无任何正文残留）。
+3. **子智能体租约（lease）：写手与规划跨轮复用，只有分析子体用完即毁**：
+   - 写手子智能体**不再每轮销毁重建**。它启动时在共享 `default` 会话登记一条租约（子体会话 id、已服务轮数、上下文占用、故事键、上下文签名、已服务楼层的滚动哈希），导演在下一轮用 `send_message` 唤醒同一个写手，而不是再 `invoke_subagent`。
+   - 被唤醒的写手必须先调用 `story_get_state`（新增可选参数 `pullTurnContext: true`，工具总数仍为 7）拉取**本轮增量**：本轮 `turnId`、用户输入、导演剧情指导、**脚本注入提示**、本轮新触发的世界书（含角色卡内嵌世界书）、被规划促成的词条、**被规划点名召回的纪要行**（`<recall>AMxxxx</recall>`，TableDB 世界书里带 `recallCodes` 的常驻条目，`[Recalled Chronicle]` 段，按已见词条去重只发一次）、实时状态；`PreToolUse` 提交闸门会拒绝没拉过增量的复用写手（`writerTurnBinding.requiresDelta`）。
+   - **静态块只补发一次**：Author's Note 与记忆契约随写手首轮启动包下发，租约记下它们的摘要（`staticPromptDigest`），只有摘要变化时增量里才重发这两段；脚本注入提示每轮只随增量交付一次，交付后即从共享会话清空。
+   - **退役条件**（任一命中即销毁旧写手并重新派发干净写手）：服务轮数达上限（默认 8 轮）、上下文占用达上限（默认 10 万 token，取子体 transcript 最新一次模型调用的 `input_tokens + cache_read_tokens`）、故事作用域变更（换卡/换存档/换人设/换预设/换模型档位）、**卡 / 预设 / 世界书集合的内容指纹变化**（`computeLeaseContentKey`，只换 id 不换正文不触发）、已服务楼层被编辑或回滚、`/rp off` 或导演模式关闭。
+   - 前置剧情规划子智能体同样按租约跨轮复用，按增强/纯净/`self` 分别派发到独立定义 `story-plot-planner-enhanced` / `story-plot-planner`（`resolveDirectorSubagentTypes` 的 `plannerType`），不复用后台分析子体的类型；**后台分析子智能体（`story-analyzer`）仍然用完即毁**，不登记租约。
+
 3. **UI 与交互打磨（v0.7.3）**：
    - 已彻底移除旧版「无状态单轮模式」与旧内置「快捷走法选项」横条，导演模式下自动隐藏多余的「✨ 分支续写」；
    - 新增 **外观与页面尺寸**（缩放 80~130%、正文字号 12~22px、行距 1.4~2.2、阅读版心宽度；滑块本地即时预览+松手防并发写盘）、**作者注释（Author's Note）**、**无损多周目存档（`存档 1 · N轮` / `+ 新存档`）**、以及 **手动填回式 `↻ 重Roll本楼`**；
@@ -118,7 +127,7 @@ TavernInAGY/
   - **编辑与性能**：每层（含 `#0` 开场白与 `#1..#N` 正文）右上角常驻小铅笔编辑按钮；默认仅渲染最近 **10 楼**（可在设置中按 `2~200` 调整），顶部点击按步长懒加载更早楼层；iframe 高度改为按 `body` 实际可见子元素底部计算，折叠动画后零空白残留；侧边栏挂载 `#send_textarea` / `#send_but` 兼容原版选项脚本填入与直发。
 - **宽容单通道交付与实时同步**：
   - `story_commit_turn` 的 Zod Schema 兼容常见可选字段差异（如数字/字符串及纯字符串数组 `options`）；正文交接另有独立的 `turnId` 校验，不能用宽容字段规则放行过期或跨窗提交。成功时返回精简 `delta: true` 载荷。
-  - `story-writer.md` 与 `story-director.md` 均明文内联 `story_commit_turn` 精确调用签名，并严格禁止动笔前调用 `story_get_state` / `story_search_lorebook` 或读 schema `.json`，大幅压缩单轮延迟。
+  - `story-writer.md` 与 `story-director.md` 均明文内联 `story_commit_turn` 精确调用签名，并严格禁止动笔前调用 `story_get_state` / `story_search_lorebook` 或读 schema `.json`，大幅压缩单轮延迟；**唯一例外**是被复用的写手，它必须先调用 `story_get_state`（`pullTurnContext: true`）拉取本轮增量，否则提交闸门会拒绝这一轮。
   - 侧边栏等待正文时按故事修订号轻量轮询（前 3 分钟约每 2.5 秒，随后约每 5 秒）；新楼层落盘后自动同步并清除 `pendingSend`。用户可结束侧栏等待，带提交编号的取消会恢复输入，但不等同于停止宿主生成；`#0` 开场白楼层常驻置顶不消失。
 - **完整资产管理**：
   - 侧边栏支持导入/切换/删除 PNG/JSON 角色卡、社区预设、外部世界书；

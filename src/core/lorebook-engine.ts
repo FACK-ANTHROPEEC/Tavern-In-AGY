@@ -198,6 +198,13 @@ function matchesEntry(haystack: string, entry: LorebookEntry): boolean {
   }
 }
 
+/**
+ * How many latest story turns (user input + narrative, 2 messages per turn) feed the keyword scan
+ * for both the writer and the pre-generation plot planner. Both sides must use the same buffer:
+ * the planner is shown the entries this scan activates, and names the others for promotion.
+ */
+export const LORE_SCAN_RECENT_TURNS = 6;
+
 export interface LorebookScanOptions {
   recentMessages: string[];
   currentTurn: number;

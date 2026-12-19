@@ -9,11 +9,14 @@ import {
 } from '../src/core/analyzer-engine.js';
 import { buildMemoryPromptInstruction } from '../src/core/memory-engine.js';
 import {
+  buildPlannerLoreIndex,
   buildPlotPlannerPrompt,
   parsePlotPlanOutput,
+  resolvePromotedLoreFromEntries,
 } from '../src/core/plot-planner.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
+import { formatWriterDispatch } from '../src/core/story-turn-handoff.js';
 import { buildDefaultTableTemplate } from '../src/core/table-db-defaults.js';
 import {
   applyTableEditCommands,
@@ -38,6 +41,8 @@ import {
 import {
   resolveTableDatabaseConfig,
   type CharacterCard,
+  type Lorebook,
+  type LorebookEntry,
   type StoryTurn,
 } from '../src/core/types.js';
 import {
@@ -150,6 +155,42 @@ function makeTurn(index: number, userMessage: string, narrative: string, memoryS
     narrative,
     memorySummary,
     createdAt: new Date().toISOString(),
+  };
+}
+
+function makeTownLorebook(): Lorebook {
+  const entry = (
+    uid: string,
+    key: string,
+    content: string,
+    enabled = true,
+  ): LorebookEntry => ({
+    uid,
+    keys: [key],
+    secondaryKeys: [],
+    selective: false,
+    selectiveLogic: 0,
+    constant: false,
+    content,
+    comment: key,
+    enabled,
+    order: 10,
+    position: 'after_char',
+  });
+  return {
+    id: 'book-town',
+    name: '海港设定',
+    scanDepth: 4,
+    tokenBudget: 4096,
+    recursiveScanning: false,
+    maxRecursionSteps: 0,
+    importedAt: new Date().toISOString(),
+    entries: [
+      entry('a', '书店', '海港书店的柜台下压着一封未寄出的信。'),
+      entry('b', '灯塔', '灯塔地下室的门要用铜钥匙打开。'),
+      entry('c', '旧账本', '旧账本最后一页记着林雾的旧姓。'),
+      entry('d', '已停用', '这条词条已停用，不应出现在索引里。', false),
+    ],
   };
 }
 
@@ -296,7 +337,7 @@ describe('TableDB Template, Parser, Locks & Snapshots', () => {
   });
 });
 
-describe('Worldbook Projection, Unified Memory Takeover & RUBY Shujuku Bridge', () => {
+describe('Worldbook Projection, Two-Layer Memory & RUBY Shujuku Bridge', () => {
   it('projects TavernDB-ACU-* entries with blue-light index, recent chronicle blue-light, QRF AM recall promotion, and 60k RUBY cap', () => {
     const tpl = buildDefaultTableTemplate();
     const state = createStoryTableDatabaseState('card-alpha', 'card-alpha', tpl);
@@ -383,20 +424,10 @@ describe('Worldbook Projection, Unified Memory Takeover & RUBY Shujuku Bridge', 
     expect(inc.rawText).toContain('第1轮正文内容'); // unmodified raw text for keyword scan
   });
 
-  it('skips DB-covered turns in sliding-window takeover while preserving unrecorded gap turns and falling back safely when DB is OFF', () => {
-    // Contract suppressed only when takeover active AND TableDB enabled
-    expect(
-      buildMemoryPromptInstruction(
-        { enabled: true, longTermMode: 'table_db_takeover' },
-        { tableDbEnabled: true },
-      ),
-    ).toBe('');
-    expect(
-      buildMemoryPromptInstruction(
-        { enabled: true, longTermMode: 'table_db_takeover' },
-        { tableDbEnabled: false },
-      ),
-    ).toContain('[Memory Summary Contract]');
+  it('keeps a per-turn summary for every turn outside the window, independent of layer 2', () => {
+    // Layer 1 is on its own switch: the writer always gets the summary contract while it is enabled.
+    expect(buildMemoryPromptInstruction({ enabled: true })).toContain('[Memory Summary Contract]');
+    expect(buildMemoryPromptInstruction({ enabled: false })).toBe('');
 
     const dir = createTempDir();
     const store = new StoryLogStore(dir);
@@ -408,18 +439,16 @@ describe('Worldbook Projection, Unified Memory Takeover & RUBY Shujuku Bridge', 
       makeTurn(5, 'U5', 'A5', '第五轮小总结'),
     ];
 
-    // Window keeps latest 2 floors (Turn #5). DB covered up to ordinal 3 (Opening=1, Turn#1=2, Turn#2=3).
-    // Turn#1 & Turn#2 are skipped (consolidated in DB), Turn#3 & Turn#4 gap turns are preserved!
+    // Window keeps the latest 2 floors (Turn #5) in full prose. Layer 2 never replaces layer 1,
+    // so every earlier turn keeps its one-line summary.
     const resumed = store.formatForForkResume(turns, '林雾', 'User', {
-      memoryPlugin: { enabled: true, recentFullFloors: 2, longTermMode: 'table_db_takeover' },
-      tableDbTakeoverActive: true,
-      tableDbCoveredOrdinal: 3,
-      hasOpeningGreeting: true,
+      memoryPlugin: { enabled: true, recentFullFloors: 2 },
     });
-    expect(resumed).not.toContain('第一轮小总结');
-    expect(resumed).not.toContain('第二轮小总结');
+    expect(resumed).toContain('第一轮小总结');
+    expect(resumed).toContain('第二轮小总结');
     expect(resumed).toContain('第三轮小总结');
     expect(resumed).toContain('第四轮小总结');
+    expect(resumed).not.toContain('Structured Memory Database');
     expect(resumed).toContain('A5');
   });
 });
@@ -509,10 +538,18 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
     const routerMsg = pre.injectSteps?.[0]?.systemMessage.systemMessage ?? '';
     expect(routerMsg).toContain('[Story Director · Two-Stage Plot + Turn Router]');
     expect(routerMsg).toContain('Story Plot Planner');
+    // The clean suite dispatches the clean plot-planner agent definition.
+    expect(routerMsg).toContain('invoke_subagent(TypeName="story-plot-planner", Role="Story Plot Planner"');
+    // The planner tier defaults to inherit; the writer tier is not named until a tier is chosen.
+    expect(routerMsg).toContain('Role="Story Plot Planner", Model="inherit"');
+    expect(routerMsg).toContain('Role="Story Turn Writer", Model="inherit"');
+    // Planning has its own dispatch marker, distinct from the background-analysis one.
+    expect(routerMsg).toContain('[STORY_PLOT_JOB]');
+    expect(routerMsg).not.toContain('[STORY_BG_JOB]');
 
-    // Step 1: story-analyzer boots and receives plot_plan job WITHOUT consuming pendingDirectorInput
+    // Step 1: the plot planner boots on its own marker and receives plot_plan job WITHOUT consuming pendingDirectorInput
     const plotBoot = handleSessionStart(
-      { conversationId: 'sub-plot-1', lastUserInput: '[TAVERN_ANALYZER_JOB] 执行前置剧情规划' },
+      { conversationId: 'sub-plot-1', lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
       storage,
     );
     const plotSys = plotBoot.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
@@ -532,6 +569,280 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
     expect(writerSys).toContain('[Director Plot Guidance]');
     expect(writerSys).toContain('先写雨声与门铃响起');
     expect(writerSys).toContain('推门走进雨夜书店');
+
+    // A saved tier for each subagent reaches the next turn's dispatch marker.
+    storage.saveConfig({
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', subagentModel: 'flash' },
+      writerModel: 'pro',
+    });
+    const tieredMsg = handlePreInvocation(
+      { conversationId: 'conv-qrf-solo', lastUserInput: '翻开柜台上的旧账本' },
+      storage,
+    ).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+    expect(tieredMsg).toContain('Role="Story Plot Planner", Model="flash"');
+    expect(tieredMsg).toContain('Role="Story Turn Writer", Model="pro"');
+  });
+
+  it('shows the planner a world-book index, hands named entries to the writer, and never injects them twice', () => {
+    const dir = createTempDir();
+    const storage = new TavernStorage(dir);
+    const card = createSyntheticCard(false);
+    storage.saveCard(card);
+    storage.saveLorebook(makeTownLorebook());
+    storage.saveConfig({
+      activeCardId: card.id,
+      directorMode: true,
+      activeLorebookIds: ['book-town'],
+      tableDatabase: resolveTableDatabaseConfig({ enabled: false }),
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      periodicAnalyzer: {
+        enabled: false,
+        executor: 'subagent',
+        subagentModel: 'flash',
+        externalApi: { url: '', model: '' },
+        enableSanitizer: true,
+        respectCardFraming: true,
+        useMemorySummary: false,
+        unlimitedInputChars: false,
+      },
+    });
+
+    const conv = storage.getSession('conv-qrf-lore');
+    conv.rpModeActive = true;
+    storage.saveSession(conv);
+    handlePreInvocation({ conversationId: 'conv-qrf-lore', lastUserInput: '推门走进雨夜书店' }, storage);
+
+    // Step 1: the planner sees the index of every enabled entry, the full text of what this turn
+    // already matches, and nothing else. It is told to name the rest instead of reading them.
+    const plotSys = handleSessionStart(
+      { conversationId: 'sub-plot-lore', lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    ).injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(plotSys).toContain('【世界书索引');
+    expect(plotSys).toContain('L002 | 触发 | 灯塔');
+    expect(plotSys).toContain('未寄出的信');
+    expect(plotSys).not.toContain('铜钥匙打开');
+    expect(plotSys).not.toContain('旧姓');
+    expect(plotSys).not.toContain('已停用');
+    expect(plotSys).toContain('<lore>');
+    const jobId = plotSys.match(/- jobId:\s*(\S+)/)?.[1];
+
+    // Step 2: the planner names the lighthouse (not matched) and the bookshop (already matched),
+    // plus an id that does not exist. Both real ids resolve; the unknown one is dropped. Which of
+    // them the writer still needs is decided at writer boot, against that turn's own scan.
+    const commitPlot = commitSubagentAnalysisResult(storage, {
+      jobId: jobId!,
+      content: '<plot>林雾锁上店门，带我走向灯塔。</plot><lore>L001, L002, L999</lore>',
+    });
+    expect(commitPlot.ok).toBe(true);
+    expect(storage.getSession('default').pendingPlotPlan?.promotedLore).toEqual([
+      { bookId: 'book-town', uid: 'a', comment: '书店' },
+      { bookId: 'book-town', uid: 'b', comment: '灯塔' },
+    ]);
+
+    // Step 3: the writer gets the lighthouse entry in full for this turn, the bookshop entry
+    // exactly once through the normal keyword scan, and no <lore> block in its directive.
+    const writerSys = handleSessionStart({ conversationId: 'sub-writer-lore' }, storage)
+      .injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(writerSys).toContain('林雾锁上店门');
+    expect(writerSys).toContain('铜钥匙打开');
+    expect(writerSys).not.toContain('<lore>');
+    expect(writerSys.split('未寄出的信')).toHaveLength(2);
+
+    // The promotion is one turn only: the next writer boot without a plan gets no lighthouse text.
+    const shared = storage.getSession('default');
+    shared.pendingDirectorInput = '回到柜台前';
+    shared.pendingDirectorInputAt = Date.now();
+    storage.saveSession(shared);
+    const nextWriterSys = handleSessionStart({ conversationId: 'sub-writer-lore-next' }, storage)
+      .injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(nextWriterSys).not.toContain('铜钥匙打开');
+  });
+
+  it('resolves the planner answer against the index it was shown, not a world book edited meanwhile', () => {
+    const dir = createTempDir();
+    const storage = new TavernStorage(dir);
+    const card = createSyntheticCard(false);
+    storage.saveCard(card);
+    storage.saveLorebook(makeTownLorebook());
+    storage.saveConfig({
+      activeCardId: card.id,
+      directorMode: true,
+      activeLorebookIds: ['book-town'],
+      tableDatabase: resolveTableDatabaseConfig({ enabled: false }),
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      periodicAnalyzer: {
+        enabled: false,
+        executor: 'subagent',
+        subagentModel: 'flash',
+        externalApi: { url: '', model: '' },
+        enableSanitizer: true,
+        respectCardFraming: true,
+        useMemorySummary: false,
+        unlimitedInputChars: false,
+      },
+    });
+
+    const conv = storage.getSession('conv-qrf-lore-race');
+    conv.rpModeActive = true;
+    storage.saveSession(conv);
+    handlePreInvocation({ conversationId: 'conv-qrf-lore-race', lastUserInput: '推门走进雨夜书店' }, storage);
+    const plotSys = handleSessionStart(
+      { conversationId: 'sub-plot-race', lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    ).injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    const jobId = plotSys.match(/- jobId:\s*(\S+)/)?.[1];
+
+    // While the planner runs, the bookshop entry is disabled. Ids are positional, so a rebuilt
+    // index would make L001 point at the lighthouse: the plan asked for the bookshop, not that.
+    const edited = makeTownLorebook();
+    edited.entries[0].enabled = false;
+    storage.saveLorebook(edited);
+
+    expect(commitSubagentAnalysisResult(storage, {
+      jobId: jobId!,
+      content: '<plot>林雾锁上店门。</plot><lore>L001</lore>',
+    }).ok).toBe(true);
+    // The answer resolves to the bookshop the planner was shown (a rebuilt index would say 灯塔).
+    expect(storage.getSession('default').pendingPlotPlan?.promotedLore).toEqual([
+      { bookId: 'book-town', uid: 'a', comment: '书店' },
+    ]);
+    // That entry is disabled by now, so the writer gets nothing: not the bookshop, and above all
+    // not the lighthouse text that sits at L001 in the rebuilt index.
+    const writerSys = handleSessionStart({ conversationId: 'sub-writer-race' }, storage)
+      .injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(writerSys).not.toContain('铜钥匙打开');
+    expect(writerSys).not.toContain('未寄出的信');
+  });
+
+  it('offers no <lore> naming when there is no world book, and hides entries the dynamic archive shadows', () => {
+    const dir = createTempDir();
+    const storage = new TavernStorage(dir);
+    const card = createSyntheticCard(false);
+    storage.saveCard(card);
+    storage.saveConfig({
+      activeCardId: card.id,
+      directorMode: true,
+      tableDatabase: resolveTableDatabaseConfig({ enabled: false }),
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      periodicAnalyzer: {
+        enabled: false,
+        executor: 'subagent',
+        subagentModel: 'flash',
+        externalApi: { url: '', model: '' },
+        enableSanitizer: true,
+        respectCardFraming: true,
+        useMemorySummary: false,
+        unlimitedInputChars: false,
+      },
+    });
+    const conv = storage.getSession('conv-qrf-nolore');
+    conv.rpModeActive = true;
+    storage.saveSession(conv);
+    handlePreInvocation({ conversationId: 'conv-qrf-nolore', lastUserInput: '推门走进雨夜书店' }, storage);
+    const noLoreSys = handleSessionStart(
+      { conversationId: 'sub-plot-nolore', lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    ).injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(noLoreSys).not.toContain('<lore>');
+    expect(noLoreSys).not.toContain('世界书索引');
+
+    // With a book, the same prompt must not ask a custom-prompt planner to name anything it
+    // was never told about, and must hide an embedded entry replaced by the dynamic archive.
+    const cardWithBook: CharacterCard = {
+      ...card,
+      id: 'card-shadow',
+      embeddedLorebook: {
+        ...makeTownLorebook(),
+        id: 'emb-town',
+        entries: [{ ...makeTownLorebook().entries[0], constant: true }],
+      },
+    };
+    storage.saveCard(cardWithBook);
+    storage.saveChatAnalysisLorebook('card-shadow', {
+      id: 'chat-shadow',
+      name: '动态档案',
+      scanDepth: 4,
+      tokenBudget: 2048,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: [{
+        uid: 'dyn-1',
+        keys: ['书店'],
+        secondaryKeys: [],
+        selective: false,
+        selectiveLogic: 0,
+        constant: true,
+        content: '动态档案里的书店近况。',
+        comment: '书店',
+        enabled: true,
+        order: 90,
+        position: 'before_char',
+      }],
+    });
+    storage.saveConfig({ activeCardId: 'card-shadow', periodicAnalyzer: { ...storage.getConfig().periodicAnalyzer!, enabled: true } });
+    const shadowConv = storage.getSession('conv-qrf-shadow');
+    shadowConv.rpModeActive = true;
+    storage.saveSession(shadowConv);
+    handlePreInvocation({ conversationId: 'conv-qrf-shadow', lastUserInput: '推门走进雨夜书店' }, storage);
+    const shadowSys = handleSessionStart(
+      { conversationId: 'sub-plot-shadow', lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    ).injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(shadowSys).not.toContain('未寄出的信');
+    expect(shadowSys).toContain('动态档案里的书店近况');
+  });
+
+  it('never hands a leftover plan from an earlier input to the writer when this turn\'s planning fails', () => {
+    const dir = createTempDir();
+    const storage = new TavernStorage(dir);
+    const card = createSyntheticCard(false);
+    storage.saveCard(card);
+    storage.saveConfig({
+      activeCardId: card.id,
+      directorMode: true,
+      tableDatabase: resolveTableDatabaseConfig({ enabled: false }),
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '' },
+      periodicAnalyzer: {
+        enabled: false,
+        executor: 'subagent',
+        subagentModel: 'flash',
+        externalApi: { url: '', model: '' },
+        enableSanitizer: true,
+        respectCardFraming: true,
+        useMemorySummary: false,
+        unlimitedInputChars: false,
+      },
+    });
+
+    // A plan for an earlier input was stored but never consumed, because its writer never booted.
+    const shared = storage.getSession('default');
+    shared.pendingPlotPlan = {
+      inputHash: 'older-input',
+      planText: '上一轮遗留的旧提纲',
+      recalledCodes: [],
+      createdAt: Date.now(),
+      storyKey: card.id,
+    };
+    storage.saveSession(shared);
+
+    const conv = storage.getSession('conv-qrf-stale');
+    conv.rpModeActive = true;
+    storage.saveSession(conv);
+    handlePreInvocation({ conversationId: 'conv-qrf-stale', lastUserInput: '翻开柜台上的旧账本' }, storage);
+    expect(storage.getSession('default').pendingPlotPlan).toBeUndefined();
+
+    // The planner for this turn never commits (its dispatch failed). The writer boots with the
+    // user's own input and no plan, exactly as it would under the plain Turn Router.
+    const turnId = storage.getSession('default').lastIssuedCommitId!;
+    const writerSys = handleSessionStart(
+      { conversationId: 'sub-writer-stale', lastUserInput: formatWriterDispatch(turnId) },
+      storage,
+    ).injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(writerSys).not.toContain('[Director Plot Guidance]');
+    expect(writerSys).not.toContain('上一轮遗留的旧提纲');
+    expect(writerSys).toContain('翻开柜台上的旧账本');
   });
 
   it('(ON, OFF, ON) enforces strict TableDB -> RUBY ordering in subagent mode with lazy RUBY dequeue seeing freshly written DB', () => {
@@ -764,6 +1075,35 @@ describe('All 8 (TableDB, QRF, RUBY) Combinations, Ordering & Zero-Footprint Aud
 });
 
 describe('Plot Planner Output Parsing', () => {
+  it('takes world-book promotions from <lore> only, strips the block, and tolerates an unclosed one', () => {
+    const parsed = parsePlotPlanOutput(
+      '<thinking>考虑 L099</thinking><plot>让 L003 登场，但不要提 L004 的细节。</plot><lore>l002, L002, L404</lore>',
+      true,
+    );
+    // Ids in prose or thinking are not requests: the planner has not read those entries.
+    expect(parsed.promotedLoreCodes).toEqual(['L002', 'L404']);
+    expect(parsed.planText).toBe('让 L003 登场，但不要提 L004 的细节。');
+
+    const unclosed = parsePlotPlanOutput('<plot>提纲</plot>\n<lore>L007', true);
+    expect(unclosed.promotedLoreCodes).toEqual(['L007']);
+    expect(unclosed.planText).toBe('提纲');
+  });
+
+  it('indexes enabled entries by title and keywords without their bodies, and resolves named ids', () => {
+    const index = buildPlannerLoreIndex([makeTownLorebook()]);
+    expect(index.total).toBe(3);
+    expect(index.listed).toBe(3);
+    expect(index.indexText).toContain('L001 | 触发 | 书店 | 书店');
+    expect(index.indexText).toContain('L002 | 触发 | 灯塔 | 灯塔');
+    expect(index.indexText).not.toContain('未寄出的信');
+    expect(index.indexText).not.toContain('已停用');
+
+    expect(resolvePromotedLoreFromEntries(['L002', 'L002', 'L404'], index.entries.values())).toEqual([
+      { bookId: 'book-town', uid: 'b', comment: '灯塔' },
+    ]);
+    expect(resolvePromotedLoreFromEntries(['L001', 'L002', 'L003'], index.entries.values(), 2)).toHaveLength(2);
+  });
+
   it('extracts <plot> and <recall> codes cleanly while stripping thinking blocks', () => {
     const parsed = parsePlotPlanOutput(
       '<thinking>考虑 AM9999</thinking><plot>推进海港对峙戏份。</plot><recall>am0001, AM0003</recall>',

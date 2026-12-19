@@ -1,12 +1,18 @@
 import crypto from 'node:crypto';
 import {
   countStoryOrdinals,
+  mergeChatAnalysisLorebooks,
   resolveActiveOpeningGreeting,
 } from '../core/analyzer-engine.js';
 import {
+  buildPlannerLoreIndex,
+  buildPlannerMatchedLoreText,
   buildPlotPlannerPrompt,
   parsePlotPlanOutput,
+  resolvePromotedLoreFromEntries,
+  type PlannerLoreEntry,
 } from '../core/plot-planner.js';
+import { LORE_SCAN_RECENT_TURNS, scanLorebooks } from '../core/lorebook-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
 import {
@@ -817,6 +823,7 @@ export async function runManualTableDbUpdate(
   );
   shared.pendingAnalyzerQueue = [...plan.subagentJobs, ...existing];
   shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
   storage.saveSession(shared);
@@ -834,6 +841,24 @@ export async function runManualTableDbUpdate(
 // ---------------------------------------------------------------------------
 // QRF Pre-Generation Plot Planner (External API via MCP + Subagent via Queue)
 // ---------------------------------------------------------------------------
+
+/**
+ * World books the planner may see: the card's embedded book plus the active external ones, with
+ * the same shadowing the writer gets (a dynamic archive entry replaces the embedded static entry
+ * with the same key). The dynamic archive and the TableDB projection are left out as books; each
+ * has its own planner section.
+ */
+function getPlannerLorebooks(storage: TavernStorage, card: CharacterCard, storyKey: string): Lorebook[] {
+  const config = storage.getConfig();
+  const external = config.activeLorebookIds
+    .map((id) => storage.getLorebook(id))
+    .filter((b): b is Lorebook => b !== null);
+  const chatLorebook = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer).enabled
+    ? storage.getChatAnalysisLorebook(storyKey)
+    : null;
+  const { embeddedLorebook } = mergeChatAnalysisLorebooks(card.embeddedLorebook, external, chatLorebook);
+  return embeddedLorebook ? [embeddedLorebook, ...external] : external;
+}
 
 function assemblePlotPromptFromStorage(
   storage: TavernStorage,
@@ -861,17 +886,38 @@ function assemblePlotPromptFromStorage(
     ? storage.getChatAnalysisLorebook(params.storyKey)
     : null;
 
-  return buildPlotPlannerPrompt({
-    config: plotCfg,
-    userInput: params.userInput,
-    card: params.card,
-    userName: config.userName || 'User',
-    turns,
-    liveState: shared.state,
-    tableDbOverview,
-    hasChronicleCodes,
-    rubyArchiveLorebook,
-  });
+  // World book: an index of every enabled entry plus the full text of what this turn's keyword
+  // scan already activates. The planner only names the rest; it never reads their bodies.
+  const loreBooks = getPlannerLorebooks(storage, params.card, params.storyKey);
+  const loreIndex = buildPlannerLoreIndex(loreBooks);
+  // Same buffer and order as the writer's scan (hook-session-start), so "already matched" here
+  // means "the writer will receive it anyway".
+  const scanMessages = [
+    ...turns
+      .slice(-LORE_SCAN_RECENT_TURNS)
+      .flatMap((t) => [t.userMessage ?? '', t.narrative ?? '']),
+    params.userInput,
+  ].filter((text) => text.trim().length > 0);
+  const loreMatchedText = buildPlannerMatchedLoreText(loreBooks, scanMessages, loreIndex);
+
+  return {
+    ...buildPlotPlannerPrompt({
+      config: plotCfg,
+      userInput: params.userInput,
+      card: params.card,
+      userName: config.userName || 'User',
+      turns,
+      liveState: shared.state,
+      tableDbOverview,
+      hasChronicleCodes,
+      rubyArchiveLorebook,
+      loreIndexText: loreIndex.indexText,
+      loreMatchedText,
+    }),
+    // The ids exactly as shown to the planner. Its answer is resolved against this list, not a
+    // later rebuild: ids are positional, and the world book may change while the planner runs.
+    loreSnapshot: Array.from(loreIndex.entries.values()),
+  };
 }
 
 export async function runExternalApiPlotPlan(
@@ -962,10 +1008,12 @@ export async function runExternalApiPlotPlan(
     }
 
     const latestShared = storage.getSession(DEFAULT_SESSION_ID);
+    const promotedLore = resolvePromotedLoreFromEntries(parsed.promotedLoreCodes, prompt.loreSnapshot);
     latestShared.pendingPlotPlan = {
       inputHash,
       planText: parsed.planText,
       recalledCodes: parsed.recalledCodes,
+      ...(promotedLore.length > 0 ? { promotedLore } : {}),
       createdAt: Date.now(),
       storyKey,
     };
@@ -973,7 +1021,7 @@ export async function runExternalApiPlotPlan(
 
     return {
       ok: true,
-      summary: `剧情规划完成（${parsed.planText.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}）`,
+      summary: `剧情规划完成（${parsed.planText.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}${promotedLore.length > 0 ? `，点名提权 ${promotedLore.length} 条世界书` : ''}）`,
       recalledCodes: parsed.recalledCodes,
     };
   } catch (err) {
@@ -1021,7 +1069,7 @@ export function buildPlotPlanSubagentJobPrompt(
   storage: TavernStorage,
   job: PendingAnalyzerTaskJob,
   remainingAfterPop: number,
-): string | null {
+): { systemMessage: string; loreSnapshot: PlannerLoreEntry[] } | null {
   if (!job.plotRequest) return null;
   const card = storage.getCard(job.cardId);
   if (!card) return null;
@@ -1031,11 +1079,12 @@ export function buildPlotPlanSubagentJobPrompt(
     userInput: job.plotRequest.userInput,
   });
 
+  const loreHint = prompt.loreSnapshot.length > 0 ? ' / `<lore>L00x</lore>`' : '';
   const commitContract = [
     '[Pre-Generation Plot Plan Delivery Contract]',
     `- jobId: ${job.jobId}`,
     `- remainingAfterThis: ${remainingAfterPop}`,
-    'Output ONLY the `<plot>...</plot>` guidance block (and optional `<recall>AM000x</recall>` when needed). Do NOT write story prose.',
+    `Output ONLY the \`<plot>...</plot>\` guidance block (and optional \`<recall>AM000x</recall>\`${loreHint} when needed). Do NOT write story prose.`,
     'Submit it immediately via `call_mcp_tool`:',
     '  ServerName: "tavern-in-agy_tavern-in-agy"',
     '  ToolName: "story_update_state"',
@@ -1043,7 +1092,10 @@ export function buildPlotPlanSubagentJobPrompt(
     'After the tool succeeds, reply with ONLY 1 concise line and `[PLOT_READY]`.',
   ].join('\n');
 
-  return `${prompt.systemPrompt}\n\n---\n\n${prompt.userPrompt}\n\n---\n\n${commitContract}`;
+  return {
+    systemMessage: `${prompt.systemPrompt}\n\n---\n\n${prompt.userPrompt}\n\n---\n\n${commitContract}`,
+    loreSnapshot: prompt.loreSnapshot,
+  };
 }
 
 export function commitPlotPlanSubagentResult(
@@ -1051,7 +1103,15 @@ export function commitPlotPlanSubagentResult(
   job: PendingAnalyzerTaskJob,
   content: string,
   remainingCount: number,
-): { ok: boolean; displayName: string; remainingCount: number; recalledCodes: string[]; reason?: string } {
+): {
+  ok: boolean;
+  displayName: string;
+  remainingCount: number;
+  recalledCodes: string[];
+  /** Titles of the world-book entries promoted for this turn's writer */
+  promotedLore: string[];
+  reason?: string;
+} {
   const config = storage.getConfig();
   const plotCfg = resolvePlotPlannerConfig(config.plotPlanner);
   const parsed = parsePlotPlanOutput(content, plotCfg.enableChronicleRecall);
@@ -1061,15 +1121,21 @@ export function commitPlotPlanSubagentResult(
       displayName: job.displayName,
       remainingCount,
       recalledCodes: [],
+      promotedLore: [],
       reason: '剧情规划输出为空',
     };
   }
+
+  // Resolve against the ids the planner was shown, not a fresh index: the world book may have
+  // been edited while the planner ran, and a rebuilt index would point the id at another entry.
+  const promotedLore = resolvePromotedLoreFromEntries(parsed.promotedLoreCodes, job.loreSnapshot ?? []);
 
   const shared = storage.getSession(DEFAULT_SESSION_ID);
   shared.pendingPlotPlan = {
     inputHash: job.plotRequest?.inputHash || '',
     planText: parsed.planText,
     recalledCodes: parsed.recalledCodes,
+    ...(promotedLore.length > 0 ? { promotedLore } : {}),
     createdAt: Date.now(),
     storyKey: job.storyKey,
   };
@@ -1080,6 +1146,72 @@ export function commitPlotPlanSubagentResult(
     displayName: job.displayName,
     remainingCount,
     recalledCodes: parsed.recalledCodes,
+    promotedLore: promotedLore.map((entry) => entry.comment),
+  };
+}
+
+/** Total characters of promoted entries handed to the writer; longer sets are trimmed, never cut mid-entry. */
+const PROMOTED_LORE_MAX_CHARS = 12_000;
+
+/**
+ * Builds the one-turn virtual lorebook for the entries the planner named: each is injected in full
+ * as a constant entry at its own slot. Entries the writer's own keyword scan would already activate
+ * are skipped, so naming an entry that is already in play never injects it twice.
+ */
+export function buildPromotedLorebook(params: {
+  card: CharacterCard;
+  lorebooks: Lorebook[];
+  promoted: ReadonlyArray<{ bookId: string; uid: string; comment: string }>;
+  scanMessages: ReadonlyArray<string>;
+}): Lorebook | null {
+  const { card, lorebooks, promoted, scanMessages } = params;
+  const books = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
+  if (books.length === 0 || promoted.length === 0) return null;
+
+  const scan = scanLorebooks(books, {
+    recentMessages: [...scanMessages],
+    currentTurn: 1,
+    cooldownTurns: 0,
+    injectedLorebookTurns: {},
+  });
+  const alreadyActive = new Set(
+    [...scan.constantBefore, ...scan.constantAfter, ...scan.triggered].map(
+      (item) => `${item.bookId}:${item.entry.uid}`,
+    ),
+  );
+
+  const entries: Lorebook['entries'] = [];
+  const included = new Set<string>();
+  let used = 0;
+  for (const item of promoted) {
+    const key = `${item.bookId}:${item.uid}`;
+    if (alreadyActive.has(key) || included.has(key)) continue;
+    const book = books.find((b) => b.id === item.bookId);
+    const entry = book?.entries.find((e) => e.uid === item.uid);
+    if (!entry || !entry.enabled || !entry.content.trim()) continue;
+    if (used + entry.content.length > PROMOTED_LORE_MAX_CHARS) continue;
+    used += entry.content.length;
+    included.add(key);
+    entries.push({
+      ...entry,
+      constant: true,
+      keys: [],
+      secondaryKeys: [],
+      selective: false,
+      enabled: true,
+    });
+  }
+  if (entries.length === 0) return null;
+
+  return {
+    id: 'planner-promoted',
+    name: '规划点名提权',
+    scanDepth: 1,
+    tokenBudget: 2048,
+    recursiveScanning: false,
+    maxRecursionSteps: 0,
+    entries,
+    importedAt: new Date().toISOString(),
   };
 }
 

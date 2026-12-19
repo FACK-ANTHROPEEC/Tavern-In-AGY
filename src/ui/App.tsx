@@ -216,6 +216,9 @@ interface TavernConfig {
   statelessPerTurn?: boolean;
   directorMode?: boolean;
   directorSubagentType?: 'self' | 'story-writer' | 'story-writer-enhanced';
+  writerModel?: 'flash' | 'flash_lite' | 'pro' | 'inherit';
+  writerLeaseMaxTurns?: number;
+  writerLeaseMaxContextTokens?: number;
   enhancedSubagentAcknowledged?: boolean;
   uiScale?: number;
   proseFontSize?: number;
@@ -968,10 +971,10 @@ export function AppView() {
       setStatusMsg(
         useDirector
           ? data?.config.directorSubagentType === 'story-writer-enhanced'
-            ? '已交由导演派发全新加强版子智能体落笔（写完自动销毁并同步）...'
+            ? '已交由导演派发加强版子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
             : data?.config.directorSubagentType === 'self'
-              ? '已交由导演派发内置 self 子智能体落笔（写完自动销毁并同步）...'
-              : '已交由导演派发全新 story-writer 子智能体落笔（写完自动销毁并同步）...'
+              ? '已交由导演派发内置 self 子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
+              : '已交由导演派发 story-writer 子智能体落笔（写手复用中，用满轮数或上下文超限后销毁并同步）...'
           : '已发送，等待角色落笔回应（完成后将自动同步）...',
       );
       let outboundText = text;
@@ -984,7 +987,14 @@ export function AppView() {
           injectedPrompts,
         });
         if (stageRes?.isError || !stageRes?.structuredContent) throw new Error('未能准备这轮输入');
-        outboundText = `第 #${currentTurns.length + 1} 楼 · 开始演绎 [${submissionId}]`;
+        const staged = stageRes.structuredContent as { nextTurnIndex?: unknown };
+        // Older runtimes omit nextTurnIndex; the pane only holds the latest 200 turns, so that
+        // fallback under-counts on long stories. It is display-only and never gates the turn.
+        const nextTurnIndex =
+          typeof staged.nextTurnIndex === 'number' && Number.isInteger(staged.nextTurnIndex) && staged.nextTurnIndex >= 1
+            ? staged.nextTurnIndex
+            : currentTurns.length + 1;
+        outboundText = `第 #${nextTurnIndex} 楼 · 开始演绎 [${submissionId}]`;
       } else if (injectedPrompts.length > 0 || origin?.source === 'im') {
         try {
           await callAppTool(app, 'story_app_stage_director_input', {
@@ -3021,6 +3031,26 @@ export function AppView() {
                   <option value="story-writer-enhanced">加强破甲</option>
                   <option value="self">内置 self</option>
                 </select>
+                <select
+                  className="input composer-tool-select"
+                  aria-label="写手模型档位"
+                  value={data.config.writerModel ?? 'inherit'}
+                  disabled={
+                    Boolean(pendingSend) ||
+                    enhancedConfirmBusy ||
+                    subagentSwitching ||
+                    data.config.directorSubagentType === 'self'
+                  }
+                  onChange={(e) => {
+                    void callTool('story_app_update_config', { writerModel: e.target.value });
+                  }}
+                  title="写手子智能体的模型档位：inherit 跟随主窗口模型（默认）；内置 self 始终跟随主窗口，不受此项影响"
+                >
+                  <option value="inherit">写手 · 跟随主窗</option>
+                  <option value="pro">写手 · pro</option>
+                  <option value="flash">写手 · flash</option>
+                  <option value="flash_lite">写手 · flash_lite</option>
+                </select>
                 <button
                   className="btn composer-tool-btn"
                   onClick={() =>
@@ -3741,9 +3771,9 @@ export function AppView() {
                 <div className="card-box">
                   <div className="row" style={{ alignItems: 'center' }}>
                     <div>
-                      <strong>🧠 滑动窗口与长期记忆</strong>
+                      <strong>🧠 滑动窗口与逐楼小总结（第一层记忆）</strong>
                       <div className="muted" style={{ marginTop: 2 }}>
-                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层按下方选定的长期记忆策略供给。
+                        发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层每轮一行小总结。写手每轮在正文末尾附带小总结；结构化数据库是独立的第二层，不替代这一层。
                       </div>
                     </div>
                     <button
@@ -3758,47 +3788,6 @@ export function AppView() {
                       {memCfg.enabled ? '● 窗口开关：已开启' : '○ 窗口开关：已关闭'}
                     </button>
                   </div>
-
-                  <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-                    <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>窗口外长期记忆</span>
-                    <select
-                      className="input"
-                      value={memCfg.longTermMode ?? 'light_summary'}
-                      onChange={(e) => {
-                        const nextMode = e.currentTarget.value as 'light_summary' | 'table_db_takeover' | 'hybrid_both';
-                        void patchMemory({ longTermMode: nextMode }, '长期记忆策略已切换');
-                      }}
-                    >
-                      <option value="light_summary">轻量小总结（主模型每轮附带 &lt;memory_summary&gt;）</option>
-                      <option value="table_db_takeover">结构化数据库接管（推荐：已入库旧楼不再重复塞小总结）</option>
-                      <option value="hybrid_both">双开并存（小总结 + 结构化数据库叠加）</option>
-                    </select>
-                  </div>
-
-                  {memCfg.longTermMode === 'table_db_takeover' && !tableDbEnabled && (
-                    <div
-                      className="muted"
-                      style={{
-                        marginTop: 6,
-                        padding: '5px 8px',
-                        borderRadius: 6,
-                        background: 'rgba(184, 134, 11, 0.14)',
-                        fontSize: 12,
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 8,
-                      }}
-                    >
-                      <span>⚠ 结构化数据库当前未开启，已自动降级为轻量小总结防失忆。</span>
-                      <button
-                        className="btn btn-xs btn-primary"
-                        onClick={() => void updateTableDbConfig({ tableDatabase: { enabled: true } }, '已联动开启结构化数据库')}
-                      >
-                        一键开启结构化数据库
-                      </button>
-                    </div>
-                  )}
 
                   <div className="mem-stats-bar">
                     <span>
@@ -4648,7 +4637,7 @@ export function AppView() {
                   <div>
                     <div>单窗口导演模式（已启用 · 推荐默认 Agent + <code>/rp</code>）</div>
                     <div className="muted">
-                      主窗口零注入、不刷屏左侧列表；每轮自动派发全新子智能体全量重拼上下文落笔，写完立即销毁。
+                      主窗口零注入、不刷屏左侧列表；写手子智能体跨轮复用，只在用满轮数、上下文超限或故事上下文变更（换卡、换人设、改楼层、回滚）时才销毁重建。后台分析子智能体仍然用完即毁。
                     </div>
                   </div>
                   <span className="mem-badge full" style={{ flexShrink: 0 }}>
@@ -4678,6 +4667,80 @@ export function AppView() {
                     <option value="story-writer">插件 story-writer（默认 · 纯净隔离）</option>
                     <option value="story-writer-enhanced">插件 加强版子智能体（内置破甲词）</option>
                     <option value="self">内置 self（可选备选）</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手模型档位</div>
+                    <div className="muted">
+                      传给 <code>invoke_subagent</code> 的 <code>Model</code>：默认 <code>inherit</code> 跟随主窗口所选模型；也可让写手单独用 <code>pro</code> / <code>flash</code> / <code>flash_lite</code>，主窗口保持轻量模型。内置 <code>self</code> 始终跟随主窗口，此项不生效。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 210, flexShrink: 0 }}
+                    value={data.config.writerModel ?? 'inherit'}
+                    disabled={
+                      Boolean(pendingSend) ||
+                      enhancedConfirmBusy ||
+                      subagentSwitching ||
+                      data.config.directorSubagentType === 'self'
+                    }
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', { writerModel: e.target.value });
+                    }}
+                  >
+                    <option value="inherit">inherit（默认 · 跟随主窗口）</option>
+                    <option value="pro">pro（强推理）</option>
+                    <option value="flash">flash（轻量快速）</option>
+                    <option value="flash_lite">flash_lite（极速低耗）</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手复用上限（轮）</div>
+                    <div className="muted">
+                      同一个写手子智能体最多连续服务多少轮。达到上限后，下一轮会销毁旧写手、重新派发一个干净写手（上下文全量重拼）。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+                    value={String(data.config.writerLeaseMaxTurns ?? 8)}
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', { writerLeaseMaxTurns: Number(e.target.value) });
+                    }}
+                  >
+                    <option value="2">2 轮</option>
+                    <option value="4">4 轮</option>
+                    <option value="8">8 轮（默认）</option>
+                    <option value="16">16 轮</option>
+                    <option value="32">32 轮</option>
+                  </select>
+                </div>
+                <div className="row" style={{ marginTop: 8 }}>
+                  <div>
+                    <div>写手复用上限（上下文）</div>
+                    <div className="muted">
+                      写手子智能体的上下文占用上限（token）。达到上限后，下一轮同样销毁重建，避免上下文越滚越厚拖慢落笔。
+                    </div>
+                  </div>
+                  <select
+                    className="input"
+                    style={{ width: 'auto', minWidth: 150, flexShrink: 0 }}
+                    value={String(data.config.writerLeaseMaxContextTokens ?? 100000)}
+                    disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                    onChange={(e) => {
+                      void callTool('story_app_update_config', {
+                        writerLeaseMaxContextTokens: Number(e.target.value),
+                      });
+                    }}
+                  >
+                    <option value="50000">5 万 token</option>
+                    <option value="100000">10 万 token（默认）</option>
+                    <option value="200000">20 万 token</option>
+                    <option value="400000">40 万 token</option>
                   </select>
                 </div>
               </div>

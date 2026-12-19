@@ -65,10 +65,25 @@ const DEFAULT_SESSION_ID = 'default';
 const JOB_TTL_MS = 1_800_000; // 30 minutes so queued batches survive OOC troubleshooting pauses
 const MAX_LOGS = 40;
 const MAX_TRIGGERED_KEYS = 200;
+/**
+ * Hard cap on background jobs dispatched through the subagent queue within one story turn.
+ * The number was first written into the director prompt in bf7be02 as a prompt-only hint with no
+ * recorded rationale; it is enforced here so the prompt no longer has to carry it. A turn can only
+ * produce a handful of jobs (TableDB groups + RUBY tasks), so the cap never trims a normal turn:
+ * it only stops a director that keeps re-dispatching after `[REMAINING:N]`. Leftover jobs stay
+ * queued (JOB_TTL_MS) and are picked up by the next turn or a manual trigger.
+ * Pre-generation plot plans are a separate phase and do not count.
+ */
+export const MAX_BACKGROUND_DISPATCHES_PER_TURN = 6;
 
 export const ANALYZER_TRIGGER_PLACEHOLDER = '第 #分析 · 执行后台档案分析';
 export const ANALYZER_PROMPT_MARKER = '[STORY_BG_JOB]';
-const LEGACY_ANALYZER_PROMPT_MARKER = '[TAVERN_ANALYZER_JOB]';
+/**
+ * Pre-generation plot planning is dispatched with its own marker, so the director can tell which
+ * kind of subagent it sent by the prompt alone: a plan reply ends with `[PLOT_READY]`, an archive
+ * reply with `[REMAINING:N]`.
+ */
+export const PLOT_PROMPT_MARKER = '[STORY_PLOT_JOB]';
 const ANALYZER_TRIGGER_RE = /^第\s*#分析\s*·\s*执行后台档案分析$/;
 const ANALYZER_STOP_CMD_RE = /^(?:请)?(?:停止|取消|清空|中止)(?:全部|当前|待处理)?(?:后台|档案)?分析(?:任务|队列)?[\s。！!.]*$/i;
 const ANALYZER_RESUME_CMD_RE = /^(?:请)?(?:重新|继续|再次|立即|手动)?(?:执行|触发|运行|跑|开始|恢复)(?:全部|当前|待处理|剩余)?(?:后台|档案)?分析(?:任务|队列)?[\s。！!.]*$/i;
@@ -85,14 +100,15 @@ export function isAnalyzerResumeCommand(text: string): boolean {
   return ANALYZER_RESUME_CMD_RE.test(text.trim());
 }
 
+/**
+ * True only for a dispatch prompt the hook itself mints. Nothing else may match: a match marks the
+ * window as an analyzer subagent for good and pops a queued story job into it, so a chat message
+ * that merely mentions plugin internals must never be mistaken for one.
+ */
 export function isAnalyzerSubagentPromptText(text: string | undefined): boolean {
   const s = String(text || '').trim();
   if (!s) return false;
-  if (s.includes(ANALYZER_PROMPT_MARKER) || s.includes(LEGACY_ANALYZER_PROMPT_MARKER)) return true;
-  if (s.includes('后台档案分析') && (s.includes('story_update_state') || s.includes('提交结果'))) return true;
-  if (s.includes('结构化记忆填表') || s.includes('前置剧情规划')) return true;
-  if (s.includes('Background Archive Analyzer') || s.includes('analysisCommit')) return true;
-  return false;
+  return s.includes(ANALYZER_PROMPT_MARKER) || s.includes(PLOT_PROMPT_MARKER);
 }
 
 /**
@@ -180,6 +196,7 @@ export function clearPendingAnalyzerQueue(storage: TavernStorage): number {
   const removed = (shared.pendingAnalyzerQueue ?? []).length + (shared.activeAnalyzerJob ? 1 : 0);
   shared.pendingAnalyzerQueue = undefined;
   shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
   if (
@@ -199,6 +216,30 @@ export function hasActiveAnalyzerJobInFlight(storage: TavernStorage, maxAgeMs = 
   const active = shared.activeAnalyzerJob;
   if (!active) return false;
   return Date.now() - active.createdAt <= maxAgeMs;
+}
+
+/**
+ * Dispatch budget for the current story turn's post-commit phase. `used` counts queue pops since
+ * the turn's handoff began; `queued` is what is still waiting (plot plans excluded).
+ */
+export function getBackgroundDispatchBudget(storage: TavernStorage): {
+  used: number;
+  limit: number;
+  queued: number;
+  exhausted: boolean;
+} {
+  const shared = storage.getSession(DEFAULT_SESSION_ID);
+  const now = Date.now();
+  const queued = (shared.pendingAnalyzerQueue ?? []).filter(
+    (j) => now - j.createdAt <= JOB_TTL_MS && (j.kind ?? 'ruby_archive') !== 'plot_plan',
+  ).length;
+  const used = shared.analyzerDispatchCount ?? 0;
+  return {
+    used,
+    limit: MAX_BACKGROUND_DISPATCHES_PER_TURN,
+    queued,
+    exhausted: used >= MAX_BACKGROUND_DISPATCHES_PER_TURN,
+  };
 }
 
 function getActiveExternalLorebooks(storage: TavernStorage): Lorebook[] {
@@ -812,6 +853,10 @@ export function popAndBuildNextSubagentJob(
     return null;
   }
 
+  // Code-enforced per-turn dispatch cap; the in-loop check below leaves the rest queued.
+  const usedDispatches = shared.analyzerDispatchCount ?? 0;
+  const budgetExhausted = usedDispatches >= MAX_BACKGROUND_DISPATCHES_PER_TURN;
+
   // If a prior subagent job was interrupted/canceled before committing, record an audit log entry
   if (shared.activeAnalyzerJob) {
     const prev = shared.activeAnalyzerJob;
@@ -838,15 +883,27 @@ export function popAndBuildNextSubagentJob(
     const job = freshQueue.shift()!;
     const kind = job.kind ?? 'ruby_archive';
 
+    // Hand out nothing more once this turn's budget is spent, and leave the rest queued for the
+    // next turn. Plot plans belong to the pre-generation phase, so a retried Step 1 still pops.
+    if (budgetExhausted && kind !== 'plot_plan') {
+      storage.saveSession(shared);
+      return null;
+    }
+
     if (kind === 'plot_plan') {
       if (!plotActive) continue;
-      const systemMessage = buildPlotPlanSubagentJobPrompt(storage, job, freshQueue.length);
-      if (!systemMessage) continue;
-      const updatedJob: PendingAnalyzerTaskJob = { ...job, createdAt: now };
+      const built = buildPlotPlanSubagentJobPrompt(storage, job, freshQueue.length);
+      if (!built) continue;
+      const updatedJob: PendingAnalyzerTaskJob = {
+        ...job,
+        createdAt: now,
+        // Keep the world-book ids the planner is being shown, so its answer resolves against them.
+        ...(built.loreSnapshot.length > 0 ? { loreSnapshot: built.loreSnapshot } : {}),
+      };
       shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
       shared.activeAnalyzerJob = updatedJob;
       storage.saveSession(shared);
-      return { job: updatedJob, systemMessage, remainingAfterPop: freshQueue.length };
+      return { job: updatedJob, systemMessage: built.systemMessage, remainingAfterPop: freshQueue.length };
     }
 
     if (kind === 'table_db') {
@@ -856,6 +913,7 @@ export function popAndBuildNextSubagentJob(
       const updatedJob: PendingAnalyzerTaskJob = { ...job, createdAt: now };
       shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
       shared.activeAnalyzerJob = updatedJob;
+      shared.analyzerDispatchCount = usedDispatches + 1;
       storage.saveSession(shared);
       return { job: updatedJob, systemMessage, remainingAfterPop: freshQueue.length };
     }
@@ -956,6 +1014,7 @@ export function popAndBuildNextSubagentJob(
     };
     shared.pendingAnalyzerQueue = freshQueue.length > 0 ? freshQueue : undefined;
     shared.activeAnalyzerJob = updatedJob;
+    shared.analyzerDispatchCount = usedDispatches + 1;
     storage.saveSession(shared);
 
     const commitContract = [
@@ -1026,8 +1085,12 @@ export function commitSubagentAnalysisResult(
       jobKind: 'plot_plan',
       displayName: res.displayName,
       remainingCount: res.remainingCount,
-      sanitizedSummary:
-        res.recalledCodes.length > 0 ? `点名召回 ${res.recalledCodes.join(', ')}` : undefined,
+      sanitizedSummary: [
+        res.recalledCodes.length > 0 ? `点名召回 ${res.recalledCodes.join(', ')}` : '',
+        res.promotedLore.length > 0 ? `点名提权 ${res.promotedLore.join('、')}` : '',
+      ]
+        .filter(Boolean)
+        .join('；') || undefined,
       reason: res.reason,
     };
   }
@@ -1229,6 +1292,7 @@ export async function runManualAnalyzerTasks(
   shared.pendingAnalyzerQueue = [...keptNonRuby, ...jobs];
   // Clear any prior uncommitted active job & stale RP writer input when starting a fresh manual batch
   shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
   shared.stagedSidePaneInput = undefined;

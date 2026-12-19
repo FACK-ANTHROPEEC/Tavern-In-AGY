@@ -1,0 +1,767 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { TavernStorage } from '../src/core/storage.js';
+import { formatWriterDispatch } from '../src/core/story-turn-handoff.js';
+import { buildDefaultTableTemplate } from '../src/core/table-db-defaults.js';
+import { applyTableEditCommands, createStoryTableDatabaseState } from '../src/core/table-db-engine.js';
+import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
+import { handleSessionStart } from '../src/agy/hook-session-start.js';
+import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import {
+  computeLeaseSignature,
+  computeServedFloorsHash,
+  evaluateLease,
+  resolveLeasePolicy,
+} from '../src/core/writer-lease.js';
+import { resolveTableDatabaseConfig, type AgentLease, type StoryTurn } from '../src/core/types.js';
+
+function leaseFixture(overrides: Partial<AgentLease> = {}): AgentLease {
+  return {
+    role: 'writer',
+    conversationId: 'sub-writer-1',
+    rootConversationId: 'rp-window',
+    turnsServed: 1,
+    contextTokens: 1000,
+    storyKey: 'hero',
+    contextSignature: 'sig',
+    servedFloorsHash: 'hash',
+    servedFloor: 1,
+    spawnedAt: Date.now(),
+    lastUsedAt: Date.now(),
+    ...overrides,
+  };
+}
+
+function turn(index: number, narrative: string): StoryTurn {
+  return {
+    turnId: `turn-${index}`,
+    index,
+    narrative,
+    createdAt: new Date().toISOString(),
+  };
+}
+
+describe('lease policy core', () => {
+  it('retires a lease whose served floors were edited or rolled back', () => {
+    const turns = [turn(1, '第一层正文。'), turn(2, '第二层正文。')];
+    const hash = computeServedFloorsHash(turns, 1);
+    const base = {
+      policy: resolveLeasePolicy({}, 'writer'),
+      storyKey: 'hero',
+      contextSignature: 'sig',
+      measuredContextTokens: 0,
+    };
+    expect(evaluateLease({ ...base, lease: leaseFixture({ servedFloorsHash: hash }), servedFloorsHash: hash }).usable).toBe(true);
+    // The writer served floor 1; editing it must invalidate the lease.
+    const edited = [turn(1, '第一层正文（被改）。'), turn(2, '第二层正文。')];
+    expect(
+      evaluateLease({
+        ...base,
+        lease: leaseFixture({ servedFloorsHash: hash }),
+        servedFloorsHash: computeServedFloorsHash(edited, 1),
+      }),
+    ).toMatchObject({ usable: false, reason: 'floors-changed' });
+    // Appending a new floor never invalidates it.
+    const appended = [...turns, turn(3, '第三层正文。')];
+    expect(
+      evaluateLease({
+        ...base,
+        lease: leaseFixture({ servedFloorsHash: hash }),
+        servedFloorsHash: computeServedFloorsHash(appended, 1),
+      }).usable,
+    ).toBe(true);
+  });
+
+  it('retires a lease that reached the turn or the context threshold', () => {
+    const policy = { maxTurns: 8, maxContextTokens: 100_000 };
+    const base = {
+      storyKey: 'hero',
+      contextSignature: 'sig',
+      servedFloorsHash: 'hash',
+      measuredContextTokens: 0,
+    };
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture({ turnsServed: 7 }), policy }).usable,
+    ).toBe(true);
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture({ turnsServed: 8 }), policy }),
+    ).toMatchObject({ usable: false, reason: 'policy-threshold' });
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture(), policy, measuredContextTokens: 120_000 }),
+    ).toMatchObject({ usable: false, reason: 'policy-threshold' });
+  });
+
+  it('retires a lease when the story scope, the persona or the model tier changed', () => {
+    const policy = { maxTurns: 8, maxContextTokens: 100_000 };
+    const base = {
+      policy,
+      storyKey: 'hero',
+      contextSignature: 'sig',
+      servedFloorsHash: 'hash',
+      measuredContextTokens: 0,
+    };
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture(), storyKey: 'other' }).reason,
+    ).toBe('story-scope-changed');
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture(), contextSignature: 'other' }).reason,
+    ).toBe('context-changed');
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture(), conversationAlive: false }).reason,
+    ).toBe('conversation-gone');
+  });
+
+  it('changes the signature when the model tier changes', () => {
+    const a = computeLeaseSignature({ storyKey: 'hero', cardId: 'hero', extra: 'inherit' });
+    const b = computeLeaseSignature({ storyKey: 'hero', cardId: 'hero', extra: 'pro' });
+    expect(a).not.toBe(b);
+  });
+});
+
+describe('writer and planner leases across turns', () => {
+  let dataDir: string;
+  let homeDir: string;
+  let storage: TavernStorage;
+  let client: Client;
+  let server: (typeof import('../src/agy/mcp-server.js'))['server'];
+  const mainWindow = 'rp-window';
+  const writerConv = 'sub-writer-1';
+
+  const pre = (lastUserInput: string) =>
+    handlePreInvocation({ conversationId: mainWindow, lastUserInput, invocationNum: 1 }, storage);
+  const markerOf = (lastUserInput: string) =>
+    pre(lastUserInput).injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+  const call = async (name: string, args: Record<string, unknown> = {}) => {
+    const result = await client.callTool({ name, arguments: args });
+    expect(result.isError, JSON.stringify(result.content)).not.toBe(true);
+    return result.structuredContent as Record<string, any>;
+  };
+
+  /** Boots the writer subagent the way the host does: with the dispatch marker in its first input. */
+  const bootWriter = (turnId: string, conversationId = writerConv) =>
+    handleSessionStart(
+      {
+        conversationId,
+        rootConversationId: mainWindow,
+        lastUserInput: formatWriterDispatch(turnId),
+      },
+      storage,
+    );
+  const turnIdOf = (marker: string) =>
+    marker.match(/\[Tavern RP (?:dispatch|lease wake-up): ([0-9a-f-]{36})\]/)?.[1] ?? '';
+
+  beforeEach(async () => {
+    dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lease-'));
+    homeDir = fs.mkdtempSync(path.join(os.tmpdir(), 'agy-lease-home-'));
+    vi.resetModules();
+    vi.stubEnv('TAVERN_DATA_DIR', dataDir);
+    vi.stubEnv('TAVERN_APP_HTML', path.resolve('src/ui/index.html'));
+    // The lease measures the subagent's context in its host transcript, so give the fake
+    // conversations a transcript inside a stubbed home directory.
+    vi.stubEnv('USERPROFILE', homeDir);
+    for (const id of [mainWindow, writerConv]) {
+      const dir = path.join(homeDir, '.gemini', 'antigravity', 'brain', id, '.system_generated', 'logs');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'transcript.jsonl'),
+        JSON.stringify({ type: 'GENERIC', input_tokens: 1200, cache_read_tokens: 300 }) + '\n',
+      );
+    }
+    storage = new TavernStorage(dataDir);
+    storage.saveCard({
+      id: 'hero', name: '图书馆', description: '描述', personality: '', scenario: '',
+      firstMessage: '欢迎来到图书馆', messageExample: '', systemPrompt: '', postHistoryInstructions: '',
+      creatorNotes: '', tags: [], importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({
+      userName: '小品', userPersona: '一个好奇的读者', activeCardId: 'hero',
+      enabled: true, directorMode: true,
+    });
+    ({ server } = await import('../src/agy/mcp-server.js'));
+    client = new Client({ name: 'lease-test', version: '1' });
+    const [host, app] = InMemoryTransport.createLinkedPair();
+    await server.connect(host);
+    await client.connect(app);
+    // Bind the window to RP mode, exactly like the `/rp` command does.
+    handlePreInvocation({ conversationId: mainWindow, lastUserInput: '/rp' }, storage);
+  });
+
+  afterEach(async () => {
+    await client?.close();
+    await server?.close();
+    vi.unstubAllEnvs();
+    fs.rmSync(dataDir, { recursive: true, force: true });
+    fs.rmSync(homeDir, { recursive: true, force: true });
+  });
+
+  it('reuses the running writer on the next turn instead of spawning a fresh one', () => {
+    const first = markerOf('推开书店的门');
+    expect(first).toContain('[Story Director · Turn Router]');
+    expect(first).toContain('invoke_subagent(TypeName="story-writer"');
+    bootWriter(turnIdOf(first));
+
+    const lease = storage.getSession('default').writerLease;
+    expect(lease?.conversationId).toBe(writerConv);
+    expect(lease?.turnsServed).toBe(0);
+
+    const second = markerOf('第二句台词');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    expect(second).toContain(`send_message(Recipient="${writerConv}"`);
+    expect(second).toContain('pullTurnContext');
+    // A reused writer is never killed and never spawned a second time.
+    expect(second).not.toContain('invoke_subagent(TypeName="story-writer"');
+    expect(second).not.toContain('manage_subagents');
+  });
+
+  it('retires the lease once it served the configured number of turns', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const shared = storage.getSession('default');
+    shared.writerLease!.turnsServed = 8;
+    storage.saveSession(shared);
+
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Replace]');
+    expect(second).toContain(`manage_subagents(Action="kill", ConversationIds=["${writerConv}"])`);
+    expect(second).toContain('invoke_subagent(TypeName="story-writer"');
+  });
+
+  it('retires the lease when the persona or the story scope changes', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+
+    storage.saveConfig({ userPersona: '换了一个人设' });
+    const afterPersona = markerOf('第二句');
+    expect(afterPersona).toContain('[Story Director · Turn Router · Replace]');
+
+    // A retired lease is forgotten, so the next turn spawns a clean writer again.
+    const third = markerOf('第三句');
+    expect(third).toContain('[Story Director · Turn Router]');
+
+    bootWriter(turnIdOf(third), 'sub-writer-2');
+    const cardB = { ...storage.getCard('hero')!, id: 'hero2' };
+    storage.saveCard(cardB);
+    storage.saveConfig({ activeCardId: 'hero2' });
+    const afterCard = markerOf('第四句');
+    expect(afterCard).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('retires the lease when a floor the writer already served was rolled back', async () => {
+    const first = markerOf('第一句');
+    const turnId = turnIdOf(first);
+    bootWriter(turnId);
+    await call('story_commit_turn', { turnId, narrative: '第一层正文。' });
+    expect(storage.getSession('default').writerLease?.turnsServed).toBe(1);
+
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    // Roll the floor back: the leased writer still remembers the deleted prose.
+    const logFile = path.join(dataDir, 'stories', 'hero.jsonl');
+    fs.writeFileSync(logFile, '');
+
+    const third = markerOf('第三句');
+    expect(third).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('makes a reused writer pull the turn delta before it may commit', async () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const second = markerOf('第二句');
+    const turnId = turnIdOf(second);
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    const commitArgs = {
+      name: 'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn',
+      args: { turnId, narrative: '第二层正文。' },
+    };
+    const denied = handlePreToolUse(
+      { conversationId: writerConv, rootConversationId: mainWindow, toolCall: commitArgs },
+      storage,
+    );
+    expect(denied.decision).toBe('deny');
+    expect(denied.reason).toContain('pullTurnContext');
+
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.turnId).toBe(turnId);
+    expect(delta.turnDelta.userInput).toBe('第二句');
+    expect(delta.turnDelta.text).toContain('第二句');
+
+    const allowed = handlePreToolUse(
+      { conversationId: writerConv, rootConversationId: mainWindow, toolCall: commitArgs },
+      storage,
+    );
+    expect(allowed.decision).toBe('allow');
+  });
+
+  it('keeps the background analyzer disposable', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    // The analyzer branch never opens a lease: only the writer and the planner do.
+    expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('delivers the card\'s embedded world book entries the reused writer has not seen', async () => {
+    const hero = storage.getCard('hero')!;
+    storage.saveCard({
+      ...hero,
+      embeddedLorebook: {
+        id: 'embedded-hero',
+        name: '内嵌世界书',
+        scanDepth: 4,
+        tokenBudget: 4096,
+        recursiveScanning: false,
+        maxRecursionSteps: 0,
+        importedAt: new Date().toISOString(),
+        entries: [
+          {
+            uid: 'e1',
+            keys: ['星图'],
+            secondaryKeys: [],
+            selective: false,
+            selectiveLogic: 0,
+            constant: false,
+            content: '内嵌书正文：星图指向旧港口。',
+            comment: '星图',
+            enabled: true,
+            order: 10,
+            position: 'after_char',
+          },
+        ],
+      },
+    });
+
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const second = markerOf('展开星图');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    // The embedded book belongs to the scan: its entry reaches the reused writer on this turn.
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.triggeredLoreText).toContain('内嵌书正文');
+  });
+
+  it('hands the script-injected prompts to the reused writer exactly once', async () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    const shared = storage.getSession('default');
+    shared.pendingDirectorScriptPrompts = [
+      { id: 'sp-1', content: 'SCRIPT_PROMPT_BLOCK', position: 'in_chat' },
+    ];
+    storage.saveSession(shared);
+
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.scriptPromptsDelivered).toBe(true);
+    expect(delta.turnDelta.text).toContain('SCRIPT_PROMPT_BLOCK');
+    // The prompts belong to this turn only: they are dropped once handed over.
+    expect(storage.getSession('default').pendingDirectorScriptPrompts).toBeUndefined();
+
+    const again = await call('story_get_state', { pullTurnContext: true });
+    expect(again.turnDelta.text).not.toContain('SCRIPT_PROMPT_BLOCK');
+  });
+
+  it('re-sends the Author\'s Note to a reused writer only after it changed', async () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    // The note rode along with the writer\'s first bundle, so the delta stays quiet about it.
+    const before = await call('story_get_state', { pullTurnContext: true });
+    expect(before.turnDelta.text).not.toContain("[Author's Note]");
+
+    storage.saveConfig({ authorsNoteEnabled: true, authorsNote: '保持第一人称口吻' });
+    const changed = await call('story_get_state', { pullTurnContext: true });
+    expect(changed.turnDelta.staticPromptsDelivered).toBe(true);
+    expect(changed.turnDelta.text).toContain("[Author's Note]");
+    expect(changed.turnDelta.text).toContain('保持第一人称口吻');
+
+    // Unchanged afterwards: the lease already holds it, so it is not repeated.
+    const after = await call('story_get_state', { pullTurnContext: true });
+    expect(after.turnDelta.text).not.toContain("[Author's Note]");
+  });
+
+  it('retires the lease when the card content changed', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+
+    const hero = storage.getCard('hero')!;
+    storage.saveCard({ ...hero, description: '描述（已被修改）' });
+    expect(markerOf('第二句')).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('retires the lease when an active world book changed', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+
+    storage.saveLorebook({
+      id: 'book-a',
+      name: '世界书 A',
+      scanDepth: 4,
+      tokenBudget: 4096,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: [],
+    });
+    storage.saveConfig({ activeLorebookIds: ['book-a'] });
+    expect(markerOf('第二句')).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('retires the lease when the active preset content changed', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+
+    storage.savePreset({
+      id: 'preset-a',
+      name: '预设 A',
+      prompts: [
+        {
+          identifier: 'main',
+          name: '主提示',
+          role: 'system',
+          content: '原始主提示',
+          enabled: true,
+          marker: false,
+          injectionPosition: 0,
+          injectionDepth: 0,
+          injectionOrder: 0,
+          isSectionHeader: false,
+        },
+      ],
+      regexScripts: [],
+      samplingMeta: {},
+      importedAt: new Date().toISOString(),
+    });
+    storage.saveConfig({ activePresetId: 'preset-a' });
+    expect(markerOf('第二句')).toContain('[Story Director · Turn Router · Replace]');
+  });
+
+  it('keeps the shared turn counter on the committed floor count in director mode', async () => {
+    const first = markerOf('第一句');
+    const firstId = turnIdOf(first);
+    // Dispatching a turn does not advance the counter: only a committed floor does.
+    expect(storage.getSession('default').turnCount).toBe(0);
+    bootWriter(firstId);
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: firstId, narrative: '第一层正文。' });
+    expect(storage.getSession('default').turnCount).toBe(1);
+    expect((await call('story_get_state')).turnCount).toBe(1);
+
+    // The next turn is floor 2: {{lastMessageId}} in the reused writer's delta must say 2.
+    const second = markerOf('第二句');
+    const secondId = turnIdOf(second);
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    const shared = storage.getSession('default');
+    shared.pendingDirectorScriptPrompts = [
+      { id: 'sp-floor', content: '当前第{{lastMessageId}}楼', position: 'in_chat' },
+    ];
+    storage.saveSession(shared);
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.text).toContain('当前第2楼');
+
+    await call('story_commit_turn', { turnId: secondId, narrative: '第二层正文。' });
+    expect(storage.getSession('default').turnCount).toBe(2);
+  });
+
+  it('does not inflate the shared turn counter when a dispatch is retried before commit', () => {
+    markerOf('第一句');
+    markerOf('第二句');
+    markerOf('第三句');
+    expect(storage.getSession('default').turnCount).toBe(0);
+  });
+
+  it('drops the shared turn counter back when a floor is rolled back', async () => {
+    const first = markerOf('第一句');
+    const firstId = turnIdOf(first);
+    bootWriter(firstId);
+    await call('story_get_state', { pullTurnContext: true });
+    const committed = await call('story_commit_turn', { turnId: firstId, narrative: '第一层正文。' });
+    expect(storage.getSession('default').turnCount).toBe(1);
+
+    const rolled = await client.callTool({
+      name: 'story_app_call',
+      arguments: {
+        action: 'story_app_rollback_turn',
+        params: { turnId: committed.committedTurn.turnId, inclusive: false },
+      },
+    });
+    expect(rolled.isError, JSON.stringify(rolled.content)).not.toBe(true);
+    expect(storage.getSession('default').turnCount).toBe(0);
+    expect((await call('story_get_state')).turnCount).toBe(0);
+  });
+
+  it('leases the plot planner too: reuses it, counts committed plans and retires it at the turn threshold', async () => {
+    storage.saveConfig({
+      plotPlanner: {
+        enabled: true,
+        contextTurns: 6,
+        includeTableDbContext: false,
+        enableChronicleRecall: false,
+        customPrompt: '',
+      },
+    });
+    const plannerConv = 'sub-plot-1';
+    const plannerBootInput = '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。';
+    const dir = path.join(homeDir, '.gemini', 'antigravity', 'brain', plannerConv, '.system_generated', 'logs');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(
+      path.join(dir, 'transcript.jsonl'),
+      JSON.stringify({ type: 'GENERIC', input_tokens: 1200, cache_read_tokens: 300 }) + '\n',
+    );
+
+    // Turn 1: no planner yet → both the planner and the writer are spawned.
+    const first = markerOf('第一句');
+    expect(first).toContain('[Story Director · Two-Stage Plot + Turn Router]');
+    expect(first).toContain('Role="Story Plot Planner"');
+    expect(first).toContain('Role="Story Turn Writer"');
+
+    const plotBoot = handleSessionStart(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: plannerBootInput },
+      storage,
+    );
+    const plotSys = plotBoot.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    const plannerJobId = plotSys.match(/- jobId:\s*(\S+)/)?.[1] ?? '';
+    expect(plannerJobId).toBeTruthy();
+    expect(storage.getSession('default').plannerLease?.conversationId).toBe(plannerConv);
+    expect(storage.getSession('default').plannerLease?.turnsServed).toBe(0);
+
+    const plotCommit = await call('story_update_state', {
+      analysisCommit: { jobId: plannerJobId, content: '<plot>推进占位</plot>' },
+    });
+    expect(plotCommit.analysisCommit.ok).toBe(true);
+    expect(storage.getSession('default').plannerLease?.turnsServed).toBe(1);
+
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '第一层正文。' });
+
+    // Turn 2: both subagents are leased → both are woken with send_message.
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Two-Stage Plot + Turn Router]');
+    expect(second).toContain(`send_message(Recipient="${plannerConv}"`);
+    expect(second).toContain(`send_message(Recipient="${writerConv}"`);
+
+    // The reused planner pulls its job through story_get_state and commits a second plan.
+    const pulled = await call('story_get_state', { pullAnalyzerJob: true });
+    const pulledJobId = String(pulled.analyzerJob?.jobId ?? '');
+    expect(pulledJobId).toBeTruthy();
+    await call('story_update_state', {
+      analysisCommit: { jobId: pulledJobId, content: '<plot>推进占位 2</plot>' },
+    });
+    expect(storage.getSession('default').plannerLease?.turnsServed).toBe(2);
+
+    // Turn 3: the planner reached its turn threshold → killed and respawned; the writer stays leased.
+    storage.saveConfig({ plannerLeaseMaxTurns: 2, writerLeaseMaxTurns: 8 });
+    const third = markerOf('第三句');
+    expect(third).toContain('[Story Director · Two-Stage Plot + Turn Router]');
+    expect(third).toContain(`manage_subagents(Action="kill", ConversationIds=["${plannerConv}"])`);
+    expect(third).toContain('Role="Story Plot Planner"');
+    expect(third).toContain(`send_message(Recipient="${writerConv}"`);
+    expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('delivers recalled TableDB chronicle rows to a reused writer through the delta, once', async () => {
+    storage.saveConfig({ tableDatabase: resolveTableDatabaseConfig({ enabled: true }) });
+    const db = createStoryTableDatabaseState('hero', 'hero', buildDefaultTableTemplate());
+    applyTableEditCommands(db, ['sheet_chronicle'], [
+      { op: 'insertRow', tableIdx: 0, values: { '0': '20:00', '1': '书店', '2': '旧铜钥匙秘密细节', '3': '旧铜钥匙', '4': 'AM0001' } },
+    ]);
+    storage.saveStoryTableDatabase('hero', db);
+
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '第一层正文。' });
+
+    // Turn 2 reuses the writer; the planner's <recall> staged the plan before the delta pull.
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    const shared = storage.getSession('default');
+    shared.pendingPlotPlan = {
+      inputHash: '',
+      planText: '【规划指导·占位】',
+      recalledCodes: ['AM0001'],
+      createdAt: Date.now(),
+      storyKey: 'hero',
+    };
+    storage.saveSession(shared);
+
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.recalledLoreText).toContain('旧铜钥匙秘密细节');
+    expect(delta.turnDelta.text).toContain('[Recalled Chronicle]');
+    expect(delta.turnDelta.text).toContain('[Chronicle AM0001]');
+
+    // Once: the writer now holds the row, so a second pull in the same turn does not repeat it.
+    const again = await call('story_get_state', { pullTurnContext: true });
+    expect(again.turnDelta.recalledLoreText).toBeUndefined();
+    expect(again.turnDelta.text).not.toContain('[Recalled Chronicle]');
+  });
+
+  it('scans the recent story turns in the delta like the fresh bundle does', async () => {
+    storage.saveLorebook({
+      id: 'book-keyword',
+      name: '关键词书',
+      scanDepth: 4,
+      tokenBudget: 4096,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: [
+        {
+          uid: 'k1',
+          keys: ['灯塔'],
+          secondaryKeys: [],
+          selective: false,
+          selectiveLogic: 0,
+          constant: false,
+          content: 'TRIGGERED_BY_PROSE',
+          comment: '灯塔',
+          enabled: true,
+          order: 10,
+          position: 'after_char',
+        },
+      ],
+    });
+    storage.saveConfig({ activeLorebookIds: ['book-keyword'] });
+
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '远方的灯塔亮了起来。' });
+
+    // Turn 2's placeholder input has no keyword, but turn 1's prose does: the delta scans the same
+    // recent-turn buffer as the fresh bundle, so the entry still reaches the reused writer.
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.triggeredLoreText).toContain('TRIGGERED_BY_PROSE');
+  });
+
+  it('delivers new or changed TableDB constant entries to a reused writer, once', async () => {
+    storage.saveConfig({ tableDatabase: resolveTableDatabaseConfig({ enabled: true, recentChronicleBlueLightCount: 1 }) });
+    const db = createStoryTableDatabaseState('hero', 'hero', buildDefaultTableTemplate());
+    applyTableEditCommands(db, ['sheet_chronicle'], [
+      { op: 'insertRow', tableIdx: 0, values: { '0': '20:00', '1': '书店', '2': '初始纪要', '3': '初遇', '4': 'AM0001' } },
+    ]);
+    storage.saveStoryTableDatabase('hero', db);
+
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '第一层正文。' });
+
+    // No database change yet: the reused writer's delta carries no [Updated World Info].
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    const before = await call('story_get_state', { pullTurnContext: true });
+    expect(before.turnDelta.text).not.toContain('[Updated World Info]');
+
+    // The analyzer writes a new chronicle row: the next pull carries the changed table constants.
+    const updated = JSON.parse(JSON.stringify(storage.getStoryTableDatabase('hero')));
+    applyTableEditCommands(updated, ['sheet_chronicle'], [
+      { op: 'insertRow', tableIdx: 0, values: { '0': '21:00', '1': '码头', '2': '新纪要内容', '3': '码头的船', '4': 'AM0002' } },
+    ]);
+    storage.saveStoryTableDatabase('hero', updated);
+    const after = await call('story_get_state', { pullTurnContext: true });
+    expect(after.turnDelta.updatedLoreText).toContain('新纪要内容');
+    expect(after.turnDelta.text).toContain('[Updated World Info]');
+    const again = await call('story_get_state', { pullTurnContext: true });
+    expect(again.turnDelta.text).not.toContain('[Updated World Info]');
+  });
+
+  it('delivers planner-promoted lore to a reused writer once across pulls', async () => {
+    storage.saveLorebook({
+      id: 'book-promo',
+      name: '提权书',
+      scanDepth: 4,
+      tokenBudget: 4096,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: [
+        {
+          uid: 'p1',
+          keys: ['不会出现在上下文里的词'],
+          secondaryKeys: [],
+          selective: false,
+          selectiveLogic: 0,
+          constant: false,
+          content: 'PROMOTED_LORE_TEXT',
+          comment: '提权条目',
+          enabled: true,
+          order: 10,
+          position: 'after_char',
+        },
+      ],
+    });
+    storage.saveConfig({ activeLorebookIds: ['book-promo'] });
+
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '第一层正文。' });
+
+    const second = markerOf('第二句');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    const shared = storage.getSession('default');
+    shared.pendingPlotPlan = {
+      inputHash: '',
+      planText: '【规划指导·占位】',
+      recalledCodes: [],
+      createdAt: Date.now(),
+      storyKey: 'hero',
+      promotedLore: [{ bookId: 'book-promo', uid: 'p1', comment: '提权条目' }],
+    };
+    storage.saveSession(shared);
+
+    const delta = await call('story_get_state', { pullTurnContext: true });
+    expect(delta.turnDelta.promotedLoreText).toContain('PROMOTED_LORE_TEXT');
+    const again = await call('story_get_state', { pullTurnContext: true });
+    expect(again.turnDelta.promotedLoreText).toBeUndefined();
+  });
+
+  it('retires the planner lease with a kill instruction when the plot planner is switched off', () => {
+    const plotOn = { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' };
+    const plotOff = { ...plotOn, enabled: false };
+    storage.saveConfig({ plotPlanner: plotOn });
+    const plannerConv = 'sub-plot-1';
+    markerOf('第一句');
+    handleSessionStart(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    );
+    expect(storage.getSession('default').plannerLease?.conversationId).toBe(plannerConv);
+
+    storage.saveConfig({ plotPlanner: plotOff });
+    const second = markerOf('第二句');
+    expect(second).not.toContain('Two-Stage Plot');
+    expect(second).toContain(`manage_subagents(Action="kill", ConversationIds=["${plannerConv}"])`);
+    expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('retires the writer lease when a floor is appended outside story_commit_turn', async () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    await call('story_get_state', { pullTurnContext: true });
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '第一层正文。' });
+    expect(storage.getSession('default').writerLease).toBeDefined();
+
+    const appended = await client.callTool({
+      name: 'story_app_call',
+      arguments: {
+        action: 'story_app_append_turn',
+        params: { narrative: '脚本追加的一楼。', userMessage: '脚本输入' },
+      },
+    });
+    expect(appended.isError, JSON.stringify(appended.content)).not.toBe(true);
+    expect(storage.getSession('default').writerLease).toBeUndefined();
+  });
+});

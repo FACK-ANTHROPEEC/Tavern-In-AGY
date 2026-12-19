@@ -9,7 +9,7 @@ import { StoryLogStore } from '../src/core/story-log.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
-import { formatWriterDispatch } from '../src/core/story-turn-handoff.js';
+import { beginTurnHandoff, formatWriterDispatch } from '../src/core/story-turn-handoff.js';
 import { enqueueInboundImMessage, isDirectorBusy, popNextReadyInboundMessage } from '../src/agy/im-dispatcher.js';
 
 describe('turn and save integrity across the host hooks', () => {
@@ -168,6 +168,58 @@ describe('turn and save integrity across the host hooks', () => {
     const result = handlePreToolUse({...child,toolCall},storage);
     await call('story_commit_turn',{...toolCall.args,...result.overwrite});
     expect(log.readTurns('hero').map(turn=>turn.narrative)).toEqual(['重发成功']);
+  });
+
+  it('numbers the sidebar trigger signal from the whole story log, not the 200-turn window', async () => {
+    const submissionId = 'aa9d8b03-f83a-49fa-9690-57c013c1686f';
+    expect((await call('story_app_stage_director_input', { submissionId, text: '第一句' })).nextTurnIndex).toBe(1);
+    for (let i = 1; i <= 205; i++) log.appendTurn('hero', { narrative: `第${i}轮` });
+
+    const boot = await call('story_app_bootstrap');
+    expect(boot.storyTurns).toHaveLength(200);
+    expect(boot.storyTurns.at(-1).index).toBe(205);
+
+    const staged = await call('story_app_stage_director_input', { submissionId, text: '继续' });
+    expect(staged.nextTurnIndex).toBe(206);
+    // The number must agree with the index the next commit actually gets.
+    const turnId = hookTurnId(pre(`第 #${staged.nextTurnIndex} 楼 · 开始演绎 [${submissionId}]`));
+    const committed = await call('story_commit_turn', { turnId, narrative: '第206轮' });
+    expect(committed.committedTurn.index).toBe(206);
+
+    // Prompt-only staging carries no input and needs no floor number.
+    expect((await call('story_app_stage_director_input', { promptsOnly: true })).nextTurnIndex).toBeUndefined();
+  });
+
+  it('answers [BUDGET_EXHAUSTED] instead of another job once the turn dispatch budget is spent', async () => {
+    const shared = storage.getSession('default');
+    shared.pendingAnalyzerQueue = [1, 2, 3].map((i) => ({
+      jobId: `anl-manual-${i}`, storyKey: 'hero', cardId: 'hero', presetId: 'default', taskKey: 'task_1',
+      displayName: `任务${i}`, source: 'manual' as const, endOrdinal: 1, createdAt: Date.now(),
+    }));
+    shared.analyzerDispatchCount = 6;
+    storage.saveSession(shared);
+
+    const pulled = await tool('story_get_state', { pullAnalyzerJob: true });
+    expect(pulled.isError).not.toBe(true);
+    const text = (pulled.content as Array<{ text?: string }>)[0]?.text ?? '';
+    expect(text).toContain('[REMAINING:3]');
+    expect(text).toContain('[BUDGET_EXHAUSTED]');
+    expect((pulled.structuredContent as Record<string, unknown>).analyzerJob).toBeNull();
+    // Nothing is lost: the jobs wait for the next turn.
+    expect(storage.getSession('default').pendingAnalyzerQueue).toHaveLength(3);
+
+    // The commit reply carries the same tag, so the director stops without one more dispatch.
+    const commitReply = await tool('story_update_state', { analysisCommit: { jobId: 'anl-manual-1', content: 'x' } });
+    expect((commitReply.content as Array<{ text?: string }>)[0]?.text ?? '').toContain('[REMAINING:3] [BUDGET_EXHAUSTED]');
+
+    // A new turn clears the budget, so the same pull no longer reports the cap.
+    const next = storage.getSession('default');
+    beginTurnHandoff(next, storage.getConfig(), 'hero', '下一轮输入');
+    storage.saveSession(next);
+    const again = await tool('story_get_state', { pullAnalyzerJob: true });
+    const againText = (again.content as Array<{ text?: string }>)[0]?.text ?? '';
+    expect(againText).not.toContain('[BUDGET_EXHAUSTED]');
+    expect((again.structuredContent as Record<string, any>).dispatchBudget).toMatchObject({ used: 0, limit: 6, exhausted: false });
   });
 
   it('leaves the second IM message queued while the director writer owns its first turn', async () => {

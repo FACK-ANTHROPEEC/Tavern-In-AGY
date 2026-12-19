@@ -15,6 +15,7 @@ import {
   commitSubagentAnalysisResult,
   evaluatePostCommitBackgroundWork,
   fetchAnalyzerExternalModels,
+  getBackgroundDispatchBudget,
   popAndBuildNextSubagentJob,
   rollbackAnalyzerOutput,
   runManualAnalyzerTasks,
@@ -40,6 +41,8 @@ import {
   sendImTestMessage,
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
+import { buildTurnDelta } from './turn-delta.js';
+import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
 import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
@@ -85,6 +88,8 @@ import {
 } from '../core/prompt-padding.js';
 import {
   createDefaultState,
+  resolveDirectorSubagentTypes,
+  resolveDirectorWriterModel,
   resolveImBridgeConfig,
   resolvePeriodicAnalyzerConfig,
   resolvePlotPlannerConfig,
@@ -367,6 +372,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
 
   session.state = { ...createDefaultState(), ...lastState };
   session.latestOptions = lastTurn?.options ?? [];
+  session.turnCount = turns.length;
   session.storyContextEpoch = (session.storyContextEpoch ?? 0) + 1;
   clearTurnHandoff(session);
   storage.saveSession(session);
@@ -927,6 +933,20 @@ server.registerTool(
 
     // Consume the pending input and its persona only once the floor is on disk.
     clearTurnHandoff(session);
+    // The shared turn counter mirrors the story log: it counts committed floors, so the next turn
+    // to be issued is `turnCount + 1` (same convention as legacy PreInvocation).
+    session.turnCount = storyLog.readTurns(storyKey).length;
+    // Lease bookkeeping: the writer that produced this floor has served one more turn, and the
+    // floors it has seen are now part of its cached context.
+    if (session.writerLease) {
+      session.writerLease.turnsServed = (session.writerLease.turnsServed ?? 0) + 1;
+      session.writerLease.servedFloor = turn.index;
+      session.writerLease.servedFloorsHash = computeServedFloorsHash(
+        storyLog.readTurns(storyKey),
+        turn.index,
+      );
+      session.writerLease.lastUsedAt = Date.now();
+    }
     session.latestOptions = normalizedOptions;
     session.directorTurnState = 'committed';
     session.directorCommittedAt = Date.now();
@@ -962,10 +982,7 @@ server.registerTool(
       storyKey,
       turns: storyLog.readTurns(storyKey),
     });
-    const analyzerSubagentType =
-      config.directorSubagentType === 'story-writer-enhanced'
-        ? 'story-analyzer-enhanced'
-        : 'story-analyzer';
+    const { analyzerType: analyzerSubagentType } = resolveDirectorSubagentTypes(config.directorSubagentType);
     const analyzerTypeSuffix =
       analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
     const analyzerNotice =
@@ -1002,11 +1019,12 @@ server.registerTool(
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` to pull a queued background job, or `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning.',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` to pull a queued background job, or `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning, or `pullTurnContext: true` inside a REUSED `story-writer` to fetch this turn\'s delta (user input, plot guidance, script-injected prompts, newly triggered world info including the card\'s embedded book, promoted lore, recalled chronicle rows, the Author\'s Note and memory contract when they changed, live state and the current turnId).',
     inputSchema: {
       conversationId: z.string().optional(),
       pullAnalyzerJob: z.boolean().optional(),
       runPlotPlan: z.boolean().optional(),
+      pullTurnContext: z.boolean().optional(),
     },
   },
   async (args, { signal }) => {
@@ -1017,12 +1035,57 @@ server.registerTool(
         structuredContent: { plotPlan: plotRes },
       };
     }
+    if (args.pullTurnContext) {
+      const shared = storage.getSession(DEFAULT_SESSION_ID);
+      const config = storage.getConfig();
+      const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+      const storyKey = card
+        ? resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default')
+        : 'default';
+      const delta = buildTurnDelta({
+        storage,
+        storyKey,
+        seenLorebookKeys: shared.writerLease?.seenLorebookKeys ?? [],
+      });
+      if (!delta) {
+        return {
+          content: [{ type: 'text', text: 'No active story turn. Do not write prose; report that the turn is not ready.' }],
+          structuredContent: { turnDelta: null },
+        };
+      }
+      // Remember what the leased writer has seen, and which turn it pulled, so the commit gate can
+      // verify the writer loaded this turn's delta before it writes.
+      shared.lastDeltaPullTurnId = delta.turnId;
+      if (shared.writerLease) {
+        shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
+        if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
+        shared.writerLease.lastUsedAt = Date.now();
+      }
+      // Script prompts belong to this turn only: drop them once handed over so a second pull does not repeat them.
+      if (delta.scriptPromptsDelivered) shared.pendingDirectorScriptPrompts = undefined;
+      storage.saveSession(shared);
+      return {
+        content: [{ type: 'text', text: delta.text }],
+        structuredContent: { turnDelta: delta },
+      };
+    }
     if (args.pullAnalyzerJob) {
       const popped = popAndBuildNextSubagentJob(storage);
       if (!popped) {
+        // Read the budget after the pop: every other "nothing to hand out" path drains the queue,
+        // so a non-empty queue here means the per-turn cap stopped it. [BUDGET_EXHAUSTED] tells the
+        // director to stop instead of dispatching again.
+        const budget = getBackgroundDispatchBudget(storage);
+        const text = budget.exhausted && budget.queued > 0
+          ? `This turn's background dispatch budget is spent (${budget.used}/${budget.limit}); ${budget.queued} job(s) stay queued for the next turn. [REMAINING:${budget.queued}] [BUDGET_EXHAUSTED]`
+          : 'No pending background archive analysis job in queue. [REMAINING:0]';
         return {
-          content: [{ type: 'text', text: 'No pending background archive analysis job in queue. [REMAINING:0]' }],
-          structuredContent: { analyzerJob: null, remainingAfterPop: 0 },
+          content: [{ type: 'text', text }],
+          structuredContent: {
+            analyzerJob: null,
+            remainingAfterPop: budget.exhausted ? budget.queued : 0,
+            dispatchBudget: budget,
+          },
         };
       }
       return {
@@ -1034,6 +1097,7 @@ server.registerTool(
             displayName: popped.job.displayName,
             remainingAfterPop: popped.remainingAfterPop,
           },
+          dispatchBudget: getBackgroundDispatchBudget(storage),
         },
       };
     }
@@ -1086,6 +1150,23 @@ server.registerTool(
     if (args.analysisCommit) {
       const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
       const isPlotCommit = committed.jobKind === 'plot_plan';
+      // Lease bookkeeping for the plot planner: a committed plan is one served turn, exactly like a
+      // committed floor is for the writer. Without this bump the planner's turn threshold never fires.
+      if (isPlotCommit && committed.ok) {
+        const leaseSession = storage.getSession(DEFAULT_SESSION_ID);
+        if (leaseSession.plannerLease) {
+          leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
+          leaseSession.plannerLease.lastUsedAt = Date.now();
+          storage.saveSession(leaseSession);
+        }
+      }
+      // The queue stops handing out jobs at the per-turn cap; flag that here too so the analyzer's
+      // 1-line reply carries it and the director does not dispatch once more. `queued` already
+      // excludes pre-generation plot plans, which never count against the budget.
+      const budget = getBackgroundDispatchBudget(storage);
+      const budgetTag = !isPlotCommit && budget.exhausted && budget.queued > 0
+        ? ' [BUDGET_EXHAUSTED]'
+        : '';
       return {
         content: [
           {
@@ -1095,11 +1176,11 @@ server.registerTool(
                 ? `Plot plan saved: ${committed.displayName ?? 'QRF'} [PLOT_READY]`
                 : `Plot plan failed: ${committed.reason ?? 'unknown error'} [PLOT_READY]`
               : committed.ok
-                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]`
-                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]`,
+                ? `Archive analysis saved: ${committed.displayName ?? committed.outputKey ?? 'done'} [REMAINING:${committed.remainingCount}]${budgetTag}`
+                : `Archive analysis failed: ${committed.reason ?? 'unknown error'} [REMAINING:${committed.remainingCount}]${budgetTag}`,
           },
         ],
-        structuredContent: { analysisCommit: committed },
+        structuredContent: { analysisCommit: committed, dispatchBudget: budget },
         ...(committed.ok ? {} : { isError: true }),
       };
     }
@@ -3058,6 +3139,11 @@ registerAppAction(
       statelessPerTurn: z.boolean().optional(),
       directorMode: z.boolean().optional(),
       directorSubagentType: z.enum(['self', 'story-writer', 'story-writer-enhanced']).optional(),
+      writerModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
+      writerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      writerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
+      plannerLeaseMaxTurns: z.number().int().min(0).max(200).optional(),
+      plannerLeaseMaxContextTokens: z.number().int().min(0).max(1_000_000).optional(),
       enhancedSubagentAcknowledged: z.boolean().optional(),
       uiScale: z.number().min(80).max(130).optional(),
       proseFontSize: z.number().min(12).max(22).optional(),
@@ -3075,7 +3161,6 @@ registerAppAction(
           summaryLengthHint: z.number().int().min(50).max(800).optional(),
           customPrompt: z.string().optional(),
           summaryDisplayMode: z.enum(['fold', 'hide']).optional(),
-          longTermMode: z.enum(['light_summary', 'table_db_takeover', 'hybrid_both']).optional(),
         })
         .optional(),
       sensitiveWordFilter: z
@@ -3121,6 +3206,9 @@ registerAppAction(
         ...patch.promptPadding,
       });
     }
+    if (patch.writerModel !== undefined) {
+      mergedPatch.writerModel = resolveDirectorWriterModel(patch.writerModel);
+    }
     const next = storage.saveConfig(mergedPatch);
     if ((patch.enabled === false && prev.enabled) ||
         (patch.directorMode !== undefined && patch.directorMode !== prev.directorMode)) {
@@ -3131,6 +3219,8 @@ registerAppAction(
     if (patch.directorMode === false) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
       shared.pendingPlotPlan = undefined;
+      // Director Mode off: the leased writer and planner must not survive into another mode.
+      clearAllLeases(shared);
       if (shared.pendingAnalyzerQueue) {
         const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
         shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
@@ -3821,6 +3911,11 @@ registerAppAction(
       ...(userMessage?.trim() ? { userMessage: userMessage.trim() } : {}),
       statData: session.statData,
     });
+    session.turnCount = storyLog.readTurns(storyKey).length;
+    // The leased writer never saw this floor and the delta carries no floors, so its cached story
+    // is stale: retire it; the next turn starts a fresh writer whose bundle resumes the log.
+    if (session.writerLease) session.writerLease = undefined;
+    storage.saveSession(session);
     return {
       content: [{ type: 'text', text: `appended turn #${turn.index}` }],
       structuredContent: buildBootstrapPayload(),
@@ -3841,7 +3936,16 @@ registerAppAction(
   },
   async ({ turnId, memorySummary }) => {
     const config = storage.getConfig();
-    storyLog.editTurnSummary(getActiveStoryKey(config), turnId, memorySummary);
+    const storyKey = getActiveStoryKey(config);
+    storyLog.editTurnSummary(storyKey, turnId, memorySummary);
+    // Editing a floor the leased writer already served is caught by the served-floors hash at the
+    // next PreInvocation; a floor beyond it was never in the writer's context at all, so retire it.
+    const session = storage.getSession(DEFAULT_SESSION_ID);
+    const edited = storyLog.readTurns(storyKey).find((t) => t.turnId === turnId);
+    if (session.writerLease && edited && edited.index > (session.writerLease.servedFloor ?? 0)) {
+      session.writerLease = undefined;
+      storage.saveSession(session);
+    }
     return {
       content: [{ type: 'text', text: 'turn memory summary updated' }],
       structuredContent: buildBootstrapPayload(),
@@ -3884,6 +3988,7 @@ registerAppAction(
     shared.pendingDirectorScriptPrompts = undefined;
     shared.pendingAnalyzerQueue = undefined;
     shared.activeAnalyzerJob = undefined;
+    shared.analyzerDispatchCount = 0;
     storage.saveSession(shared);
 
     return {
@@ -4004,7 +4109,13 @@ registerAppAction(
     storage.saveSession(session);
     return {
       content: [{ type: 'text', text: 'staged' }],
-      structuredContent: { ok: true, promptCount: cleanedPrompts.length },
+      structuredContent: {
+        ok: true,
+        promptCount: cleanedPrompts.length,
+        // The side pane only holds the latest 200 turns, so it cannot number the next floor on its own.
+        // Count the whole log here so its trigger signal matches the index the next commit will get.
+        ...(promptsOnly ? {} : { nextTurnIndex: storyLog.readTurns(getActiveStoryKey(storage.getConfig())).length + 1 }),
+      },
     };
   },
 );
@@ -4520,6 +4631,7 @@ registerAppAction(
           includeTableDbContext: z.boolean().optional(),
           enableChronicleRecall: z.boolean().optional(),
           customPrompt: z.string().optional(),
+          subagentModel: z.enum(['flash', 'flash_lite', 'pro', 'inherit']).optional(),
           externalModelOverride: z.string().optional(),
         })
         .optional(),

@@ -277,6 +277,28 @@ export function TableDatabaseSettings({
             </label>
           </div>
 
+          {status?.sharedExecutor !== 'external_api' && (
+            <div className="row" style={{ gap: 6, marginBottom: 10 }}>
+              <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>规划子体档位</span>
+              <select
+                className="input"
+                style={{ maxWidth: 240 }}
+                value={plotCfg.subagentModel ?? 'inherit'}
+                disabled={busy}
+                onChange={(e) =>
+                  void runAction(() =>
+                    onSaveConfig({ plotPlanner: { subagentModel: e.currentTarget.value } }),
+                  )
+                }
+              >
+                <option value="inherit">inherit（默认 · 跟随主窗口）</option>
+                <option value="flash">flash（轻量快速）</option>
+                <option value="flash_lite">flash_lite（极速低耗）</option>
+                <option value="pro">pro（强推理）</option>
+              </select>
+            </div>
+          )}
+
           {status?.sharedExecutor === 'external_api' && (
             <div className="row" style={{ gap: 6, marginBottom: 10 }}>
               <span className="muted" style={{ fontSize: 12, minWidth: 96 }}>独立模型覆盖</span>

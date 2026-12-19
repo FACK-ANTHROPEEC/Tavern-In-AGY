@@ -1,4 +1,6 @@
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 
 export interface ParsedWaveOption {
   label: string;
@@ -158,4 +160,76 @@ export function extractWaveOptions(texts: string[]): ParsedWaveOption[] {
     if (options.length > 0) return options;
   }
   return [];
+}
+
+/** Candidate Antigravity app data directories (App, CLI, IDE) that hold the per-conversation brain. */
+const APP_DATA_DIR_NAMES = ['antigravity', 'antigravity-cli', 'antigravity-ide'];
+
+/**
+ * True when at least one candidate host `brain/` root exists, i.e. the transcript layout is the one
+ * this module knows how to read. When none exists (unexpected platform / changed layout) a missing
+ * transcript must not be read as "the subagent was closed": the lease falls back to its turn budget.
+ */
+export function hasConversationTranscriptLayout(): boolean {
+  return APP_DATA_DIR_NAMES.some((dirName) => fs.existsSync(path.join(os.homedir(), '.gemini', dirName, 'brain')));
+}
+
+/**
+ * Resolves the transcript path of a subagent conversation, so the plugin can measure how large the
+ * leased subagent's context has grown. Returns undefined when the conversation has no transcript
+ * yet (or the host layout changed).
+ */
+export function resolveConversationTranscriptPath(conversationId: string | undefined): string | undefined {
+  if (!conversationId) return undefined;
+  const safe = conversationId.replace(/[^A-Za-z0-9_-]/g, '');
+  if (!safe) return undefined;
+  for (const dirName of APP_DATA_DIR_NAMES) {
+    const candidate = path.join(
+      os.homedir(),
+      '.gemini',
+      dirName,
+      'brain',
+      safe,
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return undefined;
+}
+
+/**
+ * Reads the context size of a conversation from its transcript.
+ *
+ * The context of a conversation is the input of its LATEST model call, i.e. `input_tokens` plus the
+ * tokens served from the prompt cache (`cache_read_tokens`). Records without token counters (tool
+ * calls, system messages) are skipped.
+ */
+export function readLatestContextTokens(transcriptPath: string | undefined): number {
+  if (!transcriptPath || !fs.existsSync(transcriptPath)) return 0;
+  try {
+    const { lines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    for (let i = lines.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(lines[i]) as Record<string, unknown>;
+        const input = typeof obj.input_tokens === 'number' ? obj.input_tokens : undefined;
+        const cached = typeof obj.cache_read_tokens === 'number' ? obj.cache_read_tokens : undefined;
+        if (input === undefined && cached === undefined) continue;
+        return (input ?? 0) + (cached ?? 0);
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Convenience wrapper: measures the current context size of a conversation by id.
+ */
+export function measureConversationContextTokens(conversationId: string | undefined): number {
+  return readLatestContextTokens(resolveConversationTranscriptPath(conversationId));
 }

@@ -622,17 +622,21 @@ export function assembleAnalyzerTaskPrompt(params: {
     messages.push({
       role: 'system',
       content: [
-        `你正在执行《${charName}》互动小说角色卡的后台结构化档案分析任务（${task.displayName}）。`,
-        '你的职责是严格基于增量正文与参考档案提取并更新结构化状态记录：',
-        '- 仅依据实际剧情更新，无新进展则保守维持上次状态，不编造未发生情节；',
-        '- 严格遵循任务指令要求的格式（如 XML 标签或 YAML 结构），直接输出分析结果，不要续写剧情、不要输出开场白或思考过程。',
+        '[System Rule]',
+        `《${charName}》互动小说角色卡的后台结构化档案分析任务（${task.displayName}）：严格基于增量正文与参考档案提取并更新结构化状态记录，并严格遵循以下要求：`,
+        '1. 仅依据实际剧情更新，无新进展则保守维持上次状态，不编造未发生情节。',
+        '2. 严格遵循任务指令要求的格式（如 XML 标签或 YAML 结构），直接输出分析结果，不要续写剧情、不要输出开场白或思考过程。',
       ].join('\n'),
     });
     messages.push({ role: 'user', content: promptTemplate });
   }
 
   const subagentParts = messages
-    .map((m) => (m.role === 'system' ? `[System Rule]\n${m.content}` : m.content))
+    .map((m) =>
+      m.role === 'system' && !m.content.startsWith('[System Rule]')
+        ? `[System Rule]\n${m.content}`
+        : m.content,
+    )
     .filter((s) => s.trim());
 
   return {

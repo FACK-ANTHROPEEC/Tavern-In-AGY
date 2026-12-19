@@ -4,12 +4,23 @@
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，不反代 AGY，不抽取账号凭据）。
 - **当前阶段**：**v0.9.1** — `dev` / `main` 的代码基线为 `bb1e869`：角色库支持搜索、激活项置顶、收藏、20 张分页与跳页；保留 v0.9.0 的 TableDB / RUBY / QRF、双向 IM、纯净/加强双子智能体与多轮审计加固。
 - **最近完成**：
+  - **提示词去身份句精简与规范化（`src/core/prompt-assembler.ts` / `plot-planner.ts` / `table-db-engine.ts` / `analyzer-engine.ts`）**：删去与 Agent 定义重复的「你是谁」身份句——写手交付块第 1 条不再以「当前处于纯净互动小说创作模式」开头，TableDB 不再自称「结构化剧情记忆数据库整理助手」，规划不再自称「前置剧情规划导演（QRF Plot Planner）」；移除 `[Story Panel Delivery]` 标签，四段规则块统一为 `[System Rule]` 置顶 + 一行置顶文案 + 编号列表项（子项 `-`），角色设定统一交给 `plugin/agents/*.md`。
+  - **子智能体租约：写手与规划跨轮复用，分析子体仍用完即毁（`src/core/writer-lease.ts` / `src/agy/turn-delta.ts` / `hook-pre-invocation.ts` / `hook-session-start.ts` / `hook-pre-tool-use.ts` / `mcp-server.ts` / `App.tsx`）**：
+    - 写手子智能体不再每轮销毁重建：启动时在共享 `default` 会话登记租约（子体会话 id、已服务轮数、上下文占用、故事键、上下文签名、已服务楼层滚动哈希），导演下一轮用 `send_message` 唤醒同一个写手。
+    - 复用写手必须先调用 `story_get_state`（新增可选参数 `pullTurnContext: true`，MCP 工具总数仍为 7）拉取本轮增量（本轮 `turnId`、用户输入、剧情指导、脚本注入提示、新触发世界书（含角色卡内嵌世界书）、被促成词条、被规划点名召回的纪要行（`[Recalled Chronicle]`，常驻条目按已见词条去重只发一次）、实时状态）；`PreToolUse` 闸门拒绝未拉增量的复用写手。
+    - 静态块（Author's Note + 记忆契约）随首轮启动包下发，租约记摘要（`staticPromptDigest`），仅在变化时随增量重发；脚本注入提示每轮只交付一次，交付后清空共享会话。
+    - 退役条件：服务轮数（默认 8）、上下文占用（默认 10 万 token，取子体 transcript 最新模型调用的 `input_tokens + cache_read_tokens`）、换卡/换存档/换人设/换预设/换模型档位、**卡 / 预设 / 世界书内容指纹变化**（`computeLeaseContentKey`）、已服务楼层被编辑或回滚、`/rp off`、导演模式关闭。前置剧情规划子智能体同样按租约复用；后台分析子智能体不登记租约、用完即毁。
+    - 设置页新增「写手复用上限（轮 / 上下文）」两档下拉；Agent 定义改写在 `welcome-vault/agent` 副本目录，待统一迁移。
+    - **导演模式 `turnCount` 归位**：`shared.turnCount` 改为锚定剧情日志的已提交楼层数（派发时按下发楼层取值、`story_commit_turn` / `story_app_append_turn` 提交后同步、回滚/切档/导入/删档/IM 撤回经 `syncSessionToStoryKey` 等同步；写手 SessionStart 也按已提交楼层初始化）——导演模式下 `{{lastMessageId}}`、`currentTurn` 与 `story_get_state.turnCount` 不再是 0/1，且重复派发或未提交不会虚增。
+    - **规划租约轮数计数**：`story_update_state{analysisCommit}` 成功提交 `plot_plan` 时递增 `plannerLease.turnsServed`（与写手提交落楼对等），此前该字段从不递增、`plannerLeaseMaxTurns` 的规划退役阈值形同虚设。
+    - **规划子体独立类型**：两阶段标记 Step 1 改派 `story-plot-planner` / `story-plot-planner-enhanced`（`resolveDirectorSubagentTypes` 新增 `plannerType`，随增强/纯净/`self` 切换），不再借用 `story-analyzer*` 的定义。
+    - **闭环审查修复（`turn-delta.ts` / `hook-session-start.ts` / `hook-pre-invocation.ts` / `transcript-reader.ts` / `mcp-server.ts` / `plugin/agents/*.md`）**：增量关键词扫描改为与启动包同一缓冲（最近 6 轮 + 本轮输入）；TableDB 世界书与周期分析档案的常驻条目按内容指纹跟踪，新增或变化时以 `[Updated World Info]` 随增量补发（`constantEntryToken`）；促成词条与点名召回纪要行按内容指纹去重只发一次（`recalledEntryToken`，不再依赖会随插入位移的行 uid）；规划租约补上会话存活判定并沿用 transcript 布局回退（`hasConversationTranscriptLayout`），规划关闭 / 外部 API 执行或规划租约退役时标记会带 kill 指令；`story_app_append_turn` 与超出已服务楼层的 `story_app_edit_turn_summary` 会退役写手租约；各 Agent 定义同步租约流程（导演 Reuse/Replace 标记与条件 kill、写手唤醒后先 `story_get_state{pullTurnContext}`、规划唤醒后先 `pullAnalyzerJob`，并把分析子体的规划契约条目移除）。
   - **角色库与更新流程（`CharacterCardLibrary.tsx` / `card-library.ts` / `storage.ts` / `install-plugin.mjs`）**：
     - 按名称/标签搜索；当前激活卡符合筛选时排到第一页首位；收藏单独落盘到 `card-favorites.json`。20 张/页，顶部和底部均可翻页或跳页；移除末页的最后一张后回到有效页。
     - 角色摘要随 bootstrap 加载，非激活卡缩略图按页分批拉取；近期缓存有条数和体积上限。切换筛选或页码会忽略过期响应；收藏不改角色激活项、周目或剧情状态。
     - `npm run update` 串联拉取、依赖、构建与安装；安装脚本会检测缺失或陈旧的 `dist/`，侧栏会提示清单版本与运行时不一致。
   - **PR #18 周期分析合入与同期记忆功能加固（`table-db-*` / `analyzer-*` / `TableDatabaseSettings.tsx` / `PeriodicAnalyzerSettings.tsx`）**：
-    - 集成结构化表格记忆数据库（TableDB，支持模板导入/导出、自动/手动填表、接管长程记忆、行锁与回滚快照）、周期后台档案分析器（RUBY，默认关闭 `enabled: false`）、QRF 生成前剧情规划（支持子体与外部 OpenAI-compatible API 双执行器）及 IM 桥接 MVU 状态嵌入；
+    - 集成结构化表格记忆数据库（TableDB，支持模板导入/导出、自动/手动填表、行锁与回滚快照；与滑动窗口小总结并列为独立的第二层记忆，不再接管第一层）、周期后台档案分析器（RUBY，默认关闭 `enabled: false`）、QRF 生成前剧情规划（支持子体与外部 OpenAI-compatible API 双执行器）及 IM 桥接 MVU 状态嵌入；
     - 加固 TableDB 模板导入/恢复默认 8 表：增加“同时应用并重置当前存档”勾选（当前存档有数据时默认取消）及二次确认弹窗展示将被清除的行数/行锁/快照数；
     - 补齐默认 Agent + `/rp` 模式下落笔后 `[PENDING_ANALYSIS:...]` 路由指令、`hook-session-start.ts` 跨窗口 `rootConversationId` 防劫持、及 `pendingSend` 期间锁定手动填表/分析触发。
   - **纯净默认 + 可选加强破甲双子智能体套件（`plugin/agents/*.md` / `types.ts` / `hook-pre-invocation.ts` / `mcp-server.ts` / `App.tsx`）**：
@@ -19,7 +30,7 @@
   - **v0.8.9 及前期核心底座**：
     - 敏感词台湾注音过滤（`bopomofo-filter.ts`，默认关闭）与前置校准语料注入（`prompt-padding.ts`，默认关闭）；
     - 双向 IM 桥接（PR #17，默认关闭零写盘）；玩家人设管理（`user-personas.ts`）；每轮 `turnId` 交接与 `PreToolUse` 精确匹配；QuickJS WASM EJS 沙箱（零宿主 RCE）；MCP 工具总数 7 个，侧栏动作经 `story_app_call`（工具名含前缀 ≤ 64 字符）；JS-Slash-Runner / MVU / 作用域变量热同步 / 全局+预设+角色三层正则全兼容。
-- **验证状态**：在 `bb1e869` 的隔离副本复核 `npm run typecheck`、`npm test`（**42 套件 / 353 用例通过**）和前后端构建。本轮为文档同步，未重新安装或操作 AGY 存档。
+- **验证状态**：`tests/writer-lease.test.ts` 共 26 用例（租约复用/退役/作用域变更/回滚/增量闸门/分析子体一次性 + 内嵌世界书增量、脚本提示一次性交付、Author's Note 按变化重发、卡/世界书/预设内容指纹退役、导演模式 `turnCount` 同步/不虚增/回滚回落、规划租约复用/计数/轮数退役、点名召回纪要行进复用写手增量且只发一次、增量同缓冲扫描、TableDB 常驻条目更新补发、促成词条去重、关闭规划时带 kill 指令、脚本追加楼层退役写手），`npm run typecheck` 通过，`npm test`（**43 套件 / 392 用例通过**）。另用临时调试脚本对真实数据副本跑了 16 轮 + RUBY 手动触发的提示词覆盖矩阵（转储在 `.debug-prompts/`，已 gitignore）。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定不随宿主覆盖。
@@ -37,6 +48,7 @@
 
 ## 4. 核心文件索引
 - `src/core/prompt-assembler.ts` / `memory-engine.ts` / `table-db-engine.ts` / `analyzer-engine.ts` / `mvu-engine.ts` / `ejs-engine.ts`：提示词组装、分层记忆、TableDB、周期分析、MVU 与 QuickJS EJS 沙箱
+- `src/core/writer-lease.ts` / `src/agy/turn-delta.ts`：子智能体租约账本（轮数/上下文/作用域签名/内容指纹/已服务楼层哈希）与复用写手的本轮增量组装
 - `src/agy/mcp-server.ts` & `src/agy/hook-*.ts` & `src/agy/table-db-runner.ts` / `analyzer-runner.ts`：MCP 工具与 App 网关、三钩子生命周期与后台分析/填表调度
 - `src/ui/App.tsx` / `styles.css` / `TableDatabaseSettings.tsx` / `PeriodicAnalyzerSettings.tsx` / `sandbox-shim.ts` / `MvuZodRuntimeHost.tsx`：暖墨直聊阅读器、快捷子体栏、记忆/分析设置面板与 MVU 沙箱宿主
 - `src/ui/CharacterCardLibrary.tsx` / `src/core/card-library.ts` / `src/core/storage.ts`：置顶、搜索/收藏筛选、20 张分页、缩略图预算和收藏文件

@@ -1,5 +1,8 @@
 export type TablePlacementPosition = 'before_char' | 'after_char' | 'at_depth_as_system' | 'in_chat';
 
+/** Model tiers accepted by `invoke_subagent` and by an agent's `model:` frontmatter. */
+export type SubagentModelTier = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+
 export interface TableEntryPlacement {
   position: TablePlacementPosition;
   depth: number;
@@ -121,8 +124,6 @@ export interface StoryTableDatabaseState {
   updatedAt: string;
 }
 
-export type MemoryLongTermMode = 'light_summary' | 'table_db_takeover' | 'hybrid_both';
-
 export interface TableDatabaseConfig {
   /** Master enable switch (false = strict zero-footprint: 0 reads, 0 writes, 0 injections, 0 calls) */
   enabled: boolean;
@@ -159,6 +160,8 @@ export interface PlotPlannerConfig {
   enableChronicleRecall: boolean;
   /** Custom system/director prompt override (empty = clean-room default plot planning prompt) */
   customPrompt: string;
+  /** Model tier passed to invoke_subagent for the plot-planner subagent (default 'inherit') */
+  subagentModel?: SubagentModelTier;
   /** Optional model ID override when using shared external_api executor */
   externalModelOverride?: string;
 }
@@ -167,6 +170,8 @@ export interface PendingPlotPlan {
   inputHash: string;
   planText: string;
   recalledCodes: string[];
+  /** World-book entries the planner named in `<lore>`; injected in full to this turn's writer only */
+  promotedLore?: Array<{ bookId: string; uid: string; comment: string }>;
   createdAt: number;
   storyKey: string;
 }
@@ -191,6 +196,7 @@ export const DEFAULT_PLOT_PLANNER_CONFIG: PlotPlannerConfig = {
   includeTableDbContext: true,
   enableChronicleRecall: true,
   customPrompt: '',
+  subagentModel: 'inherit',
   externalModelOverride: '',
 };
 
@@ -198,6 +204,11 @@ function clampInt(val: unknown, fallback: number, min: number, max: number): num
   const n = Number(val);
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, Math.floor(n)));
+}
+
+/** Falls back to `fallback` for anything that is not one of the 4 tiers the host accepts. */
+export function resolveSubagentModelTier(raw: unknown, fallback: SubagentModelTier): SubagentModelTier {
+  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' || raw === 'inherit' ? raw : fallback;
 }
 
 export function resolveTableDatabaseConfig(
@@ -239,6 +250,7 @@ export function resolvePlotPlannerConfig(
     includeTableDbContext: r.includeTableDbContext !== false,
     enableChronicleRecall: r.enableChronicleRecall !== false,
     customPrompt: typeof r.customPrompt === 'string' ? r.customPrompt : '',
+    subagentModel: resolveSubagentModelTier(r.subagentModel, 'inherit'),
     externalModelOverride: typeof r.externalModelOverride === 'string' ? r.externalModelOverride.trim() : '',
   };
 }

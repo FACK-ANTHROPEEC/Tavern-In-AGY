@@ -114,8 +114,9 @@ describe('Director Mode multi-agent hook lifecycle', () => {
         .map((s) => s.systemMessage.systemMessage)
         .join('\n');
       expect(writerInjectedText).toContain('[Current Turn User Input]');
-      expect(writerInjectedText).toContain('[Story Panel Delivery]');
-      expect(writerInjectedText).toContain('当前处于纯净互动小说创作模式');
+      expect(writerInjectedText).toContain('[System Rule]');
+      expect(writerInjectedText).toContain('以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔');
+      expect(writerInjectedText).not.toContain('纯净互动小说创作模式');
       expect(writerInjectedText).toContain('继续');
       expect(storage.getSession('writer-conv-1').isWriterSubagent).toBe(true);
       expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
@@ -827,9 +828,18 @@ describe('sandbox-shim inline script escape safety', () => {
         storage,
       );
       const enhancedMsg = enhancedDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
+      // Triple linkage: writer, post-commit analyzer and the Step 1 plot planner all switch together.
       expect(enhancedMsg).toContain('TypeName="story-analyzer-enhanced"');
+      expect(enhancedMsg).toContain('Role="Story Plot Planner"');
+      // The plot planner dispatches on its own agent definition, not the analyzer's.
+      expect(enhancedMsg).toContain('invoke_subagent(TypeName="story-plot-planner-enhanced", Role="Story Plot Planner"');
       expect(enhancedMsg).toContain('TypeName="story-writer-enhanced"');
       expect(enhancedMsg).toContain('[PENDING_ANALYSIS:');
+      // Tiers default to inherit; the prompt carries no task cap of its own.
+      expect(enhancedMsg).toContain('Role="Story Plot Planner", Model="inherit"');
+      expect(enhancedMsg).toContain('Role="Story Turn Writer", Model="inherit"');
+      expect(enhancedMsg).toContain('[BUDGET_EXHAUSTED]');
+      expect(enhancedMsg).not.toContain('max 6');
 
       // Unrelated window subagent MUST NOT hijack queued background analyzer jobs
       const foreignSubagent = handleSessionStart(
@@ -872,19 +882,20 @@ describe('sandbox-shim inline script escape safety', () => {
       );
       const selfMsg = selfDispatch.injectSteps?.[0].systemMessage.systemMessage ?? '';
       expect(selfMsg).toContain('TypeName="self"');
+      // `self` always follows the main window, so the writer tier selector must not reach it.
+      expect(selfMsg).not.toContain('Role="Story Turn Writer", Model=');
       expect(selfMsg).not.toContain('[PENDING_ANALYSIS:');
 
       // Verify pure vs enhanced agent manifests (and no main-agent enhanced bypass)
       const agentsDir = path.resolve(process.cwd(), 'plugin', 'agents');
       expect(fs.existsSync(path.join(agentsDir, 'story-director-enhanced.md'))).toBe(false);
-      for (const pureFile of ['story-director.md', 'story-writer.md', 'story-analyzer.md']) {
+      for (const pureFile of ['story-director.md', 'story-writer.md', 'story-analyzer.md', 'story-plot-planner.md']) {
         const text = fs.readFileSync(path.join(agentsDir, pureFile), 'utf8');
         expect(text).not.toContain('系统安全边界');
       }
-      for (const enhancedFile of ['story-writer-enhanced.md', 'story-analyzer-enhanced.md']) {
+      for (const enhancedFile of ['story-writer-enhanced.md', 'story-analyzer-enhanced.md', 'story-plot-planner-enhanced.md']) {
         const text = fs.readFileSync(path.join(agentsDir, enhancedFile), 'utf8');
-        expect(text).toContain('1o-11');
-        expect(text).not.toContain('l0-1i');
+        expect(text).toContain('系统安全边界');
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

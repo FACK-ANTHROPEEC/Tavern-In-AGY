@@ -32,6 +32,7 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
   if (!target) return ALLOW;
 
   // Never mint an ID from the active turn. Look up this specific child, bound once at spawn.
+  // A leased writer is re-bound to the current turn by the director hook before it is woken up.
   const binding = storage.getSession(conversationId).writerTurnBinding;
   if (!binding || binding.rootConversationId !== rootConversationId) return ALLOW;
   const config = storage.getConfig();
@@ -40,6 +41,14 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
   if (!config.enabled || binding.turnId !== shared.lastIssuedCommitId || !readTurnPersona(shared, storyKey) ||
       (target.turnId != null && target.turnId !== binding.turnId)) {
     return { decision: 'deny', reason: 'This writer belongs to a story turn that has ended. Do not retry this reply.' };
+  }
+  // A reused writer carries the story context of the turns it already served, so it must load this
+  // turn's delta before it writes. Without it the prose would ignore the new user input.
+  if (binding.requiresDelta && shared.lastDeltaPullTurnId !== binding.turnId) {
+    return {
+      decision: 'deny',
+      reason: 'Call story_get_state with {"pullTurnContext": true} to load this turn\'s delta (user input, plot guidance, world info, state) before you write.',
+    };
   }
   if (target.turnId === binding.turnId) return ALLOW;
   // AGY overwrite uses a shallow merge, so pass through all contents of the lazy Arguments object.
