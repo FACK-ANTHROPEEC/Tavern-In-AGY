@@ -41,7 +41,7 @@ import {
   sendImTestMessage,
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
-import { buildTurnDelta } from './turn-delta.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
@@ -1070,15 +1070,7 @@ server.registerTool(
       }
       // Remember what the leased writer has seen, and which turn it pulled, so the commit gate can
       // verify the writer loaded this turn's delta before it writes.
-      shared.lastDeltaPullTurnId = delta.turnId;
-      if (shared.writerLease) {
-        shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
-        if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
-        shared.writerLease.lastUsedAt = Date.now();
-      }
-      // Script prompts belong to this turn only: drop them once handed over so a second pull does not repeat them.
-      if (delta.scriptPromptsDelivered) shared.pendingDirectorScriptPrompts = undefined;
-      storage.saveSession(shared);
+      markTurnDeltaDelivered(storage, delta);
       return {
         content: [{ type: 'text', text: delta.text }],
         structuredContent: { turnDelta: delta },

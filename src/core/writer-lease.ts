@@ -224,9 +224,9 @@ export function clearAllLeases(session: SessionRuntime): void {
  */
 export function formatLeaseWakeUp(role: LeaseRole, turnId: string): string {
   if (role === 'planner') {
-    return `[Tavern RP lease wake-up: ${turnId}] 复用你已在本会话中积累的上下文，继续执行本轮任务。开始前先调用 story_get_state 拉取本轮任务（pullAnalyzerJob: true），再按原流程提交结果。`;
+    return `[Tavern RP lease wake-up: ${turnId}] 复用你已在本会话中积累的上下文，继续执行本轮任务。本轮任务指令已随本消息注入你的上下文，直接按原流程提交结果；只有没收到时才调用 story_get_state 拉取（pullAnalyzerJob: true）。`;
   }
-  return `[Tavern RP lease wake-up: ${turnId}] 复用你已在本会话中积累的上下文，继续本轮写作。本轮 turnId: ${turnId}。开始前必须先调用 story_get_state，参数 {"pullTurnContext": true}，拉取本轮增量（用户输入、剧情指导、触发世界书、已促成词条、实时状态与最新楼层）；拿到本轮 turnId 后再用 story_commit_turn 提交正文。只输出正文，不要解释过程。`;
+  return `[Tavern RP lease wake-up: ${turnId}] 复用你已在本会话中积累的上下文，继续本轮写作。本轮 turnId: ${turnId}。本轮增量（用户输入、剧情指导、触发或更新的世界书、已促成/召回词条、实时状态）已随本消息注入你的上下文，直接用其中的 turnId 落笔；只有没收到时才调用 story_get_state 拉取（参数 {"pullTurnContext": true}）。只输出正文，不要解释过程。`;
 }
 
 /**

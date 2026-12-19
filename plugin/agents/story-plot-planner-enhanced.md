@@ -56,13 +56,15 @@ commandExecutionPolicy: off
 
 1. **Locate the task.** Find `[Pre-Generation Plot Plan Delivery Contract]` and the `jobId` in your session context.
 
-   If you were woken by a lease wake-up message (`[Tavern RP lease wake-up: ...]`), the contract and `jobId` in your context belong to an earlier turn. Pull this turn's job first:
+   If you were woken by a lease wake-up message (`[Tavern RP lease wake-up: ...]`), this turn's task instructions and `jobId` are injected together with that message; the contract and `jobId` you held from an earlier turn are stale — ignore them and use only the injected ones.
+
+   Only if the new instructions are not in your context, pull this turn's job:
 
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_get_state"`
    - `Arguments`: `{"pullAnalyzerJob": true}`
 
-   It returns this turn's task instructions and `jobId`; use only the `jobId` it returns. If the reply ends with `[Task instructions · Part 1/N …]` and more parts follow, fetch each next part first — `story_get_state` with `{"pullAnalyzerJob": true, "jobPart": 2}`, then 3, … — and read the final part before planning. If it reports no pending job, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop.
+   Use only the `jobId` it returns. If the reply ends with `[Task instructions · Part 1/N …]` and more parts follow, fetch each next part first — `story_get_state` with `{"pullAnalyzerJob": true, "jobPart": 2}`, then 3, … — and read the final part before planning. If it reports no pending job, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop.
 
    If the contract and `jobId` are not in your context at all, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop; do not pull another kind of job. Done when you hold the task instructions and the `jobId`.
 

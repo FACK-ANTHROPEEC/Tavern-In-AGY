@@ -15,6 +15,7 @@ import {
   computeLeaseSignature,
   computeServedFloorsHash,
   evaluateLease,
+  formatLeaseWakeUp,
   resolveLeasePolicy,
 } from '../src/core/writer-lease.js';
 import { resolveTableDatabaseConfig, type AgentLease, type StoryTurn } from '../src/core/types.js';
@@ -827,5 +828,70 @@ describe('writer and planner leases across turns', () => {
     });
     expect(commit.analysisCommit.ok).toBe(true);
     expect(storage.getSession('default').activeAnalyzerJobParts).toBeUndefined();
+  });
+
+  it('injects the turn delta into a woken writer and opens the commit gate without a pull', () => {
+    const first = markerOf('第一句');
+    bootWriter(turnIdOf(first));
+    const second = markerOf('第二句');
+    const turnId = turnIdOf(second);
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+
+    const commitCall = {
+      name: 'mcp_tavern-in-agy_tavern-in-agy_story_commit_turn',
+      args: { turnId, narrative: '第二层正文。' },
+    };
+    expect(
+      handlePreToolUse({ conversationId: writerConv, rootConversationId: mainWindow, toolCall: commitCall }, storage)
+        .decision,
+    ).toBe('deny');
+
+    // Waking the leased writer injects the delta through the hook, like its first bundle.
+    const wake = { conversationId: writerConv, rootConversationId: mainWindow, lastUserInput: formatLeaseWakeUp('writer', turnId), invocationNum: 1 };
+    const injected = handlePreInvocation(wake, storage);
+    const text = injected.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(text).toContain('[Current Story Turn · Delta]');
+    expect(text).toContain('第二句');
+    expect(storage.getSession('default').lastDeltaPullTurnId).toBe(turnId);
+
+    expect(
+      handlePreToolUse({ conversationId: writerConv, rootConversationId: mainWindow, toolCall: commitCall }, storage)
+        .decision,
+    ).toBe('allow');
+
+    // A later model call of the same turn does not repeat the delta.
+    expect(handlePreInvocation({ ...wake, invocationNum: 2 }, storage).injectSteps).toBeUndefined();
+  });
+
+  it('injects the plot-planner task into a woken planner instead of a tool result', async () => {
+    storage.saveConfig({
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+    });
+    const plannerConv = 'sub-plot-1';
+    markerOf('第一句');
+    handleSessionStart(
+      { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。' },
+      storage,
+    );
+    expect(storage.getSession('default').plannerLease?.conversationId).toBe(plannerConv);
+
+    const second = markerOf('第二句');
+    expect(second).toContain(`send_message(Recipient="${plannerConv}"`);
+    const turnId = turnIdOf(second);
+    const wake = { conversationId: plannerConv, rootConversationId: mainWindow, lastUserInput: formatLeaseWakeUp('planner', turnId), invocationNum: 1 };
+    const injected = handlePreInvocation(wake, storage);
+    const text = injected.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
+    expect(text).toContain('[Pre-Generation Plot Plan Delivery Contract]');
+    const jobId = text.match(/- jobId:\s*(\S+)/)?.[1] ?? '';
+    expect(jobId).toBeTruthy();
+
+    const commit = await call('story_update_state', {
+      analysisCommit: { jobId, content: '<plot>注入路径的推进占位</plot>' },
+    });
+    expect(commit.analysisCommit.ok).toBe(true);
+    expect(storage.getSession('default').plannerLease?.turnsServed).toBe(1);
+
+    // The job is gone: a later model call of the same turn injects nothing.
+    expect(handlePreInvocation({ ...wake, invocationNum: 2 }, storage).injectSteps).toBeUndefined();
   });
 });

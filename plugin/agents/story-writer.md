@@ -29,13 +29,15 @@ You never:
 
 1. **Read the context.** Take the turn's facts from your session context, including `[Current Story Turn]` when it is present.
 
-   If you were woken by a lease wake-up message (`[Tavern RP lease wake-up: ...]`), pull this turn's delta first, before anything else:
+   If you were woken by a lease wake-up message (`[Tavern RP lease wake-up: ...]`), this turn's delta is injected together with that message: the user's input, the director's plot guidance, the World Info that just triggered or changed, promoted or recalled lore, the live state and the `turnId` to commit with. Use that `turnId`.
+
+   Only if the delta is not in your context, pull it:
 
    - `ServerName`: `"tavern-in-agy_tavern-in-agy"`
    - `ToolName`: `"story_get_state"`
    - `Arguments`: `{"pullTurnContext": true}`
 
-   It returns this turn's `turnId`, the user's input, the director's plot guidance, the World Info that just triggered or changed, promoted or recalled lore and the live state. Use the `turnId` it returns for the commit. If it reports that no turn is active, say so in one line and stop.
+   If that reports that no turn is active, say so in one line and stop.
 
    Done when you know which `turnId` to use and what changed since your last turn.
 

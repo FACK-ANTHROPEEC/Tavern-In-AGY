@@ -51,6 +51,7 @@ import {
   resolveLeasePolicy,
 } from '../core/writer-lease.js';
 import type { HookOutput } from './hook-session-start.js';
+import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 
 export interface PreInvocationInput {
   conversationId?: string;
@@ -163,6 +164,37 @@ export function handlePreInvocation(
     // lose the "already applied" marker and re-apply the last turn's MVU blocks.
     if (shared.lastCommittedMvuSignature) {
       session.lastCommittedMvuSignature = shared.lastCommittedMvuSignature;
+    }
+  }
+
+  // ---- Leased subagent woken by the director -------------------------------------------------
+  // This turn's material (the planner's task prompt, the writer's delta) rides on the hook
+  // injection channel — the same chunked path a fresh subagent's SessionStart uses. Handing it over
+  // as a tool result instead can exceed the host's inline tool-output limit, which spills the text
+  // to a file the subagent has no tool to read. The `story_get_state` pulls stay as a fallback.
+  const wakeMatch = /\[Tavern RP lease wake-up: ([0-9a-f-]{36})\]/.exec(lastUserInput);
+  if (config.directorMode && wakeMatch && wakeMatch[1] === shared.lastIssuedCommitId) {
+    const inject = (text: string): HookOutput => {
+      const chunks = splitIntoInjectChunks(text, 20480);
+      if (chunks.length === 0) return {};
+      return { injectSteps: chunks.map((chunk) => ({ systemMessage: { systemMessage: chunk } })) };
+    };
+    if (shared.plannerLease?.conversationId === convId) {
+      // Pops this turn's plot job (the director enqueued it at the front of the queue); once the
+      // queue is empty — later model calls of the same turn — nothing is injected again.
+      const rescued = popAndBuildNextSubagentJob(storage);
+      return rescued ? inject(rescued.systemMessage) : {};
+    }
+    if (shared.writerLease?.conversationId === convId) {
+      if (shared.lastDeltaPullTurnId === wakeMatch[1]) return {};
+      const delta = buildTurnDelta({
+        storage,
+        storyKey: resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default'),
+        seenLorebookKeys: shared.writerLease.seenLorebookKeys ?? [],
+      });
+      if (!delta) return {};
+      markTurnDeltaDelivered(storage, delta);
+      return inject(delta.text);
     }
   }
 

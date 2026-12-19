@@ -228,6 +228,25 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   };
 }
 
+/**
+ * Records that the leased writer received this turn's delta. Shared by the `story_get_state` pull
+ * and by the wake-up injection, so both leave the lease and the commit gate in the same state.
+ */
+export function markTurnDeltaDelivered(storage: TavernStorage, delta: TurnDelta): void {
+  const shared = storage.getSession(DEFAULT_SESSION_ID);
+  // Remember what the leased writer has seen, and which turn it received, so the commit gate can
+  // verify the writer loaded this turn's delta before it writes.
+  shared.lastDeltaPullTurnId = delta.turnId;
+  if (shared.writerLease) {
+    shared.writerLease.seenLorebookKeys = delta.seenLorebookKeys;
+    if (delta.staticPromptsDelivered) shared.writerLease.staticPromptDigest = delta.staticPromptDigest;
+    shared.writerLease.lastUsedAt = Date.now();
+  }
+  // Script prompts belong to this turn only: drop them once handed over so a second delivery does not repeat them.
+  if (delta.scriptPromptsDelivered) shared.pendingDirectorScriptPrompts = undefined;
+  storage.saveSession(shared);
+}
+
 function collectLorebooks(
   storage: TavernStorage,
   config: TavernConfig,
