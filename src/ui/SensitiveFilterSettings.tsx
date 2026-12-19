@@ -137,47 +137,56 @@ export function SensitiveFilterSettings({
 
       {expanded && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.enabled}
-              disabled={busy}
-              onChange={(e) => {
-                const enabled = e.currentTarget.checked;
-                void applyPatch(
-                  { enabled },
-                  enabled ? '已开启敏感词注音过滤' : '已关闭敏感词注音过滤',
-                );
-              }}
-            />
-            <span>启用敏感词台湾注音过滤（作用于组装后的全部提示词）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用敏感词台湾注音过滤（作用于组装后的全部提示词）</span>
+            <label className="st-switch" title="启用敏感词台湾注音过滤">
+              <input
+                type="checkbox"
+                checked={cfg.enabled}
+                disabled={busy}
+                onChange={(e) => {
+                  const enabled = e.currentTarget.checked;
+                  void applyPatch(
+                    { enabled },
+                    enabled ? '已开启敏感词注音过滤' : '已关闭敏感词注音过滤',
+                  );
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.useBuiltInWords}
-              disabled={busy}
-              onChange={(e) => {
-                const useBuiltInWords = e.currentTarget.checked;
-                void applyPatch({ useBuiltInWords }, '已更新内置敏感词库开关');
-              }}
-            />
-            <span>启用内置精简词库（单字 + 少量重度双字词）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用内置精简词库（单字 + 少量重度双字词）</span>
+            <label className="st-switch" title="启用内置精简词库">
+              <input
+                type="checkbox"
+                checked={cfg.useBuiltInWords}
+                disabled={busy}
+                onChange={(e) => {
+                  const useBuiltInWords = e.currentTarget.checked;
+                  void applyPatch({ useBuiltInWords }, '已更新内置敏感词库开关');
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.injectHint}
-              disabled={busy}
-              onChange={(e) => {
-                const injectHint = e.currentTarget.checked;
-                void applyPatch({ injectHint }, '已更新模型注音理解提示开关');
-              }}
-            />
-            <span>命中敏感词时附加轻量注音阅读提示（帮助模型自然理解并流畅续写中文）</span>
-          </label>
+          <div className="row">
+            <span className="muted">命中敏感词时附加轻量注音阅读提示（帮助模型自然理解并流畅续写中文）</span>
+            <label className="st-switch" title="附加轻量注音阅读提示">
+              <input
+                type="checkbox"
+                checked={cfg.injectHint}
+                disabled={busy}
+                onChange={(e) => {
+                  const injectHint = e.currentTarget.checked;
+                  void applyPatch({ injectHint }, '已更新模型注音理解提示开关');
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
           <div>
             <div className="row" style={{ justifyContent: 'space-between', marginBottom: 4 }}>

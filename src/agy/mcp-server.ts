@@ -42,6 +42,8 @@ import {
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
+import { enqueueStoryWork } from './background-api-utils.js';
+import { emitImProcessStage } from './im-progress.js';
 import {
   appendDirectorReceipt,
   ensureDirectorState,
@@ -985,6 +987,17 @@ server.registerTool(
       storage.saveSession(shared);
     }
 
+    // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
+    const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
+      card: activeCardForMvu,
+      storyKey,
+      turns: storyLog.readTurns(storyKey),
+    });
+    const backgroundPending =
+      analyzerEval.queuedCount > 0 && analyzerEval.tableDbCount + analyzerEval.rubyCount > 0
+        ? { tableDb: analyzerEval.tableDbCount, ruby: analyzerEval.rubyCount }
+        : undefined;
+
     // Non-blocking outbound IM delivery (never delays turn commit or side-pane refresh)
     void dispatchImTurnOutput(storage, {
       turn,
@@ -993,16 +1006,19 @@ server.registerTool(
       avatarDataUrl: activeCardForMvu?.avatarDataUrl,
       turnSource,
       turnImTarget,
+      ...(backgroundPending ? { backgroundPending } : {}),
     }).catch((err) => {
       console.error('[TavernIM] Outbound dispatch error:', err);
     });
 
-    // Unified post-commit background work (strict TableDB -> RUBY ordering, supports both external_api & flash subagent)
-    const analyzerEval = evaluatePostCommitBackgroundWork(storage, {
-      card: activeCardForMvu,
-      storyKey,
-      turns: storyLog.readTurns(storyKey),
-    });
+    // External-API background work runs on a per-story serial queue: once it drains, flip the IM
+    // progress line from "后台整理中…" to "后台整理已完成（…）". Subagent jobs emit this on their
+    // final story_update_state commit instead.
+    if (analyzerEval.mode === 'external_api' && backgroundPending) {
+      void enqueueStoryWork(storyKey, async () => undefined)
+        .then(() => emitImProcessStage(storage, 'background_done'))
+        .catch(() => undefined);
+    }
     const { analyzerType: analyzerSubagentType } = resolveDirectorSubagentTypes(config.directorSubagentType);
     const analyzerTypeSuffix =
       analyzerSubagentType === 'story-analyzer-enhanced' ? ` type=${analyzerSubagentType}` : '';
@@ -1247,6 +1263,11 @@ server.registerTool(
           }
           storage.saveSession(leaseSession);
         }
+      }
+      // IM process output: the last queued background job for this turn just committed → finish
+      // the "后台整理中…" progress line (no-op when no progress line is in flight).
+      if (!isPlotCommit && committed.ok && committed.remainingCount === 0) {
+        void emitImProcessStage(storage, 'background_done').catch(() => undefined);
       }
       // The queue stops handing out jobs at the per-turn cap; flag that here too so the analyzer's
       // 1-line reply carries it and the director does not dispatch once more. `queued` already
@@ -4208,14 +4229,21 @@ registerAppAction(
     session.stagedScriptPrompts = cleanedPrompts.length > 0 ? cleanedPrompts : undefined;
     session.stagedScriptPromptsAt = cleanedPrompts.length > 0 ? now : undefined;
     storage.saveSession(session);
+    // The side pane only holds the latest 200 turns, so it cannot number the next floor on its own.
+    // Count the whole log here so its trigger signal matches the index the next commit will get.
+    const nextTurnIndex = promptsOnly ? undefined : storyLog.readTurns(getActiveStoryKey(storage.getConfig())).length + 1;
+    // IM process output (relay / sidebar path): post the quiet "正在构思…" placeholder for this floor.
+    if (!promptsOnly && source === 'im' && imTarget) {
+      void emitImProcessStage(storage, 'started', { target: imTarget, ...(nextTurnIndex ? { floor: nextTurnIndex } : {}) }).catch(
+        () => undefined,
+      );
+    }
     return {
       content: [{ type: 'text', text: 'staged' }],
       structuredContent: {
         ok: true,
         promptCount: cleanedPrompts.length,
-        // The side pane only holds the latest 200 turns, so it cannot number the next floor on its own.
-        // Count the whole log here so its trigger signal matches the index the next commit will get.
-        ...(promptsOnly ? {} : { nextTurnIndex: storyLog.readTurns(getActiveStoryKey(storage.getConfig())).length + 1 }),
+        ...(nextTurnIndex !== undefined ? { nextTurnIndex } : {}),
       },
     };
   },
@@ -4295,6 +4323,7 @@ registerAppAction(
         inboundEnabled: z.boolean().optional(),
         outboundEnabled: z.boolean().optional(),
         onlyReplyToImTurns: z.boolean().optional(),
+        processOutput: z.boolean().optional(),
         outputFormat: z.object({
           mode: z.enum(['clean', 'raw', 'summary']).optional(),
           includeThinking: z.boolean().optional(),

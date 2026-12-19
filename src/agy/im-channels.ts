@@ -606,6 +606,213 @@ export async function removeDiscordOwnReaction(
   }
 }
 
+export interface ImProgressSendResult {
+  ok: boolean;
+  /** True when this provider's progress line can be edited / deleted in place (Discord / Telegram). */
+  editable: boolean;
+  messageId?: string;
+  detail?: string;
+}
+
+/** Providers whose progress line can be edited and removed in place. */
+export function imProgressEditable(provider: ImProvider): boolean {
+  return provider === 'discord' || provider === 'telegram';
+}
+
+/**
+ * Sends one short, single-line progress notice (never the turn reply).
+ * Discord / Telegram return the message id so the caller can update or delete that line in place;
+ * Feishu / Matrix fall back to a plain one-off message (editable = false).
+ */
+export async function sendImProgressMessage(
+  params: { config: ImBridgeConfig; secrets: ImBridgeSecrets; target: ImTargetRef; text: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<ImProgressSendResult> {
+  const { config, secrets, target, text } = params;
+  const content = text.trim();
+  if (!content) return { ok: false, editable: imProgressEditable(target.provider), detail: '待发送内容为空' };
+
+  if (target.provider === 'discord') {
+    const token = secrets.discordBotToken?.trim();
+    if (!token) return { ok: false, editable: true, detail: '未配置 Discord Bot Token' };
+    const baseCheck = resolveDiscordBaseUrl(config.discord.apiBaseUrl);
+    if (!baseCheck.ok) return { ok: false, editable: true, detail: `Discord API 地址无效: ${baseCheck.reason}` };
+    try {
+      const res = await fetchImpl(
+        `${baseCheck.baseUrl}/channels/${encodeURIComponent(target.chatId)}/messages`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bot ${token}`,
+            'Content-Type': 'application/json',
+            'User-Agent': DISCORD_USER_AGENT,
+          },
+          body: JSON.stringify({ content }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      const body = (await res.json().catch(() => ({}))) as { id?: string; message?: string };
+      if (!res.ok || !body.id) {
+        return { ok: false, editable: true, detail: body.message || `HTTP ${res.status}` };
+      }
+      return { ok: true, editable: true, messageId: String(body.id) };
+    } catch (err) {
+      return { ok: false, editable: true, detail: sanitizeErrorText(err) };
+    }
+  }
+
+  if (target.provider === 'telegram') {
+    const token = secrets.telegramBotToken?.trim();
+    if (!token) return { ok: false, editable: true, detail: '未配置 Telegram Bot Token' };
+    const baseCheck = resolveTelegramBaseUrl(config.telegram.apiBaseUrl);
+    if (!baseCheck.ok) return { ok: false, editable: true, detail: `Telegram API 地址无效: ${baseCheck.reason}` };
+    try {
+      const res = await fetchImpl(`${baseCheck.baseUrl}/bot${token}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: target.chatId, text: content, disable_web_page_preview: true }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        description?: string;
+        result?: { message_id?: number };
+      };
+      const id = body.result?.message_id;
+      if (!res.ok || body.ok === false || id === undefined) {
+        return { ok: false, editable: true, detail: body.description || `HTTP ${res.status}` };
+      }
+      return { ok: true, editable: true, messageId: String(id) };
+    } catch (err) {
+      return { ok: false, editable: true, detail: sanitizeErrorText(err) };
+    }
+  }
+
+  const res = await sendImTextChunks({ config, secrets, target, chunks: [content] }, fetchImpl).catch((err) => ({
+    ok: false,
+    chunksSent: 0,
+    detail: sanitizeErrorText(err),
+  }));
+  return { ok: res.ok, editable: false, detail: res.detail };
+}
+
+/** Edits a progress line in place (Discord PATCH / Telegram editMessageText). Returns false when unsupported or failed. */
+export async function editImProgressMessage(
+  params: { config: ImBridgeConfig; secrets: ImBridgeSecrets; target: ImTargetRef; messageId: string; text: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const { config, secrets, target, messageId, text } = params;
+  const content = text.trim();
+  if (!content || !messageId) return false;
+
+  if (target.provider === 'discord') {
+    const token = secrets.discordBotToken?.trim();
+    if (!token) return false;
+    const baseCheck = resolveDiscordBaseUrl(config.discord.apiBaseUrl);
+    if (!baseCheck.ok) return false;
+    try {
+      const res = await fetchImpl(
+        `${baseCheck.baseUrl}/channels/${encodeURIComponent(target.chatId)}/messages/${encodeURIComponent(messageId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            Authorization: `Bot ${token}`,
+            'Content-Type': 'application/json',
+            'User-Agent': DISCORD_USER_AGENT,
+          },
+          body: JSON.stringify({ content }),
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      return res.ok;
+    } catch {
+      return false;
+    }
+  }
+
+  if (target.provider === 'telegram') {
+    const token = secrets.telegramBotToken?.trim();
+    if (!token) return false;
+    const baseCheck = resolveTelegramBaseUrl(config.telegram.apiBaseUrl);
+    if (!baseCheck.ok) return false;
+    const numericId = Number(messageId);
+    if (!Number.isFinite(numericId)) return false;
+    try {
+      const res = await fetchImpl(`${baseCheck.baseUrl}/bot${token}/editMessageText`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: target.chatId,
+          message_id: numericId,
+          text: content,
+          disable_web_page_preview: true,
+        }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      if (res.ok && body.ok !== false) return true;
+      // Same text edited twice → Telegram answers 400 "message is not modified"; treat as success.
+      return /message is not modified/i.test(body.description ?? '');
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
+/** Deletes a progress line in place (Discord DELETE / Telegram deleteMessage). Returns false when unsupported or failed. */
+export async function deleteImProgressMessage(
+  params: { config: ImBridgeConfig; secrets: ImBridgeSecrets; target: ImTargetRef; messageId: string },
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const { config, secrets, target, messageId } = params;
+  if (!messageId) return false;
+
+  if (target.provider === 'discord') {
+    const token = secrets.discordBotToken?.trim();
+    if (!token) return false;
+    const baseCheck = resolveDiscordBaseUrl(config.discord.apiBaseUrl);
+    if (!baseCheck.ok) return false;
+    try {
+      const res = await fetchImpl(
+        `${baseCheck.baseUrl}/channels/${encodeURIComponent(target.chatId)}/messages/${encodeURIComponent(messageId)}`,
+        {
+          method: 'DELETE',
+          headers: { Authorization: `Bot ${token}`, 'User-Agent': DISCORD_USER_AGENT },
+          signal: AbortSignal.timeout(15_000),
+        },
+      );
+      return res.ok || res.status === 404;
+    } catch {
+      return false;
+    }
+  }
+
+  if (target.provider === 'telegram') {
+    const token = secrets.telegramBotToken?.trim();
+    if (!token) return false;
+    const baseCheck = resolveTelegramBaseUrl(config.telegram.apiBaseUrl);
+    if (!baseCheck.ok) return false;
+    const numericId = Number(messageId);
+    if (!Number.isFinite(numericId)) return false;
+    try {
+      const res = await fetchImpl(`${baseCheck.baseUrl}/bot${token}/deleteMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: target.chatId, message_id: numericId }),
+        signal: AbortSignal.timeout(15_000),
+      });
+      const body = (await res.json().catch(() => ({}))) as { ok?: boolean; description?: string };
+      return (res.ok && body.ok !== false) || /message to delete not found/i.test(body.description ?? '');
+    } catch {
+      return false;
+    }
+  }
+
+  return false;
+}
+
 export async function respondDiscordInteraction(
   config: ImBridgeConfig,
   interactionId: string,

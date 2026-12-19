@@ -3952,17 +3952,20 @@ export function AppView() {
                         发送上下文时仅最新 {memCfg.recentFullFloors} 楼喂完整正文，更早楼层每轮一行小总结。写手每轮在正文末尾附带小总结；结构化数据库是独立的第二层，不替代这一层。
                       </div>
                     </div>
-                    <button
-                      className={`btn ${memCfg.enabled ? 'btn-primary' : ''}`}
-                      onClick={() =>
-                        patchMemory(
-                          { enabled: !memCfg.enabled },
-                          !memCfg.enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
-                        )
-                      }
-                    >
-                      {memCfg.enabled ? '● 窗口开关：已开启' : '○ 窗口开关：已关闭'}
-                    </button>
+                    <label className="st-switch" title="滑动窗口记忆开关">
+                      <input
+                        type="checkbox"
+                        checked={memCfg.enabled}
+                        onChange={(e) => {
+                          const enabled = e.currentTarget.checked;
+                          void patchMemory(
+                            { enabled },
+                            enabled ? '滑动窗口记忆已开启' : '滑动窗口记忆已关闭（恢复全量历史）',
+                          );
+                        }}
+                      />
+                      <span className="st-slider" />
+                    </label>
                   </div>
 
                   <div className="mem-stats-bar">

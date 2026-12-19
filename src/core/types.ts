@@ -632,6 +632,12 @@ export interface ImBridgeConfig {
   outboundEnabled: boolean;
   /** When true, only reply to turns triggered from IM; when false, push every committed turn */
   onlyReplyToImTurns: boolean;
+  /**
+   * Send short, self-updating progress lines to the IM channel while a turn is being generated
+   * (e.g. 规划已完成 / 后台整理中 → 已完成). Default true; Discord / Telegram update one message
+   * in place and remove it when the reply lands, other channels only get finished milestones.
+   */
+  processOutput?: boolean;
   outputFormat: ImOutputFormatConfig;
   telegram: ImTelegramConfig;
   feishu: ImFeishuConfig;
@@ -665,6 +671,22 @@ export interface ImQueuedInboundMessage {
   receivedAt: number;
 }
 
+export interface ImProcessProgressState {
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  /** Provider message id when the channel supports in-place edit / delete (Discord / Telegram) */
+  messageId?: string;
+  editable: boolean;
+  stage: 'started' | 'planning' | 'background' | 'background_done';
+  text: string;
+  /** Committed floor this progress line belongs to (when known) */
+  floor?: number;
+  /** Post-commit background work counted for the final 完成 line */
+  background?: { tableDb: number; ruby: number };
+  updatedAt: number;
+}
+
 export interface ImBridgeRuntimeState {
   sidecarHeartbeatAt?: number;
   sidecarPid?: number;
@@ -683,6 +705,10 @@ export interface ImBridgeRuntimeState {
   lastOutboundDetail?: string;
   lastOutboundTurnId?: string;
   lastOutboundChunks?: number;
+  /** In-flight IM process output line (see im-progress.ts) */
+  progress?: ImProcessProgressState;
+  /** Timestamp of a background_done signal that arrived before the reply's settle() ran (consumed by settle) */
+  progressBackgroundDoneAt?: number;
 }
 
 export interface SessionSnapshot {
@@ -814,6 +840,7 @@ export function createDefaultImBridgeConfig(): ImBridgeConfig {
     inboundEnabled: true,
     outboundEnabled: true,
     onlyReplyToImTurns: false,
+    processOutput: true,
     outputFormat: createDefaultImOutputFormat(),
     telegram: {
       apiBaseUrl: 'https://api.telegram.org',
@@ -890,6 +917,7 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
     inboundEnabled: partial.inboundEnabled ?? def.inboundEnabled,
     outboundEnabled: partial.outboundEnabled ?? def.outboundEnabled,
     onlyReplyToImTurns: Boolean(partial.onlyReplyToImTurns),
+    processOutput: partial.processOutput ?? def.processOutput,
     outputFormat: {
       mode:
         partial.outputFormat?.mode === 'raw' || partial.outputFormat?.mode === 'summary'

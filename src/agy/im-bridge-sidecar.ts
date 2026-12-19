@@ -24,6 +24,7 @@ import {
   popNextReadyInboundMessage,
   stageImInboundTurn,
 } from './im-dispatcher.js';
+import { emitImProcessStage } from './im-progress.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -289,6 +290,16 @@ export class ImBridgeSidecarRunner {
         if (msg.provider === 'discord') {
           this.startDiscordTypingPulse(msg.chatId);
         }
+        // Process output: post the quiet "正在构思…" placeholder (Discord / Telegram) for this floor.
+        void emitImProcessStage(
+          this.storage,
+          'started',
+          {
+            target: { provider: msg.provider, chatId: msg.chatId, receiveIdType: msg.receiveIdType },
+            floor: nextFloor,
+          },
+          this.fetchImpl,
+        ).catch(() => undefined);
         this.storage.updateImRuntime((cur) => ({
           ...cur,
           connectionError: undefined,

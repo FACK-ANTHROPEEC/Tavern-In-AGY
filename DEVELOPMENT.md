@@ -145,6 +145,7 @@ TavernInAGY/
 - **TableDB**：`table-db-*.ts` 与 `table-db-runner.ts` 提供模板、结构化表行、自动/手动填表、行锁和回滚快照。模板可设为新存档默认；要把模板应用至有数据的当前存档，必须显式选择并二次确认清空范围。
 - **RUBY 周期分析 / 剧情导演**：周期档案分析（兼容角色卡内嵌的 RUBY v3 配置）是结构化数据库的上层动态档案，配置位于「记忆 → 结构化数据库」栏内（与表库同屏；`SharedExecutorSettings` 提供的共享后台执行器选择 / 子智能体档位 / 外部副模型 API 表单位于上方数据库主卡片的 `executorSection` 插槽，周期分析卡片只保留一行当前执行器指引）；不开结构化数据库时周期分析仍按「底层总结数据源」回退（卡内静态 TavernDB 汇总条目 → 逐楼小总结 → 纯增量原文）；剧情导演（阶段目标生成器，原 QRF）配置位于「记忆 → 剧情导演（阶段目标）」。两者共用共享后台执行器（子智能体或外部 OpenAI-compatible API），默认关闭，不应在未启用时对剧情注入或发请求。「状态与设置」页的其余设置按功能分为 5 个顶部横行子 TAB：状态总览（MVU 前端宿主、脚本异常、变量树、基础状态栏）/ 外观与阅读（外观与页面尺寸、作者注释、渲染与世界书）/ 文本处理（敏感词注音过滤、前置校准语料）/ 运行与存档（运行架构、多周目存档管理）/ 外部连接（卡片脚本外部模型 API 转发开关、双向 IM 通道）。
 - **双向 IM**：`im-bridge-sidecar.ts` 与 `plugin/sidecars/im-bridge/sidecar.json` 管理 Telegram、飞书、Discord、Matrix 的收发；通道默认关闭。启用前绑定目标，凭据由用户配置并独立保存在插件数据目录，不能回填到公开样本或普通 bootstrap 载荷。
+- **IM 过程输出（`im-progress.ts` / `im-channels.ts` / `im-dispatcher.ts`）**：开关 `imBridge.processOutput`（默认开，UI「过程输出」）。生成期间向 IM 发送一条简短进度行：`🖋️ 正在构思剧情…` → `🗺️ 剧情规划已完成 · 正在落笔…`（`commitPlotPlanSubagentResult` / `runExternalApiPlotPlan` 成功时）→ 若落笔后有后台整理（`evaluatePostCommitBackgroundWork` 有排队）则 `📚 后台整理中（记忆库 / 动态档案）…` → `📚 后台整理已完成（记忆库 N 组 · 档案 N 项）`（子智能体在最后一次 `story_update_state{analysisCommit}` 且 `remainingCount === 0` 时；外部 API 在 `enqueueStoryWork` 哨兵排空后；早到的完成信号记在 `imRuntime.progressBackgroundDoneAt`，由 settle 直接收尾）。Discord / Telegram 原地编辑同一条消息（Discord 用 `-# ` 子文本行），无后台时正文送达即删除，有后台时保留「已完成」小字条；飞书 / Matrix 不能廉价编辑，只发完成节点的单条提示。状态存于 `imRuntime.progress`，超过 5 分钟视为过期并清理；`onlyReplyToImTurns` 对本地回合生效时不发。
 
 ---
 

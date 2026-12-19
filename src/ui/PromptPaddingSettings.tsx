@@ -172,34 +172,40 @@ export function PromptPaddingSettings({
 
       {expanded && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.enabled}
-              disabled={busy}
-              onChange={(e) => {
-                const enabled = e.currentTarget.checked;
-                void applyPatch(
-                  { enabled },
-                  enabled ? '已开启前置校准语料随机注入' : '已关闭前置校准语料注入',
-                );
-              }}
-            />
-            <span>启用前置校准语料注入（每次组装随机抽一篇放在提示词最前）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用前置校准语料注入（每次组装随机抽一篇放在提示词最前）</span>
+            <label className="st-switch" title="启用前置校准语料注入">
+              <input
+                type="checkbox"
+                checked={cfg.enabled}
+                disabled={busy}
+                onChange={(e) => {
+                  const enabled = e.currentTarget.checked;
+                  void applyPatch(
+                    { enabled },
+                    enabled ? '已开启前置校准语料随机注入' : '已关闭前置校准语料注入',
+                  );
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.useBuiltInPool}
-              disabled={busy}
-              onChange={(e) => {
-                const useBuiltInPool = e.currentTarget.checked;
-                void applyPatch({ useBuiltInPool }, '已更新内置语料池开关');
-              }}
-            />
-            <span>启用内置语料池（8 篇台账语料）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用内置语料池（8 篇台账语料）</span>
+            <label className="st-switch" title="启用内置语料池">
+              <input
+                type="checkbox"
+                checked={cfg.useBuiltInPool}
+                disabled={busy}
+                onChange={(e) => {
+                  const useBuiltInPool = e.currentTarget.checked;
+                  void applyPatch({ useBuiltInPool }, '已更新内置语料池开关');
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span className="muted" style={{ fontSize: 12 }}>抽取模式</span>

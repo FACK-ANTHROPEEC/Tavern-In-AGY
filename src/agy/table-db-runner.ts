@@ -69,6 +69,7 @@ import {
   enqueueStoryWork,
   extractAssistantTextFromProxyBody,
 } from './background-api-utils.js';
+import { emitImProcessStage } from './im-progress.js';
 
 const DEFAULT_SESSION_ID = 'default';
 const JOB_TTL_MS = 1_800_000;
@@ -1080,6 +1081,9 @@ export async function runExternalApiPlotPlan(
       }),
     );
 
+    // IM process output: let the chat know planning finished before the writer starts.
+    void emitImProcessStage(storage, 'planning').catch(() => undefined);
+
     return {
       ok: true,
       summary: `剧情规划完成（${parsed.directive.length} 字${parsed.recalledCodes.length > 0 ? `，点名召回 ${parsed.recalledCodes.join(', ')}` : ''}${promotedLore.length > 0 ? `，点名提权 ${promotedLore.length} 条世界书` : ''}）`,
@@ -1286,6 +1290,9 @@ export function commitPlotPlanSubagentResult(
       warnings: parsed.warnings,
     }),
   );
+
+  // IM process output: let the chat know planning finished before the writer starts.
+  void emitImProcessStage(storage, 'planning').catch(() => undefined);
 
   return {
     ok: true,

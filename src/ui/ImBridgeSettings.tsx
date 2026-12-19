@@ -344,6 +344,21 @@ export function ImBridgeSettings({
         </label>
       </div>
 
+      <div className="row" style={{ marginTop: 6 }}>
+        <span className="muted">
+          过程输出（生成期间在 IM 显示进度：正在构思 → 规划已完成 → 后台整理中 → 整理已完成；Discord / Telegram 原地更新同一条并在正文送达后收起，其他渠道只发完成节点）
+        </span>
+        <label className="st-switch" title="过程输出">
+          <input
+            type="checkbox"
+            checked={cfg.processOutput !== false}
+            disabled={busy || !cfg.outboundEnabled}
+            onChange={(e) => savePatch({ imBridge: { processOutput: e.target.checked } })}
+          />
+          <span className="st-slider" />
+        </label>
+      </div>
+
       {/* Channel Credentials & Targets */}
       <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(128,128,128,0.2)' }}>
         <div className="row" style={{ marginBottom: 6 }}>

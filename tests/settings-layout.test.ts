@@ -111,6 +111,21 @@ describe('settings layout: executor rows and themed text inputs', () => {
     expect(tableDbSrc).toContain('<strong>自适应上限</strong>');
     expect(tableDbSrc).toContain('<strong>格式重试次数</strong>');
   });
+
+  it('uses capsule switches in 文本处理 and the 滑动窗口 header toggle too', () => {
+    for (const file of ['SensitiveFilterSettings.tsx', 'PromptPaddingSettings.tsx']) {
+      const src = fs.readFileSync(path.join(root, 'src', 'ui', file), 'utf8');
+      const checkboxes = src.match(/type="checkbox"/g) ?? [];
+      expect(checkboxes.length).toBeGreaterThan(0);
+      expect(src.match(/<span className="st-slider" \/>/g)?.length ?? 0).toBe(checkboxes.length);
+    }
+    // 记忆 → 滑动窗口与摘要: the old big toggle button was replaced by a st-switch in the card header.
+    expect(appSrc).not.toContain('窗口开关：已开启');
+    expect(appSrc).toContain('title="滑动窗口记忆开关"');
+    const windowIdx = appSrc.indexOf('🧠 滑动窗口与逐楼小总结（第一层记忆）');
+    expect(windowIdx).toBeGreaterThan(-1);
+    expect(appSrc.slice(windowIdx, windowIdx + 1200)).toContain('className="st-switch"');
+  });
 });
 
 describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
