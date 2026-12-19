@@ -280,24 +280,28 @@ export function SharedExecutorSettings({
               </select>
             </div>
           )}
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Temperature</span>
             <input
               className="input"
-              style={{ maxWidth: 110 }}
-              placeholder="Temperature"
+              placeholder="留空使用模型默认"
               value={extTempDraft}
               onChange={(e) => setExtTempDraft(e.currentTarget.value)}
             />
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>Max Tokens</span>
             <input
               className="input"
-              style={{ maxWidth: 110 }}
-              placeholder="Max Tokens"
+              placeholder="留空使用模型默认"
               value={extMaxTokensDraft}
               onChange={(e) => setExtMaxTokensDraft(e.currentTarget.value)}
             />
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>思考强度</span>
             <select
               className="input"
-              style={{ maxWidth: 130 }}
               value={cfg.externalApi.reasoningEffort || ''}
               disabled={busy}
               onChange={(e) =>
@@ -306,12 +310,15 @@ export function SharedExecutorSettings({
                 })
               }
             >
-              <option value="">思考强度：默认</option>
+              <option value="">默认</option>
               <option value="low">low</option>
               <option value="medium">medium</option>
               <option value="high">high</option>
             </select>
-            <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+          </div>
+          <div className="row">
+            <span className="muted" style={{ fontSize: 12, minWidth: 72 }}>DeepSeek 思考</span>
+            <label className="st-switch" title="DeepSeek 思考">
               <input
                 type="checkbox"
                 checked={Boolean(cfg.externalApi.thinkingEnabled)}
@@ -322,7 +329,7 @@ export function SharedExecutorSettings({
                   })
                 }
               />
-              DeepSeek 思考
+              <span className="st-slider" />
             </label>
           </div>
           <div className="row" style={{ justifyContent: 'flex-end' }}>
@@ -383,7 +390,7 @@ export function PeriodicAnalyzerSettings({
     <div className="card-box">
       <div className="row">
         <strong>📊 周期档案分析（兼容 RUBY v3 配置）</strong>
-        <div className="row" style={{ gap: 6 }}>
+        <div className="row" style={{ gap: 8 }}>
           <button
             className="btn btn-xs"
             disabled={busy}
@@ -392,14 +399,15 @@ export function PeriodicAnalyzerSettings({
           >
             刷新
           </button>
-          <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 }}>
+          <span className="muted" style={{ fontSize: 12 }}>启用</span>
+          <label className="st-switch" title="启用周期档案分析">
             <input
               type="checkbox"
               checked={cfg.enabled}
               disabled={busy}
               onChange={(e) => void savePatch({ enabled: e.currentTarget.checked })}
             />
-            启用
+            <span className="st-slider" />
           </label>
         </div>
       </div>
@@ -448,40 +456,66 @@ export function PeriodicAnalyzerSettings({
         {' · '}执行器与档位在上方「结构化记忆数据库」卡片的「共享后台执行器」中切换（同时作用于表库与周期档案分析）。
       </div>
       {/* Common pipeline switches & unified summary data source */}
-      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10, marginTop: 8, fontSize: 12, alignItems: 'center' }}>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      <div className="row">
+        <div>
+          <strong>分析结果反八股清洗</strong>
+          <div className="muted">写入动态档案前清洗分析输出（去除多余包裹与八股套话）</div>
+        </div>
+        <label className="st-switch" title="分析结果反八股清洗">
           <input
             type="checkbox"
             checked={cfg.enableSanitizer}
             disabled={busy}
             onChange={(e) => void savePatch({ enableSanitizer: e.currentTarget.checked })}
           />
-          分析结果反八股清洗
+          <span className="st-slider" />
         </label>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      </div>
+
+      <div className="row">
+        <div>
+          <strong>沿用卡片任务格式指令</strong>
+          <div className="muted">卡片任务启用破甲时，沿用其内嵌的格式 / framing 指令</div>
+        </div>
+        <label className="st-switch" title="沿用卡片任务格式指令">
           <input
             type="checkbox"
             checked={cfg.respectCardFraming}
             disabled={busy}
             onChange={(e) => void savePatch({ respectCardFraming: e.currentTarget.checked })}
           />
-          沿用卡片任务格式指令
+          <span className="st-slider" />
         </label>
-        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+      </div>
+
+      <div className="row">
+        <div>
+          <strong>无字符上限</strong>
+          <div className="muted">取消增量输入的字数上限，整段交给分析模型</div>
+        </div>
+        <label className="st-switch" title="无字符上限">
           <input
             type="checkbox"
             checked={cfg.unlimitedInputChars}
             disabled={busy}
             onChange={(e) => void savePatch({ unlimitedInputChars: e.currentTarget.checked })}
           />
-          无字符上限
+          <span className="st-slider" />
         </label>
       </div>
 
-      <div className="row" style={{ marginTop: 8, gap: 6, alignItems: 'center' }}>
-        <span className="muted" style={{ fontSize: 12, whiteSpace: 'nowrap' }}>底层总结数据源</span>
+      <div className="row">
+        <div>
+          <strong>底层总结数据源</strong>
+          <div className="muted">
+            {status?.tableDbEnabled
+              ? '结构化数据库已开启：数据源为「自动」或「结构化数据库」且表库有数据时，优先读取表库汇总。'
+              : '结构化数据库未开启时周期档案分析仍可运行：数据源为「自动」或「结构化数据库」时退回卡内静态 TavernDB 汇总条目（若有），再退回逐楼小总结或纯增量原文（20 楼窗口；开启「无字符上限」可不截断）。'}
+          </div>
+        </div>
         <select
           className="input"
+          style={{ width: 320, flexShrink: 0 }}
           value={cfg.summarySource ?? (cfg.useMemorySummary ? 'memory_summary' : 'auto')}
           disabled={busy}
           onChange={(e) => {
@@ -497,12 +531,6 @@ export function PeriodicAnalyzerSettings({
           <option value="memory_summary">轻量小总结 (memorySummary)</option>
           <option value="off">关闭（纯增量原文，20 楼窗口）</option>
         </select>
-      </div>
-
-      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
-        {status?.tableDbEnabled
-          ? '结构化数据库已开启：数据源为「自动」或「结构化数据库」且表库有数据时，优先读取表库汇总。'
-          : '结构化数据库未开启时周期档案分析仍可运行：数据源为「自动」或「结构化数据库」时退回卡内静态 TavernDB 汇总条目（若有），再退回逐楼小总结或纯增量原文（20 楼窗口；勾选「无字符上限」可不截断）。'}
       </div>
 
       {!status?.tableDbEnabled &&

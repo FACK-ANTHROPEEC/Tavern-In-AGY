@@ -89,6 +89,28 @@ describe('settings layout: executor rows and themed text inputs', () => {
       expect(src.match(/<select\s*\n\s*className="input"/g)?.length ?? 0).toBe(selects.length);
     }
   });
+
+  it('unifies toggles as st-switch, numbers as number inputs and selects as .input (like 剧情渲染与世界书设置)', () => {
+    for (const src of [tableDbSrc, analyzerSrc]) {
+      // Every checkbox toggle is rendered as a capsule switch (one st-slider per checkbox).
+      const checkboxes = src.match(/type="checkbox"/g) ?? [];
+      expect(checkboxes.length).toBeGreaterThan(0);
+      expect(src.match(/<span className="st-slider" \/>/g)?.length ?? 0).toBe(checkboxes.length);
+    }
+    // 剧情导演: the old button-group presets are gone; those settings are number inputs saved on blur.
+    expect(tableDbSrc).not.toContain('[6, 10, 20, 30, 50].map');
+    expect(tableDbSrc).not.toContain('[0, 4, 8, 12, 20].map');
+    expect(tableDbSrc).not.toContain('[0, 20, 40, 60, 80].map');
+    expect(tableDbSrc).not.toContain('[4, 6, 10, 15].map');
+    for (const draft of ['plotIntervalDraft', 'plotMinSpacingDraft', 'plotStallDraft', 'plotContextTurnsDraft']) {
+      expect(tableDbSrc).toContain(`value={${draft}}`);
+    }
+    expect(tableDbSrc).toContain('commitPlotNumber(');
+    // 剧情导演: 自适应间隔 / 自适应上限 / 格式重试次数 are each their own .row.
+    expect(tableDbSrc).toContain('<strong>自适应间隔</strong>');
+    expect(tableDbSrc).toContain('<strong>自适应上限</strong>');
+    expect(tableDbSrc).toContain('<strong>格式重试次数</strong>');
+  });
 });
 
 describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
