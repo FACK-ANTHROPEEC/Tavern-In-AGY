@@ -233,3 +233,67 @@ export function readLatestContextTokens(transcriptPath: string | undefined): num
 export function measureConversationContextTokens(conversationId: string | undefined): number {
   return readLatestContextTokens(resolveConversationTranscriptPath(conversationId));
 }
+
+const DIRECTOR_NOTE_MAX_CHARS = 160;
+const FLOOR_LINE_PATTERN = /第\s*#?\d+\s*楼|楼已落笔/;
+
+/**
+ * Normalizes a director progress note (a short, playful status line the story-director posts in
+ * the main window while a subagent works, e.g. `🎨 正在进行剧情规划喵～，请稍等一下下～`).
+ * Returns null for anything else: the one-line floor index, OOC acknowledgements, long texts, or
+ * lines that leak internal ids / tags / agent names.
+ */
+export function normalizeDirectorProgressNote(raw: string | undefined | null): string | null {
+  const text = String(raw ?? '').replace(/\s+/g, ' ').trim();
+  if (!text || text.length > DIRECTOR_NOTE_MAX_CHARS) return null;
+  if (/^[✦✧★☆]/.test(text)) return null; // floor-index / report lines
+  if (FLOOR_LINE_PATTERN.test(text)) return null;
+  if (/\[(?:PLOT_READY|REMAINING|PENDING_ANALYSIS|BUDGET_EXHAUSTED)/i.test(text)) return null;
+  if (/story-[a-z]|jobId|turnId/i.test(text)) return null;
+  const startsWithEmoji = /^\p{Extended_Pictographic}/u.test(text);
+  const playful = /喵/.test(text) && text.length <= 80;
+  return startsWithEmoji || playful ? text : null;
+}
+
+/**
+ * Reads the latest director progress note from the main conversation transcript: a model-only
+ * `PLANNER_RESPONSE` text record written after the current turn's `USER_INPUT`.
+ */
+export function readLatestDirectorProgressNote(
+  conversationId: string | undefined,
+  maxRecords = 80,
+): string | null {
+  const transcriptPath = resolveConversationTranscriptPath(conversationId);
+  if (!transcriptPath) return null;
+  try {
+    const { lines } = readTailLines(transcriptPath, DEFAULT_TAIL_BYTES);
+    const recent = lines.slice(-maxRecords);
+    // Only notes posted after this turn's user message belong to this turn.
+    let turnStart = -1;
+    for (let i = recent.length - 1; i >= 0; i--) {
+      try {
+        const obj = JSON.parse(recent[i]) as Record<string, unknown>;
+        if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+          turnStart = i;
+          break;
+        }
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    for (let i = recent.length - 1; i > turnStart; i--) {
+      try {
+        const obj = JSON.parse(recent[i]) as Record<string, unknown>;
+        if (obj.type !== 'PLANNER_RESPONSE') continue;
+        if (typeof obj.content !== 'string' || !obj.content.trim()) continue;
+        const note = normalizeDirectorProgressNote(obj.content);
+        if (note) return note;
+      } catch {
+        // Ignore malformed lines
+      }
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}

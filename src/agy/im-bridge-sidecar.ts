@@ -24,7 +24,7 @@ import {
   popNextReadyInboundMessage,
   stageImInboundTurn,
 } from './im-dispatcher.js';
-import { emitImProcessStage } from './im-progress.js';
+import { emitImProcessStage, syncImProgressFromTranscript } from './im-progress.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -340,6 +340,8 @@ export class ImBridgeSidecarRunner {
     this.heartbeatTimer = setInterval(() => this.syncConfigAndHeartbeat(), 5_000);
     this.pumpTimer = setInterval(() => {
       void this.pumpOnce();
+      // Mirror the director's latest playful progress note onto the IM progress line (no-op when idle).
+      void syncImProgressFromTranscript(this.storage, this.fetchImpl).catch(() => undefined);
     }, 1_500);
   }
 

@@ -13,10 +13,15 @@ import {
   imProgressEditable,
   sendImProgressMessage,
 } from './im-channels.js';
+import { readLatestDirectorProgressNote } from './transcript-reader.js';
 
 /**
  * IM process output (过程输出): short, quiet progress lines sent to the IM channel while a turn is
  * being generated — 正在构思 → 规划已完成 → 后台整理中 → 后台整理已完成.
+ *
+ * When the story-director posts its own playful progress note in the main window
+ * (e.g. `🎨 正在进行剧情规划喵～，请稍等一下下～`), that model-written text is mirrored onto the
+ * progress line and the fixed stage copy below is only the fallback.
  *
  * Discord / Telegram get ONE message that is edited in place and removed when the reply lands (or
  * kept as a small "整理已完成" note when post-commit background work ran). Feishu / Matrix cannot
@@ -56,6 +61,17 @@ export function renderImProcessText(
   }
   // Discord: Markdown subtext renders as one quiet gray line instead of a full message.
   return provider === 'discord' ? `-# ${text}` : text;
+}
+
+/** Renders a director progress note from the main window (Discord: as Markdown subtext). */
+export function renderImNoteText(provider: ImProvider, note: string): string {
+  return provider === 'discord' ? `-# ${note}` : note;
+}
+
+/** The story-director's latest progress note in the main conversation (null when none yet). */
+function readCurrentDirectorNote(storage: TavernStorage): string | null {
+  const convId = storage.getSession('default').activeRpConversationId;
+  return readLatestDirectorProgressNote(convId);
 }
 
 /** Where progress lines go: the chat that triggered this turn, else the default target (same rule as replies). */
@@ -173,7 +189,10 @@ export async function emitImProcessStage(
     await discardProgress(storage, progress, fetchImpl);
     progress = undefined;
   }
-  const text = renderImProcessText(target.provider, stage);
+  // The story-director's own playful progress note (mirrored from the main window) wins over the
+  // fixed stage copy whenever one exists for this turn.
+  const note = stage === 'planning' ? readCurrentDirectorNote(storage) : null;
+  const text = note ? renderImNoteText(target.provider, note) : renderImProcessText(target.provider, stage);
 
   if (stage === 'started') {
     // The placeholder line only exists where it can be edited and later removed (Discord / Telegram).
@@ -203,7 +222,16 @@ export async function emitImProcessStage(
   // stage === 'planning'
   if (progress && sameTarget(progress, target)) {
     if (progress.editable && progress.messageId) {
-      if (progress.text === text) return; // duplicate signal for the same turn
+      if (progress.text === text) {
+        if (note && progress.noteText !== note) {
+          storage.updateImRuntime((cur) =>
+            cur.progress && cur.progress.messageId === progress!.messageId
+              ? { ...cur, progress: { ...cur.progress, noteText: note, updatedAt: Date.now() } }
+              : cur,
+          );
+        }
+        return; // duplicate signal for the same turn
+      }
       const edited = await editImProgressMessage(
         { config, secrets, target, messageId: progress.messageId, text },
         fetchImpl,
@@ -211,7 +239,10 @@ export async function emitImProcessStage(
       if (edited) {
         storage.updateImRuntime((cur) =>
           cur.progress && cur.progress.messageId === progress!.messageId
-            ? { ...cur, progress: { ...cur.progress, stage, text, updatedAt: Date.now() } }
+            ? {
+                ...cur,
+                progress: { ...cur.progress, stage, text, ...(note ? { noteText: note } : {}), updatedAt: Date.now() },
+              }
             : cur,
         );
         return;
@@ -238,11 +269,45 @@ export async function emitImProcessStage(
       editable: true,
       stage,
       text,
+      ...(note ? { noteText: note } : {}),
       ...(opts.floor !== undefined ? { floor: opts.floor } : {}),
       updatedAt: Date.now(),
     };
     storage.updateImRuntime((cur) => ({ ...cur, progress: next }));
   }
+}
+
+/**
+ * Mirrors the story-director's latest playful progress note (from the main conversation transcript)
+ * onto the in-place IM progress line. Cheap no-op unless an editable progress line is in flight and
+ * the note changed since the last sync. Called by the sidecar pump loop and the relay poll action.
+ */
+export async function syncImProgressFromTranscript(
+  storage: TavernStorage,
+  fetchImpl: typeof fetch = fetch,
+): Promise<void> {
+  const runtime = storage.getImRuntime();
+  const progress = runtime.progress;
+  if (!progress || !progress.editable || !progress.messageId) return;
+  if (progress.stage === 'background_done') return;
+  if (Date.now() - progress.updatedAt > PROGRESS_STALE_MS) return;
+  const note = readCurrentDirectorNote(storage);
+  if (!note || note === progress.noteText) return;
+  const config = resolveImBridgeConfig(storage.getConfig().imBridge);
+  if (!processOutputEnabled(config)) return;
+  const text = renderImNoteText(progress.provider, note);
+  if (text !== progress.text) {
+    const edited = await editImProgressMessage(
+      { config, secrets: storage.getImSecrets(), target: targetOfProgress(progress), messageId: progress.messageId, text },
+      fetchImpl,
+    );
+    if (!edited) return;
+  }
+  storage.updateImRuntime((cur) =>
+    cur.progress && cur.progress.messageId === progress.messageId && cur.progress.updatedAt === progress.updatedAt
+      ? { ...cur, progress: { ...cur.progress, text, noteText: note, updatedAt: Date.now() } }
+      : cur,
+  );
 }
 
 /** A "background_done" that arrived before settle() is honoured only this long. */
@@ -324,6 +389,9 @@ export async function settleImTurnProgress(
   }
 
   const text = renderImProcessText(target.provider, 'background');
+  // Remember which director note has already been shown (e.g. the "正在码字" note) so the sync only
+  // replaces the 后台整理中 line once a *newer* note (e.g. the "整理档案" one) appears.
+  const seenNote = readCurrentDirectorNote(storage) ?? undefined;
 
   if (progress && sameTarget(progress, target) && progress.editable && progress.messageId && !stale) {
     const edited = await editImProgressMessage(
@@ -333,7 +401,17 @@ export async function settleImTurnProgress(
     if (edited) {
       storage.updateImRuntime((cur) =>
         cur.progress && cur.progress.messageId === progress.messageId
-          ? { ...cur, progress: { ...cur.progress, stage: 'background', text, background: bg, updatedAt: Date.now() } }
+          ? {
+              ...cur,
+              progress: {
+                ...cur.progress,
+                stage: 'background',
+                text,
+                background: bg,
+                noteText: progress.noteText ?? seenNote,
+                updatedAt: Date.now(),
+              },
+            }
           : cur,
       );
       return;
@@ -351,6 +429,7 @@ export async function settleImTurnProgress(
         stage: 'background',
         text,
         background: bg,
+        ...(seenNote ? { noteText: seenNote } : {}),
         updatedAt: Date.now(),
       };
       storage.updateImRuntime((cur) => ({ ...cur, progress: next }));

@@ -43,7 +43,7 @@ import {
 import { isDirectMain } from './is-direct-main.js';
 import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
 import { enqueueStoryWork } from './background-api-utils.js';
-import { emitImProcessStage } from './im-progress.js';
+import { emitImProcessStage, syncImProgressFromTranscript } from './im-progress.js';
 import {
   appendDirectorReceipt,
   ensureDirectorState,
@@ -4474,6 +4474,8 @@ registerAppAction(
       relayHeartbeatAt: Date.now(),
     }));
     imRelayManager.syncNow();
+    // Mirror the story-director's latest playful progress note onto the IM progress line (relay poll tick).
+    await syncImProgressFromTranscript(storage).catch(() => undefined);
     const status = buildSanitizedImBridgeStatus(storage);
     const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;

@@ -680,6 +680,8 @@ export interface ImProcessProgressState {
   editable: boolean;
   stage: 'started' | 'planning' | 'background' | 'background_done';
   text: string;
+  /** Latest director progress note mirrored from the main conversation transcript (when one was used) */
+  noteText?: string;
   /** Committed floor this progress line belongs to (when known) */
   floor?: number;
   /** Post-commit background work counted for the final 完成 line */

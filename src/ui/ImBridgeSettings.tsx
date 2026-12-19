@@ -346,7 +346,7 @@ export function ImBridgeSettings({
 
       <div className="row" style={{ marginTop: 6 }}>
         <span className="muted">
-          过程输出（生成期间在 IM 显示进度：正在构思 → 规划已完成 → 后台整理中 → 整理已完成；Discord / Telegram 原地更新同一条并在正文送达后收起，其他渠道只发完成节点）
+          过程输出（生成期间在 IM 显示进度：优先转发导演在主窗口写的俏皮进度便签，如「🎨 正在进行剧情规划喵～…」；没有便签时用固定进度文案。Discord / Telegram 原地更新同一条，正文送达后收起，其他渠道只发完成节点）
         </span>
         <label className="st-switch" title="过程输出">
           <input
