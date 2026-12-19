@@ -764,4 +764,68 @@ describe('writer and planner leases across turns', () => {
     expect(appended.isError, JSON.stringify(appended.content)).not.toBe(true);
     expect(storage.getSession('default').writerLease).toBeUndefined();
   });
+
+  it('serves a long plot-planner task prompt to a woken planner in parts', async () => {
+    storage.saveLorebook({
+      id: 'book-big',
+      name: '大书',
+      scanDepth: 4,
+      tokenBudget: 4096,
+      recursiveScanning: false,
+      maxRecursionSteps: 0,
+      importedAt: new Date().toISOString(),
+      entries: Array.from({ length: 12 }, (_, i) => ({
+        uid: `b${i}`,
+        keys: ['大词'],
+        secondaryKeys: [],
+        selective: false,
+        selectiveLogic: 0 as const,
+        constant: false,
+        content: '测'.repeat(800),
+        comment: `条目${i}`,
+        enabled: true,
+        order: i,
+        position: 'after_char' as const,
+      })),
+    });
+    storage.saveConfig({
+      activeLorebookIds: ['book-big'],
+      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+    });
+    markerOf('大词'); // the director enqueues this turn's plot_plan job
+
+    const pullText = async (args: Record<string, unknown>) => {
+      const res = await client.callTool({ name: 'story_get_state', arguments: args });
+      const text = (res.content as Array<{ text?: string }>).map((c) => c.text ?? '').join('\n');
+      return { text, structured: res.structuredContent as Record<string, any> };
+    };
+
+    const first = await pullText({ pullAnalyzerJob: true });
+    expect(first.structured.jobParts).toBeGreaterThan(1);
+    expect(first.structured.jobPart).toBe(1);
+    expect(first.text).toContain(`[Task instructions · Part 1/${first.structured.jobParts}`);
+    let combined = first.text;
+    for (let part = 2; part <= first.structured.jobParts; part += 1) {
+      const next = await pullText({ pullAnalyzerJob: true, jobPart: part });
+      expect(next.structured.analyzerJob?.jobId).toBe(first.structured.analyzerJob.jobId);
+      expect(next.structured.jobPart).toBe(part);
+      combined += `\n${next.text}`;
+    }
+    expect(combined).toContain(
+      `[Task instructions · Part ${first.structured.jobParts}/${first.structured.jobParts} — final part`,
+    );
+    expect(combined).toContain('[Pre-Generation Plot Plan Delivery Contract]');
+
+    // An out-of-range part is refused without touching the active job.
+    const beyond = await pullText({ pullAnalyzerJob: true, jobPart: first.structured.jobParts + 1 });
+    expect(beyond.structured.analyzerJob).toBeNull();
+    expect(beyond.text).toContain(`No part ${first.structured.jobParts + 1}`);
+
+    // Committing the job clears the stored parts.
+    const commit = await call('story_update_state', {
+      analysisCommit: { jobId: first.structured.analyzerJob.jobId, content: '<plot>大词之后的推进占位</plot>' },
+    });
+    expect(commit.analysisCommit.ok).toBe(true);
+    expect(storage.getSession('default').activeAnalyzerJobParts).toBeUndefined();
+  });
 });

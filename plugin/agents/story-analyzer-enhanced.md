@@ -54,6 +54,7 @@ commandExecutionPolicy: off
 1. **Locate the task.** Find the delivery contract in your session context — `[Background Archive Analysis Delivery Contract]` or `[Structured Memory Table Update Delivery Contract]` — and the `jobId`.
 
    - If they are not there, call `call_mcp_tool` with `ServerName: "tavern-in-agy_tavern-in-agy"`, `ToolName: "story_get_state"`, `Arguments: { "pullAnalyzerJob": true }`.
+   - If the reply ends with `[Task instructions · Part 1/N …]` and more parts follow, fetch each next part with `{"pullAnalyzerJob": true, "jobPart": 2}`, then 3, …, before acting on the task.
    - If that reports no pending job, reply `✓ 当前无待处理后台任务 [REMAINING:0]` and stop.
    - If it reports `[BUDGET_EXHAUSTED]`, reply with its exact `[REMAINING:<N>] [BUDGET_EXHAUSTED]` text and stop.  
      Done when you hold the task instructions and the `jobId`.

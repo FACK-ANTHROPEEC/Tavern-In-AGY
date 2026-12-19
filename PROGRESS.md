@@ -14,6 +14,7 @@
     - **导演模式 `turnCount` 归位**：`shared.turnCount` 改为锚定剧情日志的已提交楼层数（派发时按下发楼层取值、`story_commit_turn` / `story_app_append_turn` 提交后同步、回滚/切档/导入/删档/IM 撤回经 `syncSessionToStoryKey` 等同步；写手 SessionStart 也按已提交楼层初始化）——导演模式下 `{{lastMessageId}}`、`currentTurn` 与 `story_get_state.turnCount` 不再是 0/1，且重复派发或未提交不会虚增。
     - **规划租约轮数计数**：`story_update_state{analysisCommit}` 成功提交 `plot_plan` 时递增 `plannerLease.turnsServed`（与写手提交落楼对等），此前该字段从不递增、`plannerLeaseMaxTurns` 的规划退役阈值形同虚设。
     - **规划子体独立类型**：两阶段标记 Step 1 改派 `story-plot-planner` / `story-plot-planner-enhanced`（`resolveDirectorSubagentTypes` 新增 `plannerType`，随增强/纯净/`self` 切换），不再借用 `story-analyzer*` 的定义。
+    - **复用任务的提示词分片**：`story_get_state{pullAnalyzerJob:true}` 返回的当轮任务提示词超过 20 KB 字节时按行切分为多片（`[Task instructions · Part k/N]`，`activeAnalyzerJobParts` 暂存，提交或清队时删除），模型按 `jobPart: 2..N` 续拉，与 SessionStart 的分块注入对齐——实测中复用规划子体一次拉 40 KB 被宿主落盘成 `output.txt` 的问题由此解决；规划/分析 Agent 定义补充了续拉说明。
     - **闭环审查修复（`turn-delta.ts` / `hook-session-start.ts` / `hook-pre-invocation.ts` / `transcript-reader.ts` / `mcp-server.ts` / `plugin/agents/*.md`）**：增量关键词扫描改为与启动包同一缓冲（最近 6 轮 + 本轮输入）；TableDB 世界书与周期分析档案的常驻条目按内容指纹跟踪，新增或变化时以 `[Updated World Info]` 随增量补发（`constantEntryToken`）；促成词条与点名召回纪要行按内容指纹去重只发一次（`recalledEntryToken`，不再依赖会随插入位移的行 uid）；规划租约补上会话存活判定并沿用 transcript 布局回退（`hasConversationTranscriptLayout`），规划关闭 / 外部 API 执行或规划租约退役时标记会带 kill 指令；`story_app_append_turn` 与超出已服务楼层的 `story_app_edit_turn_summary` 会退役写手租约；各 Agent 定义同步租约流程（导演 Reuse/Replace 标记与条件 kill、写手唤醒后先 `story_get_state{pullTurnContext}`、规划唤醒后先 `pullAnalyzerJob`，并把分析子体的规划契约条目移除）。
   - **角色库与更新流程（`CharacterCardLibrary.tsx` / `card-library.ts` / `storage.ts` / `install-plugin.mjs`）**：
     - 按名称/标签搜索；当前激活卡符合筛选时排到第一页首位；收藏单独落盘到 `card-favorites.json`。20 张/页，顶部和底部均可翻页或跳页；移除末页的最后一张后回到有效页。
@@ -30,7 +31,7 @@
   - **v0.8.9 及前期核心底座**：
     - 敏感词台湾注音过滤（`bopomofo-filter.ts`，默认关闭）与前置校准语料注入（`prompt-padding.ts`，默认关闭）；
     - 双向 IM 桥接（PR #17，默认关闭零写盘）；玩家人设管理（`user-personas.ts`）；每轮 `turnId` 交接与 `PreToolUse` 精确匹配；QuickJS WASM EJS 沙箱（零宿主 RCE）；MCP 工具总数 7 个，侧栏动作经 `story_app_call`（工具名含前缀 ≤ 64 字符）；JS-Slash-Runner / MVU / 作用域变量热同步 / 全局+预设+角色三层正则全兼容。
-- **验证状态**：`tests/writer-lease.test.ts` 共 26 用例（租约复用/退役/作用域变更/回滚/增量闸门/分析子体一次性 + 内嵌世界书增量、脚本提示一次性交付、Author's Note 按变化重发、卡/世界书/预设内容指纹退役、导演模式 `turnCount` 同步/不虚增/回滚回落、规划租约复用/计数/轮数退役、点名召回纪要行进复用写手增量且只发一次、增量同缓冲扫描、TableDB 常驻条目更新补发、促成词条去重、关闭规划时带 kill 指令、脚本追加楼层退役写手），`npm run typecheck` 通过，`npm test`（**43 套件 / 392 用例通过**）。另用临时调试脚本对真实数据副本跑了 16 轮 + RUBY 手动触发的提示词覆盖矩阵（转储在 `.debug-prompts/`，已 gitignore）。
+- **验证状态**：`tests/writer-lease.test.ts` 共 27 用例（租约复用/退役/作用域变更/回滚/增量闸门/分析子体一次性 + 内嵌世界书增量、脚本提示一次性交付、Author's Note 按变化重发、卡/世界书/预设内容指纹退役、导演模式 `turnCount` 同步/不虚增/回滚回落、规划租约复用/计数/轮数退役、点名召回纪要行进复用写手增量且只发一次、增量同缓冲扫描、TableDB 常驻条目更新补发、促成词条去重、关闭规划时带 kill 指令、脚本追加楼层退役写手、复用规划任务提示词分片拉取），`npm run typecheck` 通过，`npm test`（**43 套件 / 393 用例通过**）。另用临时调试脚本对真实数据副本跑了 16 轮 + RUBY 手动触发的提示词覆盖矩阵（转储在 `.debug-prompts/`，已 gitignore）。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定不随宿主覆盖。

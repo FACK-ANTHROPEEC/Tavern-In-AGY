@@ -42,6 +42,7 @@ import {
 } from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
 import { buildTurnDelta } from './turn-delta.js';
+import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
@@ -1014,15 +1015,29 @@ server.registerTool(
   },
 );
 
+/** UTF-8 byte budget per chunk when a task prompt must be split across tool results. */
+const JOB_PROMPT_PART_BYTES = 20000;
+
+/** Appends the part marker a woken planner/analyzer follows to fetch the remaining parts. */
+function formatJobPartText(chunk: string, part: number, total: number): string {
+  if (total <= 1) return chunk;
+  const footer =
+    part < total
+      ? `[Task instructions · Part ${part}/${total} — more parts follow. Fetch the next part now with story_get_state {"pullAnalyzerJob": true, "jobPart": ${part + 1}}; act on the task only after the final part.]`
+      : `[Task instructions · Part ${part}/${total} — final part. The complete task instructions are now in your context; proceed.]`;
+  return `${chunk}\n\n---\n${footer}`;
+}
+
 server.registerTool(
   'story_get_state',
   {
     title: 'Get Live RP State & MVU stat_data',
     description:
-      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside `story-analyzer` to pull a queued background job, or `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning, or `pullTurnContext: true` inside a REUSED `story-writer` to fetch this turn\'s delta (user input, plot guidance, script-injected prompts, newly triggered world info including the card\'s embedded book, promoted lore, recalled chronicle rows, the Author\'s Note and memory contract when they changed, live state and the current turnId).',
+      'Read the active character card summary, current live RP state, MVU `stat_data`, and active preset name. Pass `pullAnalyzerJob: true` inside a woken plot planner / analyzer to pull this turn\'s queued job; a job whose task prompt is longer than one tool result is split into parts — the reply ends with `[Task instructions · Part 1/N …]` and the remaining parts are fetched with `{"pullAnalyzerJob": true, "jobPart": 2}`, 3, …, until the final part. Pass `runPlotPlan: true` inside `story-director` to run QRF pre-generation plot planning, or `pullTurnContext: true` inside a REUSED `story-writer` to fetch this turn\'s delta (user input, plot guidance, script-injected prompts, newly triggered world info including the card\'s embedded book, promoted lore, recalled chronicle rows, the Author\'s Note and memory contract when they changed, live state and the current turnId).',
     inputSchema: {
       conversationId: z.string().optional(),
       pullAnalyzerJob: z.boolean().optional(),
+      jobPart: z.number().int().min(1).optional().describe('1-based part of a chunked task prompt (see [Task instructions · Part k/N]); omit or 1 to pull a new job'),
       runPlotPlan: z.boolean().optional(),
       pullTurnContext: z.boolean().optional(),
     },
@@ -1070,6 +1085,43 @@ server.registerTool(
       };
     }
     if (args.pullAnalyzerJob) {
+      const requestedPart = typeof args.jobPart === 'number' && Number.isFinite(args.jobPart)
+        ? Math.max(1, Math.floor(args.jobPart))
+        : 1;
+      if (requestedPart > 1) {
+        // Continuation of a chunked task prompt: serve the next part of the active job.
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        const parts = shared.activeAnalyzerJobParts ?? [];
+        const active = shared.activeAnalyzerJob;
+        const budget = getBackgroundDispatchBudget(storage);
+        if (!active || parts.length === 0 || requestedPart > parts.length) {
+          const text = active && parts.length > 0
+            ? `No part ${requestedPart} for the current task (it has ${parts.length} part(s)).`
+            : 'No chunked task is in progress. Call story_get_state with {"pullAnalyzerJob": true} (no jobPart) to pull a job.';
+          return {
+            content: [{ type: 'text', text }],
+            structuredContent: {
+              analyzerJob: null,
+              jobPart: requestedPart,
+              jobParts: parts.length,
+              dispatchBudget: budget,
+            },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: formatJobPartText(parts[requestedPart - 1], requestedPart, parts.length) }],
+          structuredContent: {
+            analyzerJob: {
+              jobId: active.jobId,
+              taskKey: active.taskKey,
+              displayName: active.displayName,
+            },
+            jobPart: requestedPart,
+            jobParts: parts.length,
+            dispatchBudget: budget,
+          },
+        };
+      }
       const popped = popAndBuildNextSubagentJob(storage);
       if (!popped) {
         // Read the budget after the pop: every other "nothing to hand out" path drains the queue,
@@ -1088,8 +1140,14 @@ server.registerTool(
           },
         };
       }
+      // A reused planner's task prompt can run past one tool result (the host spills oversized tool
+      // outputs): split it like a SessionStart injection and serve the parts one call at a time.
+      const parts = splitIntoInjectChunks(popped.systemMessage, JOB_PROMPT_PART_BYTES);
+      const jobSession = storage.getSession(DEFAULT_SESSION_ID);
+      jobSession.activeAnalyzerJobParts = parts.length > 1 ? parts : undefined;
+      storage.saveSession(jobSession);
       return {
-        content: [{ type: 'text', text: popped.systemMessage }],
+        content: [{ type: 'text', text: formatJobPartText(parts[0] ?? popped.systemMessage, 1, parts.length) }],
         structuredContent: {
           analyzerJob: {
             jobId: popped.job.jobId,
@@ -1097,6 +1155,8 @@ server.registerTool(
             displayName: popped.job.displayName,
             remainingAfterPop: popped.remainingAfterPop,
           },
+          jobPart: 1,
+          jobParts: parts.length,
           dispatchBudget: getBackgroundDispatchBudget(storage),
         },
       };
@@ -1150,6 +1210,12 @@ server.registerTool(
     if (args.analysisCommit) {
       const committed = commitSubagentAnalysisResult(storage, args.analysisCommit);
       const isPlotCommit = committed.jobKind === 'plot_plan';
+      // The job is over: drop any chunked task parts kept for jobPart continuations.
+      const afterCommit = storage.getSession(DEFAULT_SESSION_ID);
+      if (afterCommit.activeAnalyzerJobParts) {
+        afterCommit.activeAnalyzerJobParts = undefined;
+        storage.saveSession(afterCommit);
+      }
       // Lease bookkeeping for the plot planner: a committed plan is one served turn, exactly like a
       // committed floor is for the writer. Without this bump the planner's turn threshold never fires.
       if (isPlotCommit && committed.ok) {

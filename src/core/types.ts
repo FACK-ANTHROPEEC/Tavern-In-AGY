@@ -383,6 +383,8 @@ export interface SessionRuntime {
   pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
   /** Currently popped job being executed by an active story-analyzer subagent */
   activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  /** Parts of the active job's task prompt when it exceeds one tool result (served one at a time via jobPart). */
+  activeAnalyzerJobParts?: string[];
   /** Background jobs dispatched through the queue since the current turn's post-commit phase began (code-enforced cap) */
   analyzerDispatchCount?: number;
   /** Pre-generation QRF plot plan staged for the upcoming story-writer SessionStart */

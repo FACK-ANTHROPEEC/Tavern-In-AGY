@@ -35,7 +35,7 @@ You never:
    - `ToolName`: `"story_get_state"`
    - `Arguments`: `{"pullAnalyzerJob": true}`
 
-   It returns this turn's task instructions and `jobId`; use only the `jobId` it returns. If it reports no pending job, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop.
+   It returns this turn's task instructions and `jobId`; use only the `jobId` it returns. If the reply ends with `[Task instructions · Part 1/N …]` and more parts follow, fetch each next part first — `story_get_state` with `{"pullAnalyzerJob": true, "jobPart": 2}`, then 3, … — and read the final part before planning. If it reports no pending job, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop.
 
    If the contract and `jobId` are not in your context at all, reply `✓ 当前无待处理规划任务 [PLOT_READY]` and stop; do not pull another kind of job. Done when you hold the task instructions and the `jobId`.
 

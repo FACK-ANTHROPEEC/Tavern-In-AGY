@@ -196,6 +196,7 @@ export function clearPendingAnalyzerQueue(storage: TavernStorage): number {
   const removed = (shared.pendingAnalyzerQueue ?? []).length + (shared.activeAnalyzerJob ? 1 : 0);
   shared.pendingAnalyzerQueue = undefined;
   shared.activeAnalyzerJob = undefined;
+  shared.activeAnalyzerJobParts = undefined;
   shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
@@ -873,6 +874,7 @@ export function popAndBuildNextSubagentJob(
       storage.saveStoryAnalyzerState(prev.storyKey, prevState);
     }
     shared.activeAnalyzerJob = undefined;
+    shared.activeAnalyzerJobParts = undefined;
   }
 
   const storyLog = new StoryLogStore(storage.rootDir);
@@ -1292,6 +1294,7 @@ export async function runManualAnalyzerTasks(
   shared.pendingAnalyzerQueue = [...keptNonRuby, ...jobs];
   // Clear any prior uncommitted active job & stale RP writer input when starting a fresh manual batch
   shared.activeAnalyzerJob = undefined;
+  shared.activeAnalyzerJobParts = undefined;
   shared.analyzerDispatchCount = 0;
   shared.pendingDirectorInput = undefined;
   shared.pendingDirectorInputAt = undefined;
