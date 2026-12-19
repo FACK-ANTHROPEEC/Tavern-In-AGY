@@ -46,10 +46,10 @@ TavernInAGY/
 │   │   ├── im-bridge-sidecar.ts   # 可选 IM 通道子进程
 │   │   └── mcp-server.ts          # 6 个公开工具 + 1 个 App 网关；轻量面板载荷、分片导入、周目与状态同步
 │   └── ui/                        # 【侧边栏 MCP App】React + Vite 单文件（暖墨衬线书卷风）
-│       ├── App.tsx                # 7 个顶栏入口（正文 / 角色 / 玩家 / 预设 / 世界书 / 记忆 / 设置）
+│       ├── App.tsx                # 7 个顶栏入口（正文 / 角色 / 玩家 / 预设 / 世界书 / 记忆 / 设置）；「记忆」与「状态与设置」页内均为顶部横行子 TAB 分组
 │       ├── CharacterCardLibrary.tsx # 角色库：20 张分页、搜索、激活置顶、收藏及缩略图
 │       ├── UserPersonas.tsx       # 多玩家人设面板
-│       ├── TableDatabaseSettings.tsx / PeriodicAnalyzerSettings.tsx # 表格记忆、QRF 与周期分析设置
+│       ├── TableDatabaseSettings.tsx / PeriodicAnalyzerSettings.tsx # 记忆→结构化数据库栏：表库、剧情导演与并入的周期档案分析（RUBY v3）
 │       ├── app-rpc.ts             # App 专用动作统一经 story_app_call 调用
 │       ├── png-unpack.ts          # 浏览器端 PNG V2/V3 本地解包（tEXt/iTXt）与 160px Canvas 缩略图压缩
 │       ├── FloorRenderer.tsx      # 通用三路楼层渲染器（正则优先 → 未知自定义 XML 标签折叠 → 记忆摘要折叠/隐藏 → iframe 沙箱隔离）
@@ -143,7 +143,7 @@ TavernInAGY/
 
 ### 2.5 分层记忆、周期分析与可选 IM（v0.9.0 起）
 - **TableDB**：`table-db-*.ts` 与 `table-db-runner.ts` 提供模板、结构化表行、自动/手动填表、行锁和回滚快照。模板可设为新存档默认；要把模板应用至有数据的当前存档，必须显式选择并二次确认清空范围。
-- **RUBY / QRF**：RUBY 在达到周期条件或用户手动触发时整理档案，QRF 在正文前根据当前剧情与记忆生成规划。配置在「设置」与「记忆」面板，支持子体和外部 OpenAI-compatible API 的执行路径，默认关闭，不应在未启用时对剧情注入或发请求。
+- **RUBY 周期分析 / 剧情导演**：周期档案分析（兼容角色卡内嵌的 RUBY v3 配置）是结构化数据库的上层动态档案，配置位于「记忆 → 结构化数据库」栏内（与表库同屏）；剧情导演（阶段目标生成器，原 QRF）配置位于「记忆 → 剧情导演（阶段目标）」。两者共用共享后台执行器（子智能体或外部 OpenAI-compatible API），默认关闭，不应在未启用时对剧情注入或发请求。「状态与设置」页的其余设置按功能分为 5 个顶部横行子 TAB：状态总览（MVU 前端宿主、脚本异常、变量树、基础状态栏）/ 外观与阅读（外观与页面尺寸、作者注释、渲染与世界书）/ 文本处理（敏感词注音过滤、前置校准语料）/ 运行与存档（运行架构、多周目存档管理）/ 外部连接（卡片脚本外部模型 API 转发开关、双向 IM 通道）。
 - **双向 IM**：`im-bridge-sidecar.ts` 与 `plugin/sidecars/im-bridge/sidecar.json` 管理 Telegram、飞书、Discord、Matrix 的收发；通道默认关闭。启用前绑定目标，凭据由用户配置并独立保存在插件数据目录，不能回填到公开样本或普通 bootstrap 载荷。
 
 ---

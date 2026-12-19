@@ -38,6 +38,8 @@ interface TableDatabaseSettingsProps {
   onImportTemplate: (payload: Record<string, unknown>) => Promise<boolean>;
   onExportTemplate: (includeDataRows: boolean) => Promise<string | null>;
   onRefresh: () => Promise<void>;
+  /** Merged 「周期档案分析」 card rendered between the database overview and the sheet editor. */
+  afterOverview?: React.ReactNode;
 }
 
 function fmtTime(ts?: number): string {
@@ -58,6 +60,7 @@ export function TableDatabaseSettings({
   onImportTemplate,
   onExportTemplate,
   onRefresh,
+  afterOverview,
 }: TableDatabaseSettingsProps) {
   const dbCfg = resolveTableDatabaseConfig(status?.config);
   const plotCfg = resolvePlotPlannerConfig(status?.plotPlanner);
@@ -223,7 +226,7 @@ export function TableDatabaseSettings({
 
           {externalIncomplete && (
             <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-              ⚠ 共享执行器已设为外部副模型 API，但尚未在「状态与设置 → 后台周期档案分析」填写完整 API 地址/模型名（运行期将安全降级跳过）。
+              ⚠ 共享执行器已设为外部副模型 API，但尚未在本页「周期档案分析」填写完整 API 地址/模型名（运行期将安全降级跳过）。
             </div>
           )}
         </div>
@@ -517,7 +520,7 @@ export function TableDatabaseSettings({
 
         {status?.directorMode === false && status?.sharedExecutor === 'subagent' && dbCfg.enabled && (
           <div className="muted" style={{ marginTop: 6, color: '#b45309', fontSize: 12 }}>
-            ⚠ 当前为非导演模式且执行器为子智能体：自动填表需开启「单窗口导演模式」或在「状态与设置」切换为外部副模型 API（仍支持下方手动触发）。
+            ⚠ 当前为非导演模式且执行器为子智能体：自动填表需开启「单窗口导演模式」，或在下方「周期档案分析」切换为外部副模型 API（仍支持下方手动触发）。
           </div>
         )}
 
@@ -865,6 +868,8 @@ export function TableDatabaseSettings({
           </div>
         </dialog>
       )}
+
+      {afterOverview}
 
       {/* Multi-sheet tabs & interactive table editor */}
       {sheets.length > 0 && activeSheet && (

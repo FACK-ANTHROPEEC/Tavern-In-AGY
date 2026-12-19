@@ -1,0 +1,77 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+const root = path.resolve(__dirname, '..');
+const appSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'App.tsx'), 'utf8');
+const tableDbSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'TableDatabaseSettings.tsx'), 'utf8');
+
+describe('settings layout: analyzer merged into 记忆 → 结构化数据库', () => {
+  it('renders PeriodicAnalyzerSettings only from the table_db branch of the memory tab', () => {
+    // One JSX usage in the whole file: the node defined inside the memory tab IIFE.
+    const usages = appSrc.match(/<PeriodicAnalyzerSettings\b/g) ?? [];
+    expect(usages).toHaveLength(1);
+    const defIdx = appSrc.indexOf('<PeriodicAnalyzerSettings');
+    const memoryTabIdx = appSrc.indexOf("tab === 'memory' && (() => {");
+    const stateTabIdx = appSrc.indexOf("tab === 'state' && (");
+    expect(memoryTabIdx).toBeGreaterThan(-1);
+    expect(defIdx).toBeGreaterThan(memoryTabIdx);
+    expect(defIdx).toBeLessThan(stateTabIdx);
+    // Handed to TableDatabaseSettings only for the table_db sub-tab, via the afterOverview slot.
+    expect(appSrc).toContain("afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}");
+  });
+
+  it('TableDatabaseSettings renders the merged card between the overview and the sheet editor', () => {
+    const afterIdx = tableDbSrc.indexOf('{afterOverview}');
+    expect(afterIdx).toBeGreaterThan(-1);
+    expect(afterIdx).toBeLessThan(tableDbSrc.indexOf('Multi-sheet tabs & interactive table editor'));
+  });
+
+  it('fetches both table DB and analyzer status when the table_db tab is opened', () => {
+    const tableDbBtnIdx = appSrc.indexOf("setMemorySubTab('table_db')");
+    expect(tableDbBtnIdx).toBeGreaterThan(-1);
+    const after = appSrc.slice(tableDbBtnIdx, tableDbBtnIdx + 1400);
+    expect(after).toContain("story_app_get_table_db_status");
+    expect(after).toContain('analyzerStatus');
+  });
+});
+
+describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
+  it('defines the five functional groups and switches on stateSubTab', () => {
+    expect(appSrc).toContain(
+      "const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview')",
+    );
+    const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
+    for (const group of ['overview', 'appearance', 'text', 'runtime', 'connect']) {
+      expect(stateTabSrc).toContain(`setStateSubTab('${group}')`);
+      expect(stateTabSrc).toContain(`stateSubTab === '${group}' && (`);
+    }
+    for (const label of ['📊 状态总览', '🎨 外观与阅读', '🧹 文本处理', '🧠 运行与存档', '🔌 外部连接']) {
+      expect(stateTabSrc).toContain(label);
+    }
+  });
+
+  it('keeps each remaining settings card inside exactly one group', () => {
+    const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
+    const groupBlocks: Record<string, string> = {};
+    const markers = ['overview', 'text', 'connect', 'appearance', 'runtime'];
+    const starts = markers.map((g) => stateTabSrc.indexOf(`stateSubTab === '${g}' && (`));
+    for (let i = 0; i < markers.length; i++) {
+      const start = starts[i];
+      const end = i + 1 < starts.length ? starts[i + 1] : stateTabSrc.length;
+      expect(start).toBeGreaterThan(-1);
+      groupBlocks[markers[i]] = stateTabSrc.slice(start, end);
+    }
+    expect(groupBlocks.overview).toContain('<TavernFrontendHost');
+    expect(groupBlocks.overview).toContain('基础状态栏');
+    expect(groupBlocks.text).toContain('<SensitiveFilterSettings');
+    expect(groupBlocks.text).toContain('<PromptPaddingSettings');
+    expect(groupBlocks.connect).toContain('<ImBridgeSettings');
+    expect(groupBlocks.connect).toContain('allowExternalApiProxy');
+    expect(groupBlocks.appearance).toContain('外观与页面尺寸');
+    expect(groupBlocks.appearance).toContain("Author&apos;s Note");
+    expect(groupBlocks.appearance).toContain('剧情渲染与世界书设置');
+    expect(groupBlocks.runtime).toContain('运行架构（单窗口导演模式）');
+    expect(groupBlocks.runtime).toContain('多周目存档管理');
+  });
+});

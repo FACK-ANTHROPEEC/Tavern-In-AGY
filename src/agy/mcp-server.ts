@@ -4693,15 +4693,18 @@ registerAppAction(
 registerAppAction(
   'story_app_get_table_db_status',
   {
-    title: 'Get Structured Memory Database & QRF Plot Planner Status',
-    description: 'Read structured memory database tables, locks, snapshots, logs, and QRF plot planner configuration.',
+    title: 'Get Structured Memory Database, Story Director & Periodic Analyzer Status',
+    description: 'Read structured memory database tables, locks, snapshots, logs, story director configuration, and periodic analyzer status.',
     inputSchema: {},
     _meta: APP_ONLY_META,
   },
   async () => {
     return {
       content: [{ type: 'text', text: 'table db status loaded' }],
-      structuredContent: { tableDbStatus: getTableDatabaseStatusSnapshot(storage) },
+      structuredContent: {
+        tableDbStatus: getTableDatabaseStatusSnapshot(storage),
+        analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+      },
     };
   },
 );

@@ -176,7 +176,7 @@ export function PeriodicAnalyzerSettings({
   return (
     <div className="card-box">
       <div className="row">
-        <strong>周期档案分析（兼容 RUBY v3 配置）</strong>
+        <strong>📊 周期档案分析（兼容 RUBY v3 配置）</strong>
         <div className="row" style={{ gap: 6 }}>
           <button
             className="btn btn-xs"
@@ -196,6 +196,10 @@ export function PeriodicAnalyzerSettings({
             启用
           </label>
         </div>
+      </div>
+
+      <div className="muted" style={{ fontSize: 11, marginTop: 4 }}>
+        <strong>结构化数据库的上层动态档案</strong>：按角色卡内嵌的 RUBY v3 周期计划，由共享后台执行器在楼层落笔后生成 / 更新「当前周目动态档案」条目，并自动注入后续楼层的写手上下文；底层数据源（表库 / 小总结）与上方「结构化记忆数据库」共用。
       </div>
 
       <div className="muted" style={{ fontSize: 12, marginTop: 4 }}>

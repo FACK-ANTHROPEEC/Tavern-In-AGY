@@ -4,6 +4,9 @@
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，不反代 AGY，不抽取账号凭据）。
 - **当前阶段**：**v0.9.1** — `dev` / `main` 的代码基线为 `bb1e869`：角色库支持搜索、激活项置顶、收藏、20 张分页与跳页；保留 v0.9.0 的 TableDB / RUBY / QRF、双向 IM、纯净/加强双子智能体与多轮审计加固。
 - **最近完成**：
+  - **页面排版优化：周期档案分析并入「记忆 → 结构化数据库」，设置页改为顶部 TAB 分组（`src/ui/App.tsx` / `TableDatabaseSettings.tsx` / `PeriodicAnalyzerSettings.tsx` / `mcp-server.ts`）**：
+    - 原在「状态与设置」的 `<PeriodicAnalyzerSettings>`（周期档案分析，兼容 RUBY v3 配置）移入「记忆 → 结构化数据库」栏，经 `TableDatabaseSettings` 新增的 `afterOverview` 插槽渲染在主数据库卡片与表格编辑卡片之间，与表库同屏、共用共享执行器与状态刷新；`story_app_get_table_db_status` 同步返回 `analyzerStatus`，切到该栏即刷新；「结构化数据库」标签的 `●` 同时反映表库或周期分析已启用。相关提示文案（`external-api-proxy.ts`、TableDatabaseSettings 两处指引、`App.tsx` 前端加载失败提示）改为新位置。
+    - 「状态与设置」页其余设置按功能分为 5 个顶部横行子 TAB（`stateSubTab`，与「记忆」页同款按钮行）：📊 状态总览（MVU 前端宿主、脚本异常、MVU 变量树、基础状态栏）/ 🎨 外观与阅读（外观与页面尺寸、作者注释、剧情渲染与世界书设置）/ 🧹 文本处理（敏感词注音过滤、前置校准语料注入，启用时带 `●`）/ 🧠 运行与存档（多周目存档管理、运行架构）/ 🔌 外部连接（卡片脚本外部模型 API 转发开关、双向 IM 通道，IM 启用时带 `●`）。新增 `tests/settings-layout.test.ts`（5 例）锁定分组归属与合并位置。
   - **提示词去身份句精简与规范化（`src/core/prompt-assembler.ts` / `plot-planner.ts` / `table-db-engine.ts` / `analyzer-engine.ts`）**：删去与 Agent 定义重复的「你是谁」身份句——写手交付块第 1 条不再以「当前处于纯净互动小说创作模式」开头，TableDB 不再自称「结构化剧情记忆数据库整理助手」，规划不再自称「前置剧情规划导演（QRF Plot Planner）」；移除 `[Story Panel Delivery]` 标签，四段规则块统一为 `[System Rule]` 置顶 + 一行置顶文案 + 编号列表项（子项 `-`），角色设定统一交给 `plugin/agents/*.md`。导演定义新增 Progress notes（主窗口的等待提示用「表情 + 可爱尾音」且不出现 id / 工具名 / 标签），并由每轮的调度标记附带同一条规则（`PROGRESS_NOTE_HINT`），这样在定义安装之前就已打开的窗口也立即生效。
   - **子智能体租约：写手与规划跨轮复用，分析子体仍用完即毁（`src/core/writer-lease.ts` / `src/agy/turn-delta.ts` / `hook-pre-invocation.ts` / `hook-session-start.ts` / `hook-pre-tool-use.ts` / `mcp-server.ts` / `App.tsx`）**：
     - 写手子智能体不再每轮销毁重建：启动时在共享 `default` 会话登记租约（子体会话 id、已服务轮数、上下文占用、故事键、上下文签名、已服务楼层滚动哈希），导演下一轮用 `send_message` 唤醒同一个写手。
@@ -35,7 +38,7 @@
   - **v0.8.9 及前期核心底座**：
     - 敏感词台湾注音过滤（`bopomofo-filter.ts`，默认关闭）与前置校准语料注入（`prompt-padding.ts`，默认关闭）；
     - 双向 IM 桥接（PR #17，默认关闭零写盘）；玩家人设管理（`user-personas.ts`）；每轮 `turnId` 交接与 `PreToolUse` 精确匹配；QuickJS WASM EJS 沙箱（零宿主 RCE）；MCP 工具总数 7 个，侧栏动作经 `story_app_call`（工具名含前缀 ≤ 64 字符）；JS-Slash-Runner / MVU / 作用域变量热同步 / 全局+预设+角色三层正则全兼容。
-- **验证状态**：`tests/writer-lease.test.ts` 共 31 用例、`tests/director-cycle.test.ts` 共 15 用例（导演输出解析 / 楼层周期调度 / 自适应间隔夹取 / 同楼不重跑 / 回滚顺移 / 账本渲染 / minSpacing 提升与警告 / 停滞判定与时钟重置 / 停滞原样重复与缺省拒绝、改写放行 / 停滞时任务提示含【停滞告警】与契约、提交端到端拒绝后改写通过 / 端到端：导演运行 → 写手收到账本与指令 → 写手回执 → 下轮导演读到回执），`npm run typecheck` 通过，`npm test`（**44 套件 / 412 用例通过**）。另用临时调试脚本对真实数据副本跑了 16 轮 + RUBY 手动触发的提示词覆盖矩阵（转储在 `.debug-prompts/`，已 gitignore）。
+- **验证状态**：`tests/writer-lease.test.ts` 共 31 用例、`tests/director-cycle.test.ts` 共 15 用例（导演输出解析 / 楼层周期调度 / 自适应间隔夹取 / 同楼不重跑 / 回滚顺移 / 账本渲染 / minSpacing 提升与警告 / 停滞判定与时钟重置 / 停滞原样重复与缺省拒绝、改写放行 / 停滞时任务提示含【停滞告警】与契约、提交端到端拒绝后改写通过 / 端到端：导演运行 → 写手收到账本与指令 → 写手回执 → 下轮导演读到回执）、`tests/settings-layout.test.ts` 共 5 用例（周期分析仅从记忆 table_db 分支渲染并经 `afterOverview` 插槽合并 / 切换该栏同时刷新表库与分析状态 / 设置页 5 个顶部子 TAB 及归属），`npm run typecheck` 通过，`npm run build` 通过，`npm test`（**45 套件 / 417 用例通过**）。另用临时调试脚本对真实数据副本跑了 16 轮 + RUBY 手动触发的提示词覆盖矩阵（转储在 `.debug-prompts/`，已 gitignore）。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定不随宿主覆盖。

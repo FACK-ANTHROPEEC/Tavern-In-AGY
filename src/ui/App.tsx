@@ -357,6 +357,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -1681,7 +1682,7 @@ export function AppView() {
         setCardFrontend({ signature: enabledHelperSig, payload });
       })
       .catch(() => {
-        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置」重新加载。');
+        if (!cancelled) setStatusMsg('前端资源加载失败，请在「状态与设置 → 状态总览」重新加载。');
       });
     return () => {
       cancelled = true;
@@ -3627,6 +3628,156 @@ export function AppView() {
               setStatusMsg(msg || (res?.isError ? '配置保存失败' : '记忆库/规划配置已保存'));
             };
 
+            // 周期档案分析（上层动态档案）并入「结构化数据库」栏，与底层表库共用同一套状态/执行器。
+            const analyzerSettingsNode = (
+              <PeriodicAnalyzerSettings
+                status={data.analyzerStatus}
+                onSaveConfig={async (payload) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
+                }}
+                onRunTasks={async (params) => {
+                  if (pendingSend) {
+                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
+                    return;
+                  }
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_run_analyzer',
+                    params as Record<string, unknown>,
+                    { timeout: 185_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | {
+                        result?: {
+                          ok?: boolean;
+                          mode?: string;
+                          summary?: string;
+                          triggerPlaceholder?: string;
+                        };
+                        analyzerStatus?: AnalyzerStatusSummary;
+                      }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
+                    try {
+                      await app.sendMessage({
+                        role: 'user',
+                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
+                      });
+                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
+                    } catch {
+                      setStatusMsg(
+                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
+                      );
+                    }
+                  } else {
+                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
+                  }
+                }}
+                onRollback={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
+                }}
+                onFetchModels={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return [];
+                  const res = await callAppTool(
+                    app,
+                    'story_app_fetch_analyzer_models',
+                    params as Record<string, unknown>,
+                    { timeout: 35_000 },
+                  );
+                  const sc = res?.structuredContent as
+                    | { ok?: boolean; models?: string[]; error?: string }
+                    | undefined;
+                  setStatusMsg(
+                    sc?.ok
+                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
+                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
+                  );
+                  return sc?.models ?? [];
+                }}
+                onUpdateEntry={async (params) => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(
+                    app,
+                    'story_app_update_analyzer_entry',
+                    params as Record<string, unknown>,
+                  );
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
+                }}
+                onRefresh={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
+                  const sc = res?.structuredContent as
+                    | { analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.analyzerStatus) {
+                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
+                  }
+                }}
+                onEnableTableDb={async () => {
+                  const app = appRef.current;
+                  if (!app) return;
+                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
+                    tableDatabase: { enabled: true },
+                  });
+                  const sc = res?.structuredContent as
+                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                    | undefined;
+                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                    setData((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                          }
+                        : prev,
+                    );
+                  }
+                  setStatusMsg('已一键开启结构化记忆数据库');
+                }}
+              />
+            );
+
             return (
               <>
                 <div className="card-box" style={{ padding: '8px 10px' }}>
@@ -3644,15 +3795,25 @@ export function AppView() {
                         const app = appRef.current;
                         if (app) {
                           void callAppTool(app, 'story_app_get_table_db_status', {}).then((res) => {
-                            const sc = res?.structuredContent as { tableDbStatus?: TableDatabaseStatusSummary } | undefined;
-                            if (sc?.tableDbStatus) {
-                              setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
+                            const sc = res?.structuredContent as
+                              | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
+                              | undefined;
+                            if (sc?.tableDbStatus || sc?.analyzerStatus) {
+                              setData((prev) =>
+                                prev
+                                  ? {
+                                      ...prev,
+                                      ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
+                                      ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
+                                    }
+                                  : prev,
+                              );
                             }
                           });
                         }
                       }}
                     >
-                      🗄️ 结构化数据库{tableDbEnabled ? ' ●' : ''}
+                      🗄️ 结构化数据库{tableDbEnabled || data.analyzerStatus?.config?.enabled ? ' ●' : ''}
                     </button>
                     <button
                       className={`btn btn-xs ${memorySubTab === 'plot_planner' ? 'btn-primary' : ''}`}
@@ -3765,6 +3926,7 @@ export function AppView() {
                         setData((prev) => (prev ? { ...prev, tableDbStatus: sc.tableDbStatus } : prev));
                       }
                     }}
+                    afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}
                   />
                 ) : (
               <>
@@ -4035,6 +4197,43 @@ export function AppView() {
 
           {tab === 'state' && (
             <>
+              <div className="card-box" style={{ padding: '8px 10px' }}>
+                <div className="row-actions" style={{ gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'overview' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('overview')}
+                  >
+                    📊 状态总览
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'appearance' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('appearance')}
+                  >
+                    🎨 外观与阅读
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'text' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('text')}
+                  >
+                    🧹 文本处理{data.config.sensitiveWordFilter?.enabled || data.config.promptPadding?.enabled ? ' ●' : ''}
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'runtime' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('runtime')}
+                  >
+                    🧠 运行与存档
+                  </button>
+                  <button
+                    className={`btn btn-xs ${stateSubTab === 'connect' ? 'btn-primary' : ''}`}
+                    onClick={() => setStateSubTab('connect')}
+                  >
+                    🔌 外部连接{data.config.imBridge?.enabled ? ' ●' : ''}
+                  </button>
+                </div>
+              </div>
+
+              {stateSubTab === 'overview' && (
+                <>
               {needsFrontend && (
                 frontend ? (
                   <TavernFrontendHost
@@ -4123,166 +4322,11 @@ export function AppView() {
                   <div className="muted">摘要：{data.sessionState.summary}</div>
                 )}
               </div>
+                </>
+              )}
 
-              <label className="card-box proxy-setting">
-                <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
-                  disabled={pendingProxySetting !== null}
-                  onChange={async e => {
-                    const enabled = e.currentTarget.checked;
-                    setPendingProxySetting(enabled);
-                    try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
-                    finally { setPendingProxySetting(null); }
-                  }} />
-                允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
-              </label>
-
-              <PeriodicAnalyzerSettings
-                status={data.analyzerStatus}
-                onSaveConfig={async (payload) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_update_analyzer_config', payload);
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary; tableDbStatus?: TableDatabaseStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus || sc?.tableDbStatus) {
-                    setData((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
-                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
-                          }
-                        : prev,
-                    );
-                  }
-                  setStatusMsg(res?.isError ? '周期分析配置保存失败' : '周期分析配置已保存');
-                }}
-                onRunTasks={async (params) => {
-                  if (pendingSend) {
-                    setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
-                    return;
-                  }
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(
-                    app,
-                    'story_app_run_analyzer',
-                    params as Record<string, unknown>,
-                    { timeout: 185_000 },
-                  );
-                  const sc = res?.structuredContent as
-                    | {
-                        result?: {
-                          ok?: boolean;
-                          mode?: string;
-                          summary?: string;
-                          triggerPlaceholder?: string;
-                        };
-                        analyzerStatus?: AnalyzerStatusSummary;
-                      }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  if (sc?.result?.ok && sc.result.mode === 'subagent' && sc.result.triggerPlaceholder) {
-                    try {
-                      await app.sendMessage({
-                        role: 'user',
-                        content: [{ type: 'text', text: sc.result.triggerPlaceholder }],
-                      });
-                      setStatusMsg(sc.result.summary || '已触发子智能体后台档案分析');
-                    } catch {
-                      setStatusMsg(
-                        `${sc.result.summary || '已排队子智能体任务'}（请在主对话发送：${sc.result.triggerPlaceholder}）`,
-                      );
-                    }
-                  } else {
-                    setStatusMsg(sc?.result?.summary || (res?.isError ? '分析执行失败' : '分析执行完成'));
-                  }
-                }}
-                onRollback={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_rollback_analyzer', {});
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  setStatusMsg(res?.isError ? '回滚失败：无可用快照' : '已回滚上一版动态档案快照');
-                }}
-                onFetchModels={async (params) => {
-                  const app = appRef.current;
-                  if (!app) return [];
-                  const res = await callAppTool(
-                    app,
-                    'story_app_fetch_analyzer_models',
-                    params as Record<string, unknown>,
-                    { timeout: 35_000 },
-                  );
-                  const sc = res?.structuredContent as
-                    | { ok?: boolean; models?: string[]; error?: string }
-                    | undefined;
-                  setStatusMsg(
-                    sc?.ok
-                      ? `已拉取 ${sc.models?.length ?? 0} 个可用模型`
-                      : `拉取模型失败：${sc?.error || '请检查地址与密钥'}`,
-                  );
-                  return sc?.models ?? [];
-                }}
-                onUpdateEntry={async (params) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(
-                    app,
-                    'story_app_update_analyzer_entry',
-                    params as Record<string, unknown>,
-                  );
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                  setStatusMsg(params.deleteEntry ? '已删除动态档案条目' : '动态档案条目已更新');
-                }}
-                onRefresh={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_get_analyzer_status', {});
-                  const sc = res?.structuredContent as
-                    | { analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.analyzerStatus) {
-                    setData((prev) => (prev ? { ...prev, analyzerStatus: sc.analyzerStatus } : prev));
-                  }
-                }}
-                onEnableTableDb={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_update_table_db_config', {
-                    tableDatabase: { enabled: true },
-                  });
-                  const sc = res?.structuredContent as
-                    | { tableDbStatus?: TableDatabaseStatusSummary; analyzerStatus?: AnalyzerStatusSummary }
-                    | undefined;
-                  if (sc?.tableDbStatus || sc?.analyzerStatus) {
-                    setData((prev) =>
-                      prev
-                        ? {
-                            ...prev,
-                            ...(sc.tableDbStatus ? { tableDbStatus: sc.tableDbStatus } : {}),
-                            ...(sc.analyzerStatus ? { analyzerStatus: sc.analyzerStatus } : {}),
-                          }
-                        : prev,
-                    );
-                  }
-                  setStatusMsg('已一键开启结构化记忆数据库');
-                }}
-              />
-
+              {stateSubTab === 'text' && (
+                <>
               <SensitiveFilterSettings
                 config={data.config.sensitiveWordFilter}
                 onSave={async (patch, toast) => {
@@ -4325,6 +4369,22 @@ export function AppView() {
                   return sc ?? null;
                 }}
               />
+                </>
+              )}
+
+              {stateSubTab === 'connect' && (
+                <>
+              <label className="card-box proxy-setting">
+                <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
+                  disabled={pendingProxySetting !== null}
+                  onChange={async e => {
+                    const enabled = e.currentTarget.checked;
+                    setPendingProxySetting(enabled);
+                    try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
+                    finally { setPendingProxySetting(null); }
+                  }} />
+                允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）
+              </label>
 
               <ImBridgeSettings
                 config={data.config.imBridge}
@@ -4348,7 +4408,11 @@ export function AppView() {
                   setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
                 }}
               />
+                </>
+              )}
 
+              {stateSubTab === 'appearance' && (
+                <>
               <div className="card-box">
                 <div className="row">
                   <strong>外观与页面尺寸</strong>
@@ -4578,7 +4642,11 @@ export function AppView() {
                   />
                 </div>
               </div>
+                </>
+              )}
 
+              {stateSubTab === 'runtime' && (
+                <>
               {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                 <div className="card-box">
                   <div className="row">
@@ -4744,6 +4812,8 @@ export function AppView() {
                   </select>
                 </div>
               </div>
+                </>
+              )}
             </>
           )}
 
