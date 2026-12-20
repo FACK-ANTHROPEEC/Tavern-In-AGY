@@ -90,11 +90,21 @@ export function handlePreInvocation(
   const config = storage.getConfig();
 
   const lastUserInput = (payload.lastUserInput ?? '').trim();
-  if (!lastUserInput) {
-    return {};
-  }
-
   const convId = payload.conversationId || 'default';
+  if (!lastUserInput) {
+    // Allow leased subagents (writer / planner) through even when the live host delivers
+    // `send_message` out-of-band without populating `lastUserInput`.
+    const sharedPeek = storage.getSession('default');
+    const isLeasedSubagent =
+      config.enabled &&
+      config.directorMode &&
+      convId !== 'default' &&
+      (sharedPeek.writerLease?.conversationId === convId ||
+        sharedPeek.plannerLease?.conversationId === convId);
+    if (!isLeasedSubagent) {
+      return {};
+    }
+  }
 
   // `/rp` / `/rp off` per-conversation binding: activates RP ONLY for this conversation window
   // (even before a card is selected), leaving all other normal AGY chats 100% untouched.
@@ -182,20 +192,45 @@ export function handlePreInvocation(
   // as a tool result instead can exceed the host's inline tool-output limit, which spills the text
   // to a file the subagent has no tool to read. The `story_get_state` pulls stay as a fallback.
   const wakeMatch = /\[Tavern RP lease wake-up: ([0-9a-f-]{36})\]/.exec(lastUserInput);
-  if (config.directorMode && wakeMatch && wakeMatch[1] === shared.lastIssuedCommitId) {
+  const activeTurnId = shared.lastIssuedCommitId;
+  const hasStaleWakeMarker = Boolean(wakeMatch && wakeMatch[1] !== activeTurnId);
+  const isWakeForActiveTurn = Boolean(wakeMatch && wakeMatch[1] === activeTurnId);
+  // In the live host, `send_message` wake-ups may be delivered as an internal [Message] note
+  // instead of `lastUserInput`. Fall back to the active conversationId + turn binding so
+  // `plain_text_stop_hook` writers (which cannot call `story_get_state`) still receive their delta.
+  const isHostBoundLeasedWriter = Boolean(
+    !hasStaleWakeMarker &&
+      activeTurnId &&
+      shared.directorTurnState === 'dispatched' &&
+      shared.writerLease?.conversationId === convId &&
+      session.writerTurnBinding?.turnId === activeTurnId &&
+      shared.lastDeltaPullTurnId !== activeTurnId,
+  );
+  const isHostBoundLeasedPlanner = Boolean(
+    !hasStaleWakeMarker &&
+      activeTurnId &&
+      shared.directorTurnState === 'dispatched' &&
+      shared.plannerLease?.conversationId === convId &&
+      getFreshAnalyzerQueueInfo(storage).count > 0,
+  );
+  if (
+    config.directorMode &&
+    activeTurnId &&
+    (isWakeForActiveTurn || isHostBoundLeasedWriter || isHostBoundLeasedPlanner)
+  ) {
     const inject = (text: string): HookOutput => {
       const chunks = splitIntoInjectChunks(text, 20480);
       if (chunks.length === 0) return {};
       return { injectSteps: chunks.map((chunk) => ({ systemMessage: { systemMessage: chunk } })) };
     };
-    if (shared.plannerLease?.conversationId === convId) {
+    if (shared.plannerLease?.conversationId === convId && (isWakeForActiveTurn || isHostBoundLeasedPlanner)) {
       // Pops this turn's plot job (the director enqueued it at the front of the queue); once the
       // queue is empty — later model calls of the same turn — nothing is injected again.
       const rescued = popAndBuildNextSubagentJob(storage, { conversationId: convId });
       return rescued ? inject(rescued.systemMessage) : {};
     }
-    if (shared.writerLease?.conversationId === convId) {
-      if (shared.lastDeltaPullTurnId === wakeMatch[1]) return {};
+    if (shared.writerLease?.conversationId === convId && (isWakeForActiveTurn || isHostBoundLeasedWriter)) {
+      if (shared.lastDeltaPullTurnId === activeTurnId) return {};
       const delta = buildTurnDelta({
         storage,
         storyKey: resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default'),
@@ -205,6 +240,10 @@ export function handlePreInvocation(
       markTurnDeltaDelivered(storage, delta);
       return inject(delta.text);
     }
+  }
+
+  if (!lastUserInput) {
+    return {};
   }
 
   const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);

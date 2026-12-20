@@ -12,6 +12,8 @@ import { applyTableEditCommands, createStoryTableDatabaseState } from '../src/co
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
+import { handleStopHook } from '../src/agy/hook-stop.js';
+import { readLatestAssistantReplyFromTranscript } from '../src/agy/transcript-reader.js';
 import {
   computeLeaseSignature,
   computeServedFloorsHash,
@@ -1055,5 +1057,94 @@ describe('writer and planner leases across turns', () => {
     expect(thirdText).toContain('NEW_TURN_PROSE');
     expect(thirdText).not.toContain('初遇');
     expect(thirdText).not.toContain('LIGHTHOUSE_LORE_BODY');
+  });
+
+  it('delivers turn delta to a woken plain-text writer even when host omits wake-up marker from lastUserInput', async () => {
+    const first = markerOf('第一轮输入');
+    const t1 = turnIdOf(first);
+    bootWriter(t1);
+
+    // Commit turn 1 via Stop hook (plain_text_stop_hook mode)
+    const transcript1 = path.join(homeDir, '.gemini', 'antigravity', 'brain', writerConv, '.system_generated', 'logs', 'transcript.jsonl');
+    fs.writeFileSync(
+      transcript1,
+      [
+        JSON.stringify({ type: 'USER_INPUT', content: 'boot' }),
+        JSON.stringify({ type: 'PLANNER_RESPONSE', content: '第一轮正文内容' }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const stop1 = await handleStopHook(
+      { conversationId: writerConv, rootConversationId: mainWindow, transcriptPath: transcript1 },
+      storage,
+    );
+    expect(stop1.decision).toBe('continue');
+    // Second stop after receipt allows clean exit
+    fs.appendFileSync(
+      transcript1,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: '✦ 第 #1 楼已落笔至侧边栏' }) + '\n',
+      'utf8',
+    );
+    const stop1Done = await handleStopHook(
+      { conversationId: writerConv, rootConversationId: mainWindow, transcriptPath: transcript1, continuationActive: true },
+      storage,
+    );
+    expect(stop1Done).toEqual({});
+
+    // Turn 2: director reuses writerConv
+    const second = markerOf('第二轮神秘线索');
+    expect(second).toContain('[Story Director · Turn Router · Reuse]');
+    expect(second).toContain(`send_message(Recipient="${writerConv}"`);
+
+    // Host delivers send_message out-of-band so lastUserInput is empty (no wake-up marker)
+    const wake2 = handlePreInvocation(
+      { conversationId: writerConv, rootConversationId: mainWindow, lastUserInput: '', invocationNum: 2 },
+      storage,
+    );
+    const deltaText = (wake2.injectSteps ?? []).map((s) => s.systemMessage?.systemMessage ?? '').join('\n');
+    expect(deltaText).toContain('第二轮神秘线索');
+
+    // If turn 2 stops BEFORE the model writes any new reply, never commit turn 1's receipt line
+    fs.appendFileSync(
+      transcript1,
+      JSON.stringify({ type: 'USER_INPUT', content: 'wake' }) + '\n',
+      'utf8',
+    );
+    expect(readLatestAssistantReplyFromTranscript(transcript1)).toBeNull();
+    const emptyStop2 = await handleStopHook(
+      { conversationId: writerConv, rootConversationId: mainWindow, transcriptPath: transcript1 },
+      storage,
+    );
+    expect(emptyStop2).toEqual({});
+    expect(new StoryLogStore(dataDir).readTurns('hero')).toHaveLength(1);
+
+    // Once turn 2 produces real prose, Stop hook commits floor #2 cleanly
+    fs.appendFileSync(
+      transcript1,
+      JSON.stringify({ type: 'PLANNER_RESPONSE', content: '第二轮正文内容' }) + '\n',
+      'utf8',
+    );
+    const stop2 = await handleStopHook(
+      { conversationId: writerConv, rootConversationId: mainWindow, transcriptPath: transcript1 },
+      storage,
+    );
+    expect(stop2.decision).toBe('continue');
+    const turns = new StoryLogStore(dataDir).readTurns('hero');
+    expect(turns).toHaveLength(2);
+    expect(turns[1].narrative).toBe('第二轮正文内容');
+  });
+
+  it('retires writer immediately after 1 turn when writerLeaseMaxTurns is set to 1 (reuse off)', () => {
+    storage.saveConfig({ ...storage.getConfig(), writerLeaseMaxTurns: 1 });
+    const first = markerOf('单轮一建第一句');
+    bootWriter(turnIdOf(first), 'writer-once-1');
+    const shared = storage.getSession('default');
+    shared.writerLease!.turnsServed = 1;
+    storage.saveSession(shared);
+
+    const second = markerOf('单轮一建第二句');
+    expect(second).toContain('[Story Director · Turn Router · Replace]');
+    expect(second).toContain('manage_subagents(Action="kill", ConversationIds=["writer-once-1"])');
+    expect(second).toContain('invoke_subagent(TypeName="story-writer"');
   });
 });

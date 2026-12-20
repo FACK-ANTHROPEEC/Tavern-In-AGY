@@ -197,6 +197,10 @@ export function readLatestAssistantReplyFromTranscript(
       } catch {
         continue;
       }
+      if (obj.type === 'USER_INPUT' || obj.source === 'USER_EXPLICIT') {
+        // Never cross the current turn boundary back into an earlier reused turn's reply.
+        break;
+      }
       const isPlanner = obj.type === 'PLANNER_RESPONSE' || obj.source === 'MODEL';
       if (!isPlanner) continue;
       if (Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) continue;
@@ -211,6 +215,8 @@ export function readLatestAssistantReplyFromTranscript(
               : '';
       const content = rawContent.trim();
       if (!content) continue;
+      // Never mistake a previous reused turn's Stop-hook receipt line for a fresh story narrative.
+      if (/^✦\s*第\s*#\d+\s*楼已落笔至侧边栏/.test(content)) continue;
 
       const thinking =
         typeof obj.thinking === 'string' && obj.thinking.trim().length > 0

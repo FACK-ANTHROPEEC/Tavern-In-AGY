@@ -3125,6 +3125,22 @@ export function AppView() {
                 </select>
                 <button
                   className="btn composer-tool-btn"
+                  disabled={Boolean(pendingSend) || enhancedConfirmBusy || subagentSwitching}
+                  onClick={() => {
+                    const currentMax = data.config.writerLeaseMaxTurns ?? 8;
+                    const nextMax = currentMax === 1 ? 8 : 1;
+                    void callTool('story_app_update_config', { writerLeaseMaxTurns: nextMax });
+                  }}
+                  title={
+                    (data.config.writerLeaseMaxTurns ?? 8) === 1
+                      ? '当前已关闭写手复用（每轮新建干净写手）。点击开启跨轮复用（默认 8 轮，可在 设置 → 运行与存档 调整上限）'
+                      : `当前已开启写手跨轮复用（上限 ${(data.config.writerLeaseMaxTurns ?? 8) === 0 ? '不限' : `${data.config.writerLeaseMaxTurns ?? 8} 轮`}）。点击关闭并切回每轮新建`
+                  }
+                >
+                  {(data.config.writerLeaseMaxTurns ?? 8) === 1 ? '复用：关' : '复用：开'}
+                </button>
+                <button
+                  className="btn composer-tool-btn"
                   onClick={() =>
                     callTool('story_app_update_config', {
                       enableRegexBeautify: !enableRegexBeautify,
@@ -4913,6 +4929,7 @@ export function AppView() {
                       void callTool('story_app_update_config', { writerLeaseMaxTurns: Number(e.target.value) });
                     }}
                   >
+                    <option value="1">关闭复用（每轮新建）</option>
                     <option value="2">2 轮</option>
                     <option value="4">4 轮</option>
                     <option value="8">8 轮（默认）</option>
