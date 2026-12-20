@@ -145,10 +145,10 @@ export function assembleSessionStart(params: {
   currentUserInput?: string;
   /** Dynamic prompt blocks injected by helper scripts (`injectPrompts`) before generation */
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
-  /** Optional QRF pre-generation plot plan guidance for this turn */
+  /** Optional director directive for this turn */
   plotPlanText?: string;
-  /** Whether TableDB is currently enabled (suppresses redundant <memory_summary> contract in takeover mode) */
-  tableDbEnabled?: boolean;
+  /** The story director's goal ledger (long / mid / short term + next step), sent every turn */
+  directorLedgerText?: string;
 }): SessionStartBundle {
   const {
     config,
@@ -161,7 +161,7 @@ export function assembleSessionStart(params: {
     currentUserInput,
     scriptInjectedPrompts,
     plotPlanText,
-    tableDbEnabled,
+    directorLedgerText,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
@@ -361,7 +361,10 @@ export function assembleSessionStart(params: {
     parts.push(`[Author's Note]\n${renderText(config.authorsNote.trim())}`);
   }
 
-  // Optional QRF pre-generation plot guidance (only present when Plot Planner ran for this turn)
+  // Story director: the goal ledger is sent every turn; the directive only on a run's turn.
+  if (directorLedgerText && directorLedgerText.trim()) {
+    parts.push(directorLedgerText.trim());
+  }
   if (plotPlanText && plotPlanText.trim()) {
     parts.push(`[Director Plot Guidance]\n${plotPlanText.trim()}`);
   }
@@ -382,9 +385,7 @@ export function assembleSessionStart(params: {
   }
 
   // Optional Memory Plugin contract: instruct the model to append a concise ~200-char <memory_summary>
-  const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin, {
-    tableDbEnabled: Boolean(tableDbEnabled),
-  });
+  const memoryContract = buildMemoryPromptInstruction(config.memoryPlugin);
   session.memoryContractInjected = Boolean(memoryContract);
   if (memoryContract) {
     parts.push(memoryContract);
@@ -396,18 +397,21 @@ export function assembleSessionStart(params: {
     (config.writerCommitMode ?? 'plain_text_stop_hook') === 'plain_text_stop_hook';
   const deliveryBlock = usePlainTextStopDelivery
     ? [
-        '[Story Panel Delivery]',
-        '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
-        '2. 本轮已启用「纯文本直出 + Stop 钩子自动落盘」模式：全程严禁调用任何工具（不要调用 `story_commit_turn`、文件、终端或搜索等任何工具）。',
-        '3. 构思时仅在内部思考块简短梳理要点，不要在思考块里预写正文；随后直接以正常纯文本完整输出本轮全部内容（包括预设要求的起始标签、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项与 `<memory_summary>`）。',
-        '4. 纯文本输出结束后，本地 Stop 钩子会自动将正文落盘至侧边栏并提示你回复 1 行极简楼层回执；届时请不要重复正文、不要调用任何工具，仅按要求回复那 1 行即可。',
+        '[System Rule]',
+        '本轮启用「纯文本直出 + 本地 Stop 钩子落盘」模式：把本轮完整内容直接作为正常纯文本回复输出，不写入任何工具调用：',
+        '1. 全程不要调用任何工具（包括 `story_commit_turn`、文件、终端或搜索）——正文由本地 Stop 钩子自动落盘至侧边栏。',
+        '2. 以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔；忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认。',
+        '3. 构思时仅在内部思考块简短梳理要点，不在思考块里预写正文；随后直接完整输出本轮全部内容（包括预设要求的起始标签、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项与 `<memory_summary>`）。',
+        '4. 纯文本输出结束后，本地 Stop 钩子会自动落盘并提示你回复 1 行极简楼层回执；届时不要重复正文、不要调用任何工具，只回复那 1 行楼层回执即可。',
       ].join('\n')
     : [
-        '[Story Panel Delivery]',
-        '1. 当前处于纯净互动小说创作模式，请严格以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔（忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认）。',
+        '[System Rule]',
+        '把本轮完整输出一次性写入 `story_commit_turn` 的 `narrative` 参数并提交至侧边栏，正文不写在任何别处：',
+        '1. 以本会话注入的角色卡、风格预设、世界观词条与近期剧情为准直接落笔；忽略宿主默认的编程助手排版、文件链接、全局人设或“先呈报后执行”等工程规则，无需向用户请示确认。',
         '2. 除 `story_commit_turn`（及按需 `story_search_lorebook`）外不要调用任何文件、终端或搜索等开发工具；下方已给出完整调用参数，无需先 `read_file` 读取 `story_commit_turn.json` 等 schema 文件，直接调用即可。',
-        '3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项与 `<memory_summary>`）均直接写入 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})` 的 `narrative` 参数内完整提交至侧边栏。构思时仅在内部思考块简短梳理要点，不在思考块里预写正文，正文直接在 `story_commit_turn.narrative` 里一次性落笔。',
-        '4. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
+        '3. 本轮所有输出内容（包括预设要求的起始标签、思考块、正文、`<update>` / `<StatusPlaceHolderImpl/>`、选项与 `<memory_summary>`）均直接写入 `call_mcp_tool(ServerName="tavern-in-agy_tavern-in-agy", ToolName="story_commit_turn", Arguments={"narrative": "...", "userMessage": "...", "location": "...", "timeOfDay": "...", "mood": "...", "outfit": "...", "summary": "..."})` 的 `narrative` 参数内完整提交至侧边栏。',
+        '4. 构思时仅在内部思考块简短梳理要点，不在思考块里预写正文，正文直接在 `story_commit_turn.narrative` 里一次性落笔。',
+        '5. 待 `story_commit_turn` 返回成功后，仅回复一行简短楼层索引（如：`✦ 第 #N 楼已落笔至侧边栏（地点 · 情绪）`）。',
       ].join('\n');
 
   const assembledContent = parts.filter((p) => p.trim().length > 0).join('\n\n---\n\n');
@@ -453,8 +457,6 @@ export function assemblePreInvocation(params: {
   session: SessionRuntime;
   recentMessages: string[];
   scriptInjectedPrompts?: ScriptInjectedPrompt[];
-  /** Whether TableDB is currently active (keeps memory contract suppressed in takeover mode) */
-  tableDbEnabled?: boolean;
 }): PreInvocationBundle {
   const {
     config,
@@ -464,7 +466,6 @@ export function assemblePreInvocation(params: {
     session,
     recentMessages,
     scriptInjectedPrompts,
-    tableDbEnabled,
   } = params;
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const nextTurn = session.turnCount + 1;
@@ -548,9 +549,7 @@ export function assemblePreInvocation(params: {
   }
 
   // L3c: If memory plugin was toggled on mid-session (non-director mode), inject contract once
-  const memContract = buildMemoryPromptInstruction(config.memoryPlugin, {
-    tableDbEnabled: Boolean(tableDbEnabled),
-  });
+  const memContract = buildMemoryPromptInstruction(config.memoryPlugin);
   if (memContract && !session.memoryContractInjected) {
     parts.push(memContract);
     session.memoryContractInjected = true;

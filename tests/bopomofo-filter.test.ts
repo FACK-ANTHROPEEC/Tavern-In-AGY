@@ -206,7 +206,7 @@ describe('prompt-assembler integration', () => {
 
     // Reading hint & delivery protocol remain intact
     expect(bundle.systemMessage).toContain('[Bopomofo Reading Note]');
-    expect(bundle.systemMessage).toContain('[Story Panel Delivery]');
+    expect(bundle.systemMessage).toContain('[System Rule]');
     expect(bundle.systemMessage).toContain('story_commit_turn');
   });
 

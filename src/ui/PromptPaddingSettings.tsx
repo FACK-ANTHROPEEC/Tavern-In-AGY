@@ -172,38 +172,45 @@ export function PromptPaddingSettings({
 
       {expanded && (
         <div style={{ display: 'flex', flexDirection: 'column', gap: 10, marginTop: 10 }}>
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.enabled}
-              disabled={busy}
-              onChange={(e) => {
-                const enabled = e.currentTarget.checked;
-                void applyPatch(
-                  { enabled },
-                  enabled ? '已开启前置校准语料随机注入' : '已关闭前置校准语料注入',
-                );
-              }}
-            />
-            <span>启用前置校准语料注入（每次组装随机抽一篇放在提示词最前）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用前置校准语料注入（每次组装随机抽一篇放在提示词最前）</span>
+            <label className="st-switch" title="启用前置校准语料注入">
+              <input
+                type="checkbox"
+                checked={cfg.enabled}
+                disabled={busy}
+                onChange={(e) => {
+                  const enabled = e.currentTarget.checked;
+                  void applyPatch(
+                    { enabled },
+                    enabled ? '已开启前置校准语料随机注入' : '已关闭前置校准语料注入',
+                  );
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
-          <label className="row" style={{ gap: 8, cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={cfg.useBuiltInPool}
-              disabled={busy}
-              onChange={(e) => {
-                const useBuiltInPool = e.currentTarget.checked;
-                void applyPatch({ useBuiltInPool }, '已更新内置语料池开关');
-              }}
-            />
-            <span>启用内置语料池（8 篇台账语料）</span>
-          </label>
+          <div className="row">
+            <span className="muted">启用内置语料池（8 篇台账语料）</span>
+            <label className="st-switch" title="启用内置语料池">
+              <input
+                type="checkbox"
+                checked={cfg.useBuiltInPool}
+                disabled={busy}
+                onChange={(e) => {
+                  const useBuiltInPool = e.currentTarget.checked;
+                  void applyPatch({ useBuiltInPool }, '已更新内置语料池开关');
+                }}
+              />
+              <span className="st-slider" />
+            </label>
+          </div>
 
           <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
             <span className="muted" style={{ fontSize: 12 }}>抽取模式</span>
             <select
+              className="input"
               value={cfg.mode}
               disabled={busy}
               onChange={(e) => {
@@ -221,7 +228,7 @@ export function PromptPaddingSettings({
                     : '已切换为每轮随机抽取模式',
                 );
               }}
-              style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
+              style={{ flex: 1, maxWidth: 280 }}
             >
               <option value="random">每轮随机抽取一篇</option>
               <option value="fixed">固定指定一篇（利于跨轮 KV-Cache 缓存）</option>
@@ -232,6 +239,7 @@ export function PromptPaddingSettings({
             <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
               <span className="muted" style={{ fontSize: 12 }}>固定使用篇目</span>
               <select
+                className="input"
                 value={effectiveFixedId}
                 disabled={busy || selectableEntries.length === 0}
                 onChange={(e) => {
@@ -244,7 +252,7 @@ export function PromptPaddingSettings({
                     : {};
                   void applyPatch({ ...extra, fixedEntryId }, '已更新固定前置语料篇目');
                 }}
-                style={{ fontSize: 12, flex: 1, maxWidth: 280 }}
+                style={{ flex: 1, maxWidth: 280 }}
               >
                 {selectableEntries.length === 0 ? (
                   <option value="">（当前语料池为空）</option>
@@ -264,11 +272,11 @@ export function PromptPaddingSettings({
               隔离标签开头指令（留空则使用内置默认强忽略指令）
             </div>
             <textarea
+              className="textarea"
               rows={2}
               value={ignoreInstrDraft}
               onChange={(e) => setIgnoreInstrDraft(e.target.value)}
               placeholder={DEFAULT_IGNORE_HINT}
-              style={{ width: '100%', boxSizing: 'border-box', fontSize: 12 }}
             />
           </div>
 
@@ -297,11 +305,11 @@ export function PromptPaddingSettings({
               </div>
             </div>
             <textarea
+              className="textarea"
               rows={4}
               value={customCorpusDraft}
               onChange={(e) => setCustomCorpusDraft(e.target.value)}
               placeholder={'第一篇自定义语料内容…\n---\n第二篇自定义语料内容…'}
-              style={{ width: '100%', boxSizing: 'border-box', fontFamily: 'monospace', fontSize: 12 }}
             />
           </div>
 

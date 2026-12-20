@@ -23,6 +23,11 @@ export interface LorebookEntry {
   preventRecursion?: boolean;
   delayUntilRecursion?: boolean;
   scanDepth?: number;
+  /**
+   * Derived only (never persisted): the chronicle codes (`AM0001` …) that promoted this TableDB
+   * row to a constant entry because the plot planner named them in `<recall>`.
+   */
+  recallCodes?: string[];
 }
 
 export interface Lorebook {
@@ -55,7 +60,6 @@ export interface TavernHelperScript {
 }
 
 import type {
-  MemoryLongTermMode,
   PendingPlotPlan,
   PlotPlannerConfig,
   TableDatabaseConfig,
@@ -194,8 +198,6 @@ export interface MemoryPluginConfig {
   customPrompt?: string;
   /** How <memory_summary> is displayed in the side-pane reader: 'fold' (collapsible chip) or 'hide' */
   summaryDisplayMode?: 'fold' | 'hide';
-  /** Long-term memory strategy for floors outside recentFullFloors */
-  longTermMode?: MemoryLongTermMode;
 }
 
 export interface SensitiveWordFilterConfig {
@@ -259,6 +261,43 @@ export interface ScriptInjectedPrompt {
   should_scan?: boolean;
 }
 
+/** Which reusable subagent role a lease belongs to. The background analyzer is deliberately absent: it is disposable. */
+export type LeaseRole = 'writer' | 'planner';
+
+/**
+ * A reusable subagent lease: the subagent survives across story turns and is retired only when
+ * the policy threshold is reached or the story context it was opened with changes.
+ */
+export interface AgentLease {
+  role: LeaseRole;
+  /** AGY conversation id of the leased subagent. */
+  conversationId: string;
+  /** Root (director window) conversation the subagent was spawned from. */
+  rootConversationId?: string;
+  /** Turns this subagent has already served. */
+  turnsServed: number;
+  /** Latest measured context size (tokens) of the subagent. */
+  contextTokens: number;
+  /** Story key (card#slot) the lease was opened for. */
+  storyKey: string;
+  /** Signature of the story context the lease was opened with; a change invalidates the lease. */
+  contextSignature: string;
+  /** Rolling hash of the floors the lease has already served; an edit/rollback invalidates it. */
+  servedFloorsHash: string;
+  /** World-book entry keys the leased subagent has already seen, so the delta only sends new ones. */
+  seenLorebookKeys?: string[];
+  /** Digest of the static prompt blocks (Author's Note + memory contract) the lease already holds. */
+  staticPromptDigest?: string;
+  /** Planner lease only: section digests (e.g. `index`) of the task prompt it already holds, for incremental tasks. */
+  plannerPromptDigests?: Record<string, string>;
+  /** Highest floor index this lease has already committed. */
+  servedFloor: number;
+  /** Epoch (ms) when the lease was opened. */
+  spawnedAt: number;
+  /** Epoch (ms) of the latest dispatch to this lease. */
+  lastUsedAt: number;
+}
+
 export interface SessionRuntime {
   conversationId: string;
   turnCount: number;
@@ -303,7 +342,7 @@ export interface SessionRuntime {
   /** Assigned by the RP origin hook, not provided by the writer. */
   directorOriginConversationId?: string;
   /** An immutable, per-child binding after seeing the parent's dispatch marker in host metadata. */
-  writerTurnBinding?: { turnId: string; rootConversationId: string };
+  writerTurnBinding?: { turnId: string; rootConversationId: string; requiresDelta?: boolean };
   /** Bound turnId for plain-text Stop hook auto-commit (works with or without rootConversationId). */
   stopHookTurnId?: string;
   /** Turn ID already auto-committed by the Stop hook so the 2nd-round receipt turn never double-commits or loops. */
@@ -350,8 +389,18 @@ export interface SessionRuntime {
   pendingAnalyzerQueue?: PendingAnalyzerTaskJob[];
   /** Currently popped job being executed by an active story-analyzer subagent */
   activeAnalyzerJob?: PendingAnalyzerTaskJob;
+  /** Parts of the active job's task prompt when it exceeds one tool result (served one at a time via jobPart). */
+  activeAnalyzerJobParts?: string[];
+  /** Background jobs dispatched through the queue since the current turn's post-commit phase began (code-enforced cap) */
+  analyzerDispatchCount?: number;
   /** Pre-generation QRF plot plan staged for the upcoming story-writer SessionStart */
   pendingPlotPlan?: PendingPlotPlan;
+  /** Reusable story-writer subagent: it survives turns and is retired by the lease policy. */
+  writerLease?: AgentLease;
+  /** Reusable story-plot-planner subagent: it survives turns and is retired by the lease policy. */
+  plannerLease?: AgentLease;
+  /** Turn id whose per-turn delta a reused writer has already pulled. */
+  lastDeltaPullTurnId?: string;
 }
 
 export type PeriodicAnalyzerExecutor = 'subagent' | 'external_api';
@@ -402,6 +451,37 @@ export interface PeriodicAnalyzerSecrets {
 
 export type BackgroundAnalyzerJobKind = 'ruby_archive' | 'table_db' | 'plot_plan';
 
+/** The goal ledger the story director (阶段目标生成器) maintains for a playthrough. */
+export interface DirectorGoalSet {
+  long: string;
+  mid: string;
+  short: string;
+  next: string;
+}
+
+/**
+ * Per-playthrough scheduling + goal state of the story director. Floors are committed-turn counts
+ * (the story log length); the director runs only when `floors >= nextDirectorFloor`.
+ */
+export interface StoryDirectorState {
+  /** Floor count when the director was first armed. */
+  anchor: number;
+  /** Absolute floor count at which the director should run next. */
+  nextDirectorFloor: number;
+  /** Floor count of the last director run (-1 = never ran). */
+  lastDirectorFloor: number;
+  goals?: DirectorGoalSet;
+  /** Floor at which the current short-term goal was last set / rewritten (stall clock start). */
+  goalSetFloor?: number;
+  /** Directive the writer follows (most recent director run). */
+  directive?: string;
+  directiveFloor?: number;
+  /** Writer receipts since the last director run: what the writer reports it advanced. */
+  receipts?: Array<{ floor: number; note: string }>;
+  history: Array<{ floor: number; ok: boolean; reason?: string; nextRefresh?: number; warnings?: string[] }>;
+  updatedAt: string;
+}
+
 export interface PendingAnalyzerTaskJob {
   jobId: string;
   /** Unified background job kind (defaults to 'ruby_archive' for backward compatibility) */
@@ -428,6 +508,25 @@ export interface PendingAnalyzerTaskJob {
   plotRequest?: {
     userInput: string;
     inputHash: string;
+  };
+  /**
+   * World-book index ids exactly as shown to the plot planner when its prompt was built. Ids are
+   * positional, so resolving the planner's answer against this snapshot keeps a world-book edit
+   * made while the planner ran from pointing an id at a different entry.
+   */
+  loreSnapshot?: Array<{ id: string; bookId: string; uid: string; comment: string }>;
+  /** Floor count (committed turns) at which this director run was scheduled. */
+  runFloor?: number;
+  /** Retries of a director task whose output could not be parsed. */
+  directorAttempts?: number;
+  /**
+   * State of the (incremental) task prompt built for this job: applied to the planner lease when
+   * the plan is committed, so the next task only carries what changed since.
+   */
+  plannerContext?: {
+    digests: Record<string, string>;
+    seenEntries: string[];
+    lastTurnIndex: number;
   };
 }
 
@@ -537,6 +636,12 @@ export interface ImBridgeConfig {
   outboundEnabled: boolean;
   /** When true, only reply to turns triggered from IM; when false, push every committed turn */
   onlyReplyToImTurns: boolean;
+  /**
+   * Send short, self-updating progress lines to the IM channel while a turn is being generated
+   * (e.g. 规划已完成 / 后台整理中 → 已完成). Default true; Discord / Telegram update one message
+   * in place and remove it when the reply lands, other channels only get finished milestones.
+   */
+  processOutput?: boolean;
   outputFormat: ImOutputFormatConfig;
   telegram: ImTelegramConfig;
   feishu: ImFeishuConfig;
@@ -570,6 +675,24 @@ export interface ImQueuedInboundMessage {
   receivedAt: number;
 }
 
+export interface ImProcessProgressState {
+  provider: ImProvider;
+  chatId: string;
+  receiveIdType?: 'chat_id' | 'open_id';
+  /** Provider message id when the channel supports in-place edit / delete (Discord / Telegram) */
+  messageId?: string;
+  editable: boolean;
+  stage: 'started' | 'planning' | 'background' | 'background_done';
+  text: string;
+  /** Latest director progress note mirrored from the main conversation transcript (when one was used) */
+  noteText?: string;
+  /** Committed floor this progress line belongs to (when known) */
+  floor?: number;
+  /** Post-commit background work counted for the final 完成 line */
+  background?: { tableDb: number; ruby: number };
+  updatedAt: number;
+}
+
 export interface ImBridgeRuntimeState {
   sidecarHeartbeatAt?: number;
   sidecarPid?: number;
@@ -588,6 +711,10 @@ export interface ImBridgeRuntimeState {
   lastOutboundDetail?: string;
   lastOutboundTurnId?: string;
   lastOutboundChunks?: number;
+  /** In-flight IM process output line (see im-progress.ts) */
+  progress?: ImProcessProgressState;
+  /** Timestamp of a background_done signal that arrived before the reply's settle() ran (consumed by settle) */
+  progressBackgroundDoneAt?: number;
 }
 
 export interface SessionSnapshot {
@@ -647,8 +774,18 @@ export interface TavernConfig {
   directorMode?: boolean;
   /** Which subagent type Director Mode dispatches per turn: pure `story-writer` (default), enhanced `story-writer-enhanced`, or built-in `self` */
   directorSubagentType?: DirectorSubagentType;
-  /** How the writer subagent delivers story output: 'mcp_tool' (default, story_commit_turn) or 'plain_text_stop_hook' (zero tool calls, Stop hook auto-commit + 2nd-round short receipt) */
+  /** How the writer subagent delivers story output: 'mcp_tool' (story_commit_turn) or 'plain_text_stop_hook' (default: zero tool calls, Stop hook auto-commit + 2nd-round short receipt) */
   writerCommitMode?: WriterCommitMode;
+  /** Model tier passed to invoke_subagent for the writer subagent (default 'inherit' = follow the main window) */
+  writerModel?: DirectorWriterModel;
+  /** Turns one story-writer subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
+  writerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-writer subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  writerLeaseMaxContextTokens?: number;
+  /** Turns one story-plot-planner subagent may serve before it is retired and respawned (default 8, 0 = unlimited) */
+  plannerLeaseMaxTurns?: number;
+  /** Context size (tokens) one story-plot-planner subagent may reach before it is retired and respawned (default 100000, 0 = unlimited) */
+  plannerLeaseMaxContextTokens?: number;
   /** Whether the user has acknowledged the one-time risk notice for the enhanced subagent suite */
   enhancedSubagentAcknowledged?: boolean;
   /** UI visual scale percentage (80 - 130, default 100) */
@@ -711,6 +848,7 @@ export function createDefaultImBridgeConfig(): ImBridgeConfig {
     inboundEnabled: true,
     outboundEnabled: true,
     onlyReplyToImTurns: false,
+    processOutput: true,
     outputFormat: createDefaultImOutputFormat(),
     telegram: {
       apiBaseUrl: 'https://api.telegram.org',
@@ -787,6 +925,7 @@ export function resolveImBridgeConfig(partial?: Partial<ImBridgeConfig>): ImBrid
     inboundEnabled: partial.inboundEnabled ?? def.inboundEnabled,
     outboundEnabled: partial.outboundEnabled ?? def.outboundEnabled,
     onlyReplyToImTurns: Boolean(partial.onlyReplyToImTurns),
+    processOutput: partial.processOutput ?? def.processOutput,
     outputFormat: {
       mode:
         partial.outputFormat?.mode === 'raw' || partial.outputFormat?.mode === 'summary'
@@ -964,20 +1103,33 @@ export function createDefaultState(): LiveCharacterState {
 
 export type DirectorSubagentType = 'story-writer' | 'story-writer-enhanced' | 'self';
 export type WriterCommitMode = 'mcp_tool' | 'plain_text_stop_hook';
+export type DirectorWriterModel = 'flash' | 'flash_lite' | 'pro' | 'inherit';
+export type DirectorPlannerType = 'story-plot-planner' | 'story-plot-planner-enhanced';
 
 export function resolveDirectorSubagentTypes(
   type?: DirectorSubagentType | string,
 ): {
   writerType: DirectorSubagentType;
   analyzerType: 'story-analyzer' | 'story-analyzer-enhanced';
+  plannerType: DirectorPlannerType;
 } {
-  if (type === 'self') {
-    return { writerType: 'self', analyzerType: 'story-analyzer' };
-  }
+  // The enhanced suite is all-or-nothing: picking the enhanced writer switches the background
+  // analyzer and the pre-generation plot planner to their enhanced definitions as well.
   if (type === 'story-writer-enhanced') {
-    return { writerType: 'story-writer-enhanced', analyzerType: 'story-analyzer-enhanced' };
+    return {
+      writerType: 'story-writer-enhanced',
+      analyzerType: 'story-analyzer-enhanced',
+      plannerType: 'story-plot-planner-enhanced',
+    };
   }
-  return { writerType: 'story-writer', analyzerType: 'story-analyzer' };
+  if (type === 'self') {
+    return { writerType: 'self', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
+  }
+  return { writerType: 'story-writer', analyzerType: 'story-analyzer', plannerType: 'story-plot-planner' };
+}
+
+export function resolveDirectorWriterModel(raw?: DirectorWriterModel | string): DirectorWriterModel {
+  return raw === 'flash' || raw === 'flash_lite' || raw === 'pro' ? raw : 'inherit';
 }
 
 export function createDefaultConfig(): TavernConfig {
@@ -998,6 +1150,11 @@ export function createDefaultConfig(): TavernConfig {
     directorMode: true,
     directorSubagentType: 'story-writer',
     writerCommitMode: 'plain_text_stop_hook',
+    writerModel: 'inherit',
+    writerLeaseMaxTurns: 8,
+    writerLeaseMaxContextTokens: 100000,
+    plannerLeaseMaxTurns: 8,
+    plannerLeaseMaxContextTokens: 100000,
     enhancedSubagentAcknowledged: false,
     uiScale: 100,
     proseFontSize: 14,

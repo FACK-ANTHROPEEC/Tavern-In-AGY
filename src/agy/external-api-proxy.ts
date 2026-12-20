@@ -113,7 +113,7 @@ export async function proxyChatApi(
   { mode, payload = {}, url, apiKey }: ExternalProxyRequest, enabled: boolean, callerSignal: AbortSignal,
 ) {
   if (!enabled) {
-    return proxyResult(403, { error: { message: 'TavernInAGY 默认关闭外部模型转发；如需使用卡片自定义副模型，请在「状态与设置」中开启「允许外部模型 API 转发」开关。' } });
+    return proxyResult(403, { error: { message: 'TavernInAGY 默认关闭外部模型转发；如需使用卡片自定义副模型，请在「状态与设置 → 外部连接」中开启「允许卡片脚本转发自定义外部模型 API」开关。' } });
   }
   const candidates = mode === 'models_get'
     ? [url, payload.custom_url, payload.reverse_proxy]

@@ -28,6 +28,11 @@ import {
   markDiscordInboundAccepted,
   tryHandleImSlashCommand,
 } from './im-commands.js';
+import {
+  finalizeImProgress,
+  settleImTurnProgress,
+  type ImProcessBackgroundCounts,
+} from './im-progress.js';
 
 export function hasImProviderCredentials(config: ImBridgeConfig, secrets: ImBridgeSecrets): boolean {
   if (config.provider === 'feishu') {
@@ -222,6 +227,8 @@ export async function dispatchImTurnOutput(
     turnSource?: 'im' | 'ui' | 'chat';
     turnImTarget?: ImTargetRef;
     forceSend?: boolean;
+    /** Post-commit background work queued for this turn → keeps the progress line alive until it drains. */
+    backgroundPending?: ImProcessBackgroundCounts;
   },
   fetchImpl: typeof fetch = fetch,
 ): Promise<ImSendResult & { skipped?: boolean }> {
@@ -241,6 +248,7 @@ export async function dispatchImTurnOutput(
       lastOutboundTurnId: params.turn.turnId,
       lastOutboundChunks: 0,
     }));
+    await finalizeImProgress(storage, fetchImpl).catch(() => undefined);
     return { ok: true, chunksSent: 0, detail: '仅回传 IM 触发回合，已跳过', skipped: true };
   }
 
@@ -259,6 +267,7 @@ export async function dispatchImTurnOutput(
       lastOutboundTurnId: params.turn.turnId,
       lastOutboundChunks: 0,
     }));
+    await finalizeImProgress(storage, fetchImpl).catch(() => undefined);
     return { ok: false, chunksSent: 0, detail };
   }
 
@@ -284,6 +293,7 @@ export async function dispatchImTurnOutput(
         lastOutboundTurnId: params.turn.turnId,
         lastOutboundChunks: 0,
       }));
+      await finalizeImProgress(storage, fetchImpl).catch(() => undefined);
       return { ok: true, chunksSent: 0, detail, skipped: true };
     }
     try {
@@ -332,6 +342,7 @@ export async function dispatchImTurnOutput(
         lastOutboundTurnId: params.turn.turnId,
         lastOutboundChunks: 0,
       }));
+      await finalizeImProgress(storage, fetchImpl).catch(() => undefined);
       return { ok: true, chunksSent: 0, detail, skipped: true };
     }
 
@@ -358,6 +369,14 @@ export async function dispatchImTurnOutput(
     lastOutboundTurnId: params.turn.turnId,
     lastOutboundChunks: result.chunksSent,
   }));
+
+  // Process output: remove the placeholder line, or keep it alive as "后台整理中…" until the
+  // post-commit background work drains. Best-effort — never affects delivery bookkeeping.
+  await settleImTurnProgress(
+    storage,
+    { ok: result.ok, target, backgroundPending: params.backgroundPending },
+    fetchImpl,
+  ).catch(() => undefined);
 
   return result;
 }

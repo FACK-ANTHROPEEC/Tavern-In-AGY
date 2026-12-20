@@ -344,6 +344,21 @@ export function ImBridgeSettings({
         </label>
       </div>
 
+      <div className="row" style={{ marginTop: 6 }}>
+        <span className="muted">
+          过程输出（生成期间在 IM 显示进度：优先转发导演在主窗口写的俏皮进度便签，如「🎨 正在进行剧情规划喵～…」；没有便签时用固定进度文案。Discord / Telegram 原地更新同一条，正文送达后收起，其他渠道只发完成节点）
+        </span>
+        <label className="st-switch" title="过程输出">
+          <input
+            type="checkbox"
+            checked={cfg.processOutput !== false}
+            disabled={busy || !cfg.outboundEnabled}
+            onChange={(e) => savePatch({ imBridge: { processOutput: e.target.checked } })}
+          />
+          <span className="st-slider" />
+        </label>
+      </div>
+
       {/* Channel Credentials & Targets */}
       <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid rgba(128,128,128,0.2)' }}>
         <div className="row" style={{ marginBottom: 6 }}>

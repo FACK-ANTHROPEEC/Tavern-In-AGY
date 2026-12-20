@@ -5,6 +5,11 @@ import { captureTurnPersona } from './user-personas.js';
 export function beginTurnHandoff(session: SessionRuntime, config: TavernConfig, storyKey: string, input: string): string {
   session.lastUserInputForCommit = input;
   session.lastTurnPersona = captureTurnPersona(config, storyKey);
+  // A new turn starts a fresh post-commit background dispatch budget.
+  session.analyzerDispatchCount = 0;
+  // ...and without a plot plan left over from an earlier input. If this turn's planning fails,
+  // the writer must fall back to the user's own input, not to a plan made for another turn.
+  session.pendingPlotPlan = undefined;
   return (session.lastIssuedCommitId = randomUUID());
 }
 

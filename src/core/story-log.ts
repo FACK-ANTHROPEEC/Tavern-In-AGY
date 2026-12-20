@@ -62,12 +62,6 @@ export interface ResumeBudgetOptions {
   maxTurns?: number;
   /** Optional memory plugin config; when enabled, only recentFullFloors are sent in full prose and earlier turns are condensed to memorySummary. */
   memoryPlugin?: Partial<MemoryPluginConfig>;
-  /** Effective TableDB takeover flag (true only when memoryPlugin.longTermMode === 'table_db_takeover' AND tableDatabase.enabled === true) */
-  tableDbTakeoverActive?: boolean;
-  /** Highest AI ordinal already consolidated into TableDB (opening greeting = 1 when present) */
-  tableDbCoveredOrdinal?: number;
-  /** Whether the active story has a non-empty opening greeting (#0 counted as ordinal 1) */
-  hasOpeningGreeting?: boolean;
 }
 
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
@@ -454,13 +448,6 @@ export class StoryLogStore {
           : '';
 
       const summaryLines: string[] = [];
-      let consolidatedByDbCount = 0;
-      const dbTakeover =
-        Boolean(opts.tableDbTakeoverActive) &&
-        Number.isFinite(opts.tableDbCoveredOrdinal) &&
-        (opts.tableDbCoveredOrdinal ?? 0) > 0;
-      const dbBoundary = dbTakeover ? Math.floor(opts.tableDbCoveredOrdinal!) : 0;
-      const openingOffset = opts.hasOpeningGreeting ? 1 : 0;
 
       if (boundaryUserLine) {
         const bTokens = estimateContextTokens(boundaryUserLine);
@@ -471,15 +458,10 @@ export class StoryLogStore {
           usedBytes += bBytes;
         }
       }
+      // Older floors are one line each; the structured database is layer 2 and does not replace
+      // them, so every turn outside the window keeps its per-turn summary here.
       for (let i = split.summarizedTurns.length - 1; i >= 0; i--) {
         const t = split.summarizedTurns[i];
-        const turnOrd = t.index + openingOffset;
-        // Skip older turns already consolidated into TableDB (zero duplicate token bloat);
-        // unrecorded gap turns above dbBoundary still fall through cleanly!
-        if (dbTakeover && turnOrd <= dbBoundary) {
-          consolidatedByDbCount += 1;
-          continue;
-        }
         const text =
           (t.memorySummary && t.memorySummary.trim()) ||
           extractMemorySummary(t.narrative).summary ||
@@ -497,22 +479,12 @@ export class StoryLogStore {
       summaryLines.reverse();
 
       const sections: string[] = [];
-      if (consolidatedByDbCount > 0 && summaryLines.length === 0) {
-        sections.push(
-          `[Earlier Story Memory · ${consolidatedByDbCount} Earlier Turns Consolidated into Structured Memory Database]`,
-        );
-      } else if (summaryLines.length > 0) {
-        const condensedCount = split.summarizedTurns.length - consolidatedByDbCount;
-        const dbPrefix =
-          consolidatedByDbCount > 0
-            ? `[Earlier Story Memory · ${consolidatedByDbCount} Turns in Structured Memory Database + ${condensedCount} Unrecorded Gap Turns]\n`
-            : '';
+      if (summaryLines.length > 0) {
+        const condensedCount = split.summarizedTurns.length;
         const header =
-          dbPrefix
-            ? dbPrefix.trimEnd()
-            : condensedCount > 0
-              ? `[Earlier Story Memory · Turns #${split.summarizedTurns[0]?.index ?? 1}–#${split.summarizedTurns[split.summarizedTurns.length - 1]?.index ?? condensedCount} (${condensedCount} Turns Condensed)]`
-              : '[Earlier Story Memory · Boundary User Input]';
+          condensedCount > 0
+            ? `[Earlier Story Memory · Turns #${split.summarizedTurns[0]?.index ?? 1}–#${split.summarizedTurns[split.summarizedTurns.length - 1]?.index ?? condensedCount} (${condensedCount} Turns Condensed)]`
+            : '[Earlier Story Memory · Boundary User Input]';
         sections.push([header, ...summaryLines].join('\n'));
       }
       if (fullBlocks.length > 0) {

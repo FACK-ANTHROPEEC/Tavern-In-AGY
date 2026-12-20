@@ -33,15 +33,22 @@ import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 import type { CharacterCard, Lorebook, StoryTurn } from '../src/core/types.js';
 import {
+  ANALYZER_PROMPT_MARKER,
   ANALYZER_TRIGGER_PLACEHOLDER,
   buildAnalyzerStatusSnapshot,
   commitSubagentAnalysisResult,
   evaluateAnalyzerAfterTurnCommit,
   fetchAnalyzerExternalModels,
+  getBackgroundDispatchBudget,
+  isAnalyzerSubagentPromptText,
+  MAX_BACKGROUND_DISPATCHES_PER_TURN,
+  PLOT_PROMPT_MARKER,
+  popAndBuildNextSubagentJob,
   rollbackAnalyzerOutput,
   runManualAnalyzerTasks,
   syncAnalyzerOnHistoryMutation,
 } from '../src/agy/analyzer-runner.js';
+import { beginTurnHandoff } from '../src/core/story-turn-handoff.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 
@@ -361,6 +368,17 @@ afterEach(() => {
 });
 
 describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
+  it('recognizes both dispatch markers as background subagent boots and nothing else', () => {
+    expect(isAnalyzerSubagentPromptText(`${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务`)).toBe(true);
+    expect(isAnalyzerSubagentPromptText(`${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。`)).toBe(true);
+    // The retired marker, and the phrases the old text heuristics matched, are not dispatch prompts.
+    expect(isAnalyzerSubagentPromptText('[TAVERN_ANALYZER_JOB] 执行当前待处理的后台档案分析任务')).toBe(false);
+    expect(isAnalyzerSubagentPromptText('帮我看看 mcp-server.ts 里 analysisCommit 的 schema')).toBe(false);
+    expect(isAnalyzerSubagentPromptText('前置剧情规划怎么开')).toBe(false);
+    expect(isAnalyzerSubagentPromptText('继续当前剧情')).toBe(false);
+    expect(isAnalyzerSubagentPromptText('[Tavern RP dispatch: 1] 开始，本轮所有输出内容均通过 story_commit_turn 提交至侧边栏。')).toBe(false);
+  });
+
   it('normalizes v1, v2, and v3 configs and enforces selectiveKeysEnabled gating', () => {
     const card = makeSyntheticRubyCard();
     const cfg = extractCardAnalyzerConfig(card);
@@ -820,7 +838,7 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
     const startRes = handleSessionStart(
       {
         conversationId: 'subagent-analyzer-hijack-guard',
-        lastUserInput: '[TAVERN_ANALYZER_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
+        lastUserInput: '[STORY_BG_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
       },
       storage,
     );
@@ -833,7 +851,7 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
     const rescueRes = handlePreInvocation(
       {
         conversationId: 'subagent-analyzer-rescue',
-        lastUserInput: '[TAVERN_ANALYZER_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
+        lastUserInput: '[STORY_BG_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
       },
       storage,
     );
@@ -861,6 +879,77 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
     expect(stopPre.injectSteps?.[0]?.systemMessage.systemMessage).toContain('stop background archive analysis');
     expect(storage.getSession('default').pendingAnalyzerQueue).toBeUndefined();
     expect(storage.getSession('default').pendingDirectorInput).toBeUndefined();
+  });
+
+  it('caps background dispatches per turn in code, keeps the rest queued, and resets on the next turn', async () => {
+    const storage = createTempStorage();
+    const card = makeSyntheticRubyCard();
+    // Give the card 8 RUBY tasks so one manual batch (startup + 8) is larger than the per-turn cap.
+    const ruby = card.customExtensions?.RubyAnalyzer as { presets: Array<{ tasks: Array<Record<string, unknown>> }> };
+    const templateTask = ruby.presets[0].tasks[1];
+    for (let id = 4; id <= 8; id++) {
+      ruby.presets[0].tasks.push({
+        ...templateTask,
+        id,
+        displayName: `扩展任务${id}`,
+        outputKey: `校园_扩展${id}`,
+        extraKeys: '',
+        useOutputs: [],
+      });
+    }
+    storage.saveCard(card);
+    storage.saveConfig({
+      enabled: true,
+      directorMode: true,
+      activeCardId: card.id,
+      userName: '小明',
+      periodicAnalyzer: {
+        enabled: true,
+        executor: 'subagent',
+        subagentModel: 'flash',
+        externalApi: { url: '', model: '' },
+        enableSanitizer: true,
+        respectCardFraming: true,
+        useMemorySummary: false,
+        unlimitedInputChars: false,
+      },
+    });
+    const storyKey = resolveStoryKey(card.id, 'default');
+    const storyLog = new StoryLogStore(storage.rootDir);
+    storyLog.appendTurn(storyKey, {
+      userMessage: '老师晚上好，我来帮忙收画具。',
+      narrative: '林浅笑着点点头，递给我一盒炭笔。',
+    });
+
+    const staged = await runManualAnalyzerTasks(storage, { runAll: true });
+    expect(staged.stagedCount).toBe(9);
+    expect(getBackgroundDispatchBudget(storage)).toMatchObject({ used: 0, limit: 6, queued: 9, exhausted: false });
+
+    let dispatched = 0;
+    for (;;) {
+      const job = popAndBuildNextSubagentJob(storage);
+      if (!job) break;
+      dispatched += 1;
+      expect(commitSubagentAnalysisResult(storage, {
+        jobId: job.job.jobId,
+        content: '阶段: 日常初始\n玩家身份: 高三学生',
+      }).ok).toBe(true);
+    }
+
+    // The cap stops the loop at 6 without the prompt having to say so; the other 3 wait.
+    expect(dispatched).toBe(MAX_BACKGROUND_DISPATCHES_PER_TURN);
+    expect(getBackgroundDispatchBudget(storage)).toMatchObject({ used: 6, limit: 6, queued: 3, exhausted: true });
+    expect(storage.getSession('default').pendingAnalyzerQueue).toHaveLength(3);
+    expect(storage.getSession('default').activeAnalyzerJob).toBeUndefined();
+
+    // The next story turn starts with a fresh budget and drains what is left.
+    const shared = storage.getSession('default');
+    beginTurnHandoff(shared, storage.getConfig(), storyKey, '下一轮输入');
+    storage.saveSession(shared);
+    expect(getBackgroundDispatchBudget(storage)).toMatchObject({ used: 0, queued: 3, exhausted: false });
+    const resumed = popAndBuildNextSubagentJob(storage);
+    expect(resumed).not.toBeNull();
+    expect(getBackgroundDispatchBudget(storage).used).toBe(1);
   });
 
   it('guarantees zero analyzer calls, zero queue pops, and zero dynamic lorebook injection when disabled', async () => {
@@ -939,7 +1028,7 @@ describe('Periodic Analyzer (clean-room RUBY v1/v2/v3 parity)', () => {
       handlePreInvocation(
         {
           conversationId: 'disabled-check-pre',
-          lastUserInput: '[TAVERN_ANALYZER_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
+          lastUserInput: '[STORY_BG_JOB] 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。',
         },
         storage,
       ),
