@@ -1,11 +1,12 @@
 import React, { useCallback, useEffect, useId, useRef, useState } from 'react';
-import type { NativeWorldInfo } from './world-info';
+import { extractWorldInfoDisplayIndex, sortWorldInfoItems, type NativeWorldInfo, type WorldInfoSortOrder } from './world-info';
 import { applyEntryDraft, entryDraft, hasEntryChanges, WorldbookEntryEditor, type EntryDraft, type EntryEdit, type WorldbookSnapshot } from './WorldbookEntryEditor';
 
 interface Props {
   bookName: string;
   summary: string;
   active: boolean;
+  sortOrder?: WorldInfoSortOrder;
   open: boolean;
   onToggle: () => void;
   load: () => Promise<WorldbookSnapshot>;
@@ -13,7 +14,7 @@ interface Props {
   children: React.ReactNode;
 }
 
-export function ExternalWorldbookEditor({ bookName, summary, active, open, onToggle, load, save, children }: Props) {
+export function ExternalWorldbookEditor({ bookName, summary, active, sortOrder = 'default', open, onToggle, load, save, children }: Props) {
   const panelId = useId();
   const entryFormId = useId();
   const loadRef = useRef(load);
@@ -116,7 +117,16 @@ export function ExternalWorldbookEditor({ bookName, summary, active, open, onTog
             {!loading && !readError && snapshot && Object.keys(snapshot.document.entries).length === 0 && (
               <span className="muted">这本世界书没有条目。</span>
             )}
-            {snapshot && (!loading || editing) && Object.entries(snapshot.document.entries).map(([key, entry]) => {
+            {snapshot && (!loading || editing) && sortWorldInfoItems(
+              Object.entries(snapshot.document.entries),
+              sortOrder,
+              ([key, entry]) => ({
+                uid: typeof entry.uid === 'number' || typeof entry.uid === 'string' ? entry.uid : key,
+                order: typeof entry.order === 'number' ? entry.order : undefined,
+                comment: typeof entry.comment === 'string' ? entry.comment : '',
+                displayIndex: extractWorldInfoDisplayIndex(entry),
+              }),
+            ).map(([key, entry]) => {
               const selected = editing?.key === key;
               const title = typeof entry.comment === 'string' && entry.comment ? entry.comment : `条目 #${String(entry.uid ?? key)}`;
               return (

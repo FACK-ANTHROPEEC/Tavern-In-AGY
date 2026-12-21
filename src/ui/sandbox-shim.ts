@@ -168,6 +168,7 @@ export interface SandboxWorldbookEntry {
   selective?: boolean;
   selective_logic?: number;
   order?: number;
+  displayIndex?: number;
   position?: string;
   depth?: number;
   role?: string;
@@ -505,7 +506,7 @@ window.addEventListener('DOMContentLoaded', function(){
   return buildSandboxedSrcDoc(bodyHtml, { ...opts, liteProseMode: true });
 }
 
-type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button'>;
+type InlineHelperScript = Pick<TavernHelperScript, 'name' | 'content' | 'id' | 'button' | 'info'>;
 
 type BuiltinHelperModule = 'zod' | 'lodash' | 'jquery' | 'yaml' | 'mvu_zod' | 'mvu';
 
@@ -689,7 +690,10 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
   });
   const slotCounts = new Map<string, number>();
   for (const match of registrations) if (match) slotCounts.set(match[2], (slotCounts.get(match[2]) ?? 0) + 1);
-  const metadata = resolved.map(({ id, name, button }) => [id, { id, name, inferButtons: !button, buttons: button?.buttons ?? [] }]);
+  const metadata = resolved.map(({ id, name, button, info }) => [
+    id,
+    { id, name, info: typeof info === 'string' ? info : '', inferButtons: !button, buttons: button?.buttons ?? [] },
+  ]);
   const tags = [`<script>window.__TAVERN_SCRIPT_REGISTRY__ = new Map(${safeJsonForInlineScript(metadata)});</script>`];
   for (const [index, script] of resolved.entries()) {
     const match = registrations[index];
@@ -709,13 +713,15 @@ function buildInlineHelperTags(scripts: InlineHelperScript[]): string {
 (async function(){
   const getScriptId = () => ${id};
   const getScriptName = () => ${name};
+  const getScriptInfo = () => window.__tavernGetScriptInfo(${id});
+  const replaceScriptInfo = (info) => window.__tavernReplaceScriptInfo(${id}, info);
   const getButtonEvent = (name) => window.__tavernGetButtonEvent(${id}, name);
   const getScriptButtons = () => window.__tavernGetScriptButtons(${id});
   const replaceScriptButtons = (buttons) => window.__tavernReplaceScriptButtons(${id}, buttons);
   const appendInexistentScriptButtons = (buttons) => window.__tavernAppendInexistentScriptButtons(${id}, buttons);
   const { eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast, $, jQuery } = window.__tavernScriptCallbacks(${name}, ${id});
   const TavernHelper = Object.assign(Object.create(window.TavernHelper), {
-    getScriptId, getScriptName, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
+    getScriptId, getScriptName, getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons,
     eventOn, eventOnButton, eventOnce, eventMakeFirst, eventMakeLast,
   });
   ${body.includes(resolver + '(') ? 'const ' + resolver + ' = ' + INLINE_HELPER_MODULE_RESOLVER + ';' : ''}
@@ -951,15 +957,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     window.alert = text => window.parent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
   }
 
-  function reportScriptError(scriptName, err){
+  function reportScriptError(scriptName, err, loc){
     try {
       const msg = (err && typeof err === 'object' && err.message) ? String(err.message) : String(err || 'Unknown script error');
-      window.parent.postMessage({ widgetId: WID, type: 'tavern:scriptError', scriptName: String(scriptName || window.__TAVERN_CURRENT_SCRIPT__ || 'script'), message: msg }, '*');
+      const stack = (err && typeof err === 'object' && err.stack) ? String(err.stack) : '';
+      const detail = [loc ? String(loc) : '', stack].filter(Boolean).join('\\n').slice(0, 1200);
+      const name = String(scriptName || window.__TAVERN_CURRENT_SCRIPT__ || 'script');
+      try { console.error('[TavernScriptError][' + name + ']', err || msg, loc || ''); } catch {}
+      const payload = { widgetId: WID, type: 'tavern:scriptError', scriptName: name, message: msg };
+      if (detail) payload.detail = detail;
+      window.parent.postMessage(payload, '*');
     } catch(e){}
   }
   window.__tavernReportScriptError = reportScriptError;
   window.addEventListener('error', function(evt){
-    if (evt && evt.message) reportScriptError(window.__TAVERN_CURRENT_SCRIPT__ || 'runtime', evt.error || evt.message);
+    if (evt && evt.message) {
+      const loc = evt.filename ? (evt.filename + ':' + (evt.lineno || 0) + ':' + (evt.colno || 0)) : '';
+      reportScriptError(window.__TAVERN_CURRENT_SCRIPT__ || 'runtime', evt.error || evt.message, loc);
+    }
   });
   window.addEventListener('unhandledrejection', function(evt){
     if (evt && evt.reason) reportScriptError(window.__TAVERN_CURRENT_SCRIPT__ || 'async', evt.reason);
@@ -2561,10 +2576,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     registry.set(id, script);
     window.parent.postMessage({ widgetId: WID, type: 'tavern:scriptButtonsSync', scriptId: id, buttons: next }, '*');
   }
+  function scriptInfo(id){ return String(window.__TAVERN_SCRIPT_REGISTRY__.get(id)?.info ?? ''); }
+  function setScriptInfo(id, info){
+    const registry = window.__TAVERN_SCRIPT_REGISTRY__;
+    const script = registry.get(id) || { id, name: getScriptName(), info: '', buttons: [] };
+    const next = info == null ? '' : String(info);
+    if (script.info === next) return;
+    script.info = next;
+    registry.set(id, script);
+  }
+  window.__tavernGetScriptInfo = scriptInfo;
+  window.__tavernReplaceScriptInfo = setScriptInfo;
   window.__tavernGetButtonEvent = buttonEvent;
   window.__tavernGetScriptButtons = scriptButtons;
   window.__tavernReplaceScriptButtons = (id, buttons) => setButtons(id, buttons, false);
   window.__tavernAppendInexistentScriptButtons = (id, buttons) => setButtons(id, buttons, true);
+  const getScriptInfo = () => scriptInfo(getScriptId());
+  const replaceScriptInfo = info => setScriptInfo(getScriptId(), info);
   const getButtonEvent = name => buttonEvent(getScriptId(), name);
   const getScriptButtons = () => scriptButtons(getScriptId());
   const replaceScriptButtons = buttons => setButtons(getScriptId(), buttons, false);
@@ -2784,6 +2812,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     registerVariableSchema: registerVariableSchemaUiOnly,
     getScriptId,
     getScriptName,
+    getScriptInfo,
+    replaceScriptInfo,
     getButtonEvent,
     getScriptButtons,
     replaceScriptButtons,
@@ -3145,6 +3175,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         find: function(sel){
           const out = [];
           for (const el of arr) { if (el && el.querySelectorAll) out.push(...Array.from(el.querySelectorAll(sel))); }
+          if (out.length === 0 && typeof sel === 'string' && arr.some(isComposerLookupRoot)) {
+            const kind = matchComposerBridgeKind(sel);
+            if (kind) return wrap([resolveHostComposerElement(kind)]);
+          }
           return wrap(Array.from(new Set(out)));
         },
         children: function(sel){
@@ -3384,14 +3418,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   // + /trigger when running inside an opaque iframe or while off the chat tab.
   const COMPOSER_TEXTAREA_RE = /^(?:textarea)?#send_textarea$/i;
   const COMPOSER_SEND_BTN_RE = /^(?:button|div|span)?#send_but(?:_sheld)?$/i;
+  const WORLD_INFO_SORT_ORDER_RE = /^(?:select)?#world_info_sort_order$/i;
   let virtualComposerInput = null;
   let virtualComposerSendBtn = null;
+  let virtualWorldInfoSortSelect = null;
 
   function matchComposerBridgeKind(sel) {
     if (typeof sel !== 'string') return null;
     const trimmed = sel.trim();
     if (COMPOSER_TEXTAREA_RE.test(trimmed)) return 'textarea';
     if (COMPOSER_SEND_BTN_RE.test(trimmed)) return 'button';
+    if (WORLD_INFO_SORT_ORDER_RE.test(trimmed)) return 'world_info_sort_order';
     return null;
   }
 
@@ -3519,8 +3556,70 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return btn;
   }
 
+  function isComposerLookupRoot(root) {
+    if (root === undefined || root === null || root === document) return true;
+    try {
+      return Boolean(window.parent && window.parent !== window && root === window.parent.document);
+    } catch {
+      return false;
+    }
+  }
+
+  function getOrCreateVirtualWorldInfoSortSelect() {
+    if (virtualWorldInfoSortSelect) return virtualWorldInfoSortSelect;
+    const hasDomFactory = typeof document !== 'undefined' && typeof document.createElement === 'function';
+    const el = hasDomFactory
+      ? document.createElement('select')
+      : createFallbackListenerTarget({ id: 'world_info_sort_order', tagName: 'SELECT', nodeType: 1, disabled: false, value: '13' });
+    el.id = 'world_info_sort_order';
+    if (typeof el.setAttribute === 'function') el.setAttribute('data-tavern-virtual-control', '1');
+    if (hasDomFactory && typeof el.appendChild === 'function') {
+      const opt = document.createElement('option');
+      opt.value = '13';
+      opt.textContent = 'Custom';
+      el.appendChild(opt);
+    }
+    let lastSyncJson = '';
+    const postSortSync = () => {
+      const payload = { value: String(el.value ?? ''), disabled: Boolean(el.disabled) };
+      const json = JSON.stringify(payload);
+      if (json === lastSyncJson) return;
+      lastSyncJson = json;
+      try {
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:worldInfoSortSync', ...payload }, '*');
+      } catch {}
+    };
+    const protoDisabled = typeof HTMLSelectElement !== 'undefined'
+      ? Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, 'disabled')
+      : null;
+    let fallbackDisabled = Boolean(el.disabled);
+    try {
+      Object.defineProperty(el, 'disabled', {
+        configurable: true,
+        enumerable: true,
+        get() {
+          return protoDisabled && protoDisabled.get && hasDomFactory ? Boolean(protoDisabled.get.call(el)) : fallbackDisabled;
+        },
+        set(v) {
+          const next = Boolean(v);
+          fallbackDisabled = next;
+          if (protoDisabled && protoDisabled.set && hasDomFactory) {
+            try { protoDisabled.set.call(el, next); } catch {}
+          }
+          postSortSync();
+        },
+      });
+    } catch {}
+    if (typeof el.addEventListener === 'function') {
+      el.addEventListener('change', postSortSync);
+    }
+    el.value = '13';
+    virtualWorldInfoSortSelect = el;
+    return el;
+  }
+
   function resolveHostComposerElement(kind) {
-    const targetId = kind === 'textarea' ? 'send_textarea' : 'send_but';
+    const targetId = kind === 'textarea' ? 'send_textarea' : kind === 'button' ? 'send_but' : 'world_info_sort_order';
     try {
       if (window.parent && window.parent !== window && window.parent.document && typeof window.parent.document.getElementById === 'function') {
         const hostEl = window.parent.document.getElementById(targetId);
@@ -3529,6 +3628,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch {
       // Opaque iframe cannot inspect parent.document; fall back to off-DOM virtual bridge.
     }
+    if (kind === 'world_info_sort_order') return getOrCreateVirtualWorldInfoSortSelect();
     return kind === 'textarea' ? getOrCreateVirtualComposerInput() : getOrCreateVirtualComposerSendBtn();
   }
 
@@ -3538,7 +3638,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       document.getElementById = function(id) {
         const found = nativeGetById(id);
         if (found) return found;
-        const kind = id === 'send_textarea' ? 'textarea' : (id === 'send_but' || id === 'send_but_sheld' ? 'button' : null);
+        const kind = id === 'send_textarea'
+          ? 'textarea'
+          : (id === 'send_but' || id === 'send_but_sheld'
+            ? 'button'
+            : (id === 'world_info_sort_order' ? 'world_info_sort_order' : null));
         return kind ? resolveHostComposerElement(kind) : null;
       };
     }
@@ -3549,6 +3653,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (found) return found;
         const kind = matchComposerBridgeKind(sel);
         return kind ? resolveHostComposerElement(kind) : null;
+      };
+    }
+    if (typeof document.querySelectorAll === 'function') {
+      const nativeQuerySelectorAll = document.querySelectorAll.bind(document);
+      document.querySelectorAll = function(sel) {
+        const found = nativeQuerySelectorAll(sel);
+        if (found && found.length > 0) return found;
+        const kind = matchComposerBridgeKind(sel);
+        return kind ? [resolveHostComposerElement(kind)] : found;
       };
     }
   }
@@ -3583,7 +3696,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         result &&
         result.length === 0 &&
         typeof args[0] === 'string' &&
-        (args.length === 1 || args[1] === undefined || args[1] === document)
+        isComposerLookupRoot(args[1])
       ) {
         const kind = matchComposerBridgeKind(args[0]);
         if (kind) {
@@ -3594,6 +3707,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     },
   });
   if (baseJQuery.fn?.jquery) {
+    const nativeFind = baseJQuery.fn.find;
+    if (typeof nativeFind === 'function') {
+      baseJQuery.fn.find = function(sel){
+        const result = nativeFind.apply(this, arguments);
+        if (result && result.length === 0 && typeof sel === 'string') {
+          let hasRoot = false;
+          for (let i = 0; i < this.length; i++){
+            if (isComposerLookupRoot(this[i])) { hasRoot = true; break; }
+          }
+          if (hasRoot) {
+            const kind = matchComposerBridgeKind(sel);
+            if (kind) return this.pushStack([resolveHostComposerElement(kind)]);
+          }
+        }
+        return result;
+      };
+    }
     const nativeReady = baseJQuery.fn.ready;
     baseJQuery.fn.ready = function(fn){
       const targetDocument = this[0];
@@ -3704,7 +3834,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.deleteLorebookEntries = deleteWorldbookEntries;
   window.getScriptId = getScriptId;
   window.getScriptName = getScriptName;
-  Object.assign(window, { getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, getRequestHeaders });
+  Object.assign(window, { getScriptInfo, replaceScriptInfo, getButtonEvent, getScriptButtons, replaceScriptButtons, appendInexistentScriptButtons, getRequestHeaders });
   window.getIframeName = getIframeName;
   window.getCurrentCharacterName = getCurrentCharacterName;
   window.getCharData = getCharData;

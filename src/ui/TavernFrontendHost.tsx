@@ -54,7 +54,7 @@ interface TavernFrontendHostProps {
   onGetWorldbook?: (bookName: string) => Promise<{ found: boolean; entries: SandboxWorldbookEntry[] }>;
   onReplaceWorldbook?: (bookName: string, entries: SandboxWorldbookEntry[], allowEmpty?: boolean) => void;
   onMutateMessages?: SandboxMessageMutator;
-  onScriptError?: (scriptName: string, message: string) => void;
+  onScriptError?: (scriptName: string, message: string, detail?: string) => void;
 }
 
 /** Manual template preview in Settings. Card helper scripts run in the shared runtime. */
@@ -166,8 +166,9 @@ export function TavernFrontendHost({
         }
       } else if (msg.type === 'tavern:scriptError' && typeof msg.message === 'string') {
         const name = typeof msg.scriptName === 'string' ? msg.scriptName : 'script';
+        const detail = typeof msg.detail === 'string' ? msg.detail : undefined;
         setHostLog(`脚本异常 [${name}]：${msg.message}`);
-        onScriptError?.(name, msg.message);
+        onScriptError?.(name, msg.message, detail);
       } else if (msg.type === 'tavern:toast' && typeof msg.text === 'string' && msg.text.trim()) {
         setHostLog(`卡片提示：${msg.text.trim()}`);
       }
