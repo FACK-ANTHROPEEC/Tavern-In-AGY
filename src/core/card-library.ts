@@ -17,6 +17,30 @@ export interface CardLibraryEntry {
   importedAt?: string;
 }
 
+export interface ReplaceableCharacterCard {
+  id: string;
+  importedAt: string;
+  avatar?: string;
+  avatarDataUrl?: string;
+}
+
+/**
+ * In-place character card replacement (aligned with SillyTavern's `preserved_name` import flow):
+ * keeps the original card `id` and `importedAt` so all chats, multi-slot saves, MVU history,
+ * favorites, and dynamic archives remain intact, while preserving the old portrait when updating
+ * from an imageless JSON card.
+ */
+export function mergeReplacedCharacterCard<T extends ReplaceableCharacterCard>(existing: T, incoming: T): T {
+  const hasIncomingPortrait = Boolean(incoming.avatarDataUrl);
+  return {
+    ...incoming,
+    id: existing.id,
+    importedAt: existing.importedAt,
+    avatarDataUrl: hasIncomingPortrait ? incoming.avatarDataUrl : existing.avatarDataUrl,
+    avatar: hasIncomingPortrait ? incoming.avatar : (incoming.avatar ?? existing.avatar),
+  };
+}
+
 function normalizeSearchText(value: string) {
   return value.normalize('NFKC').toLowerCase();
 }

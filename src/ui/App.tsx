@@ -1231,10 +1231,9 @@ export function AppView() {
     }
   }
 
-  async function handleCardUpload(e: React.ChangeEvent<HTMLInputElement>) {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setStatusMsg(`正在解析角色卡 ${file.name}...`);
+  async function uploadCardFile(file: File, replaceTarget?: { id: string; name: string }) {
+    const actionLabel = replaceTarget ? `更新角色卡「${replaceTarget.name}」` : `导入角色卡 ${file.name}`;
+    setStatusMsg(`正在解析 ${file.name}...`);
     try {
       const isPng = file.name.toLowerCase().endsWith('.png');
       let jsonText: string;
@@ -1249,23 +1248,41 @@ export function AppView() {
       }
       const staged = await stageUploadText(jsonText, `角色卡 ${file.name}`);
       if (!staged) return;
-      setStatusMsg(`正在保存角色卡 ${file.name}...`);
+      setStatusMsg(`正在保存 ${file.name}...`);
       const ok = await callTool('story_app_import_card', {
         filename: file.name,
         ...staged,
         avatarDataUrl,
         isPng: false,
-        setActive: true,
+        setActive: replaceTarget ? false : true,
+        ...(replaceTarget ? { replaceCardId: replaceTarget.id } : {}),
       });
       if (ok) {
-        setCardLibraryEpoch((rev) => rev + 1);
-        setStatusMsg(`已导入并启用角色卡: ${file.name}`);
+        if (replaceTarget) {
+          setCardAvatarRefresh((rev) => rev + 1);
+          setStatusMsg(`已更新角色卡「${replaceTarget.name}」（原聊天记录与存档已保留）`);
+        } else {
+          setCardLibraryEpoch((rev) => rev + 1);
+          setStatusMsg(`已导入并启用角色卡: ${file.name}`);
+        }
       }
     } catch (err) {
-      setStatusMsg(`导入角色卡失败: ${err instanceof Error ? err.message : String(err)}`);
+      setStatusMsg(`${actionLabel}失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function handleCardUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      await uploadCardFile(file);
     } finally {
       e.target.value = '';
     }
+  }
+
+  async function handleCardReplace(id: string, name: string, file: File) {
+    await uploadCardFile(file, { id, name });
   }
 
   async function handlePresetUpload(e: React.ChangeEvent<HTMLInputElement>) {
@@ -3318,9 +3335,11 @@ export function AppView() {
                 activeId={data.config.activeCardId}
                 activateDisabled={regexBusy || Boolean(pendingSend)}
                 deleteDisabled={regexBusy}
+                replaceDisabled={regexBusy || Boolean(pendingSend)}
                 loadAvatars={loadCardAvatars}
                 requestFavorites={requestCardFavorites}
                 onSelect={(id) => void callTool('story_app_update_config', { activeCardId: id })}
+                onReplace={(id, name, file) => void handleCardReplace(id, name, file)}
                 onDelete={(id) => void callTool('story_app_delete_asset', { kind: 'card', id })}
               />
 

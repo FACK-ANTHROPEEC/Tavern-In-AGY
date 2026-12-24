@@ -6,7 +6,7 @@ tools:
   - manage_subagents
   - send_message
   - call_mcp_tool
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: true
 subagent: false
 model: inherit

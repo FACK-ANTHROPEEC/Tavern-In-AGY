@@ -197,7 +197,7 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
       expect(readTools(file).slice().sort(), file).toEqual(['send_message']);
       // `call_mcp_tool` is not a registry component; listing it breaks the host's agent loading.
       expect(readTools(file), file).not.toContain('call_mcp_tool');
-      expect(frontmatter, file).toMatch(/^excludeDefaultComponents:\s*true$/m);
+      expect(frontmatter, file).toMatch(/^excludeDefaultComponents:\s*false$/m);
       expect(frontmatter, file).toMatch(/^mainAgent:\s*false$/m);
       expect(frontmatter, file).toMatch(/^subagent:\s*true$/m);
       expect(frontmatter, file).toMatch(/^model:\s*inherit$/m);
@@ -210,7 +210,7 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     expect(readTools('story-director.md').slice().sort()).toEqual([
       'call_mcp_tool', 'invoke_subagent', 'manage_subagents', 'send_message',
     ]);
-    expect(director).toMatch(/^excludeDefaultComponents:\s*true$/m);
+    expect(director).toMatch(/^excludeDefaultComponents:\s*false$/m);
     expect(director).toMatch(/^mainAgent:\s*true$/m);
     expect(director).toMatch(/^subagent:\s*false$/m);
     expect(director).toMatch(/^model:\s*inherit$/m);

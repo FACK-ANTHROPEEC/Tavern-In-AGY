@@ -1,4 +1,4 @@
-import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
+import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard } from '../core/card-library.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -33,7 +33,7 @@ import {
 } from './table-db-runner.js';
 import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import { commitStoryTurn } from './commit-turn.js';
-import { proxyChatApi } from './external-api-proxy.js';
+import { proxyChatApi } from './external-api-client.js';
 import {
   buildSanitizedImBridgeStatus,
   dispatchImTurnOutput,
@@ -115,7 +115,7 @@ import {
   type TavernHelperScript,
 } from '../core/types.js';
 
-export { validateExternalProxyTargetUrl } from './external-api-proxy.js';
+export { validateExternalProxyTargetUrl } from './external-api-client.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2271,7 +2271,7 @@ registerAppAction(
   'story_app_import_card',
   {
     title: 'Import Character Card',
-    description: 'Import a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
+    description: 'Import or in-place replace a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
     inputSchema: {
       filename: z.string(),
       contentBase64: z.string().optional(),
@@ -2280,10 +2280,17 @@ registerAppAction(
       avatarDataUrl: z.string().optional(),
       isPng: z.boolean().optional(),
       setActive: z.boolean().optional(),
+      replaceCardId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive }) => {
+  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive, replaceCardId }) => {
+    const trimmedReplaceId = replaceCardId?.trim();
+    const existingCard = trimmedReplaceId ? storage.getCard(trimmedReplaceId) : null;
+    if (trimmedReplaceId && !existingCard) {
+      throw new Error(`Character card not found: ${trimmedReplaceId}`);
+    }
+
     const fallbackName = filename.replace(/\.(png|json)$/i, '');
     let card: CharacterCard;
     if (uploadId || jsonText !== undefined) {
@@ -2300,13 +2307,26 @@ registerAppAction(
     } else {
       throw new Error('Missing card payload (expected jsonText, uploadId, or contentBase64)');
     }
+
+    if (existingCard) {
+      card = mergeReplacedCharacterCard(existingCard, card);
+    }
+
     storage.saveCard(card);
-    if (setActive !== false) {
+    if (existingCard) {
+      const cfg = storage.getConfig();
+      if (cfg.activeCardId === card.id) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        clearAllLeases(shared);
+        storage.saveSession(shared);
+        syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+      }
+    } else if (setActive !== false) {
       const cfg = storage.saveConfig({ activeCardId: card.id });
       syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
     }
     return {
-      content: [{ type: 'text', text: `Imported card ${card.name}` }],
+      content: [{ type: 'text', text: existingCard ? `Updated card ${card.name}` : `Imported card ${card.name}` }],
       structuredContent: importBootstrapPayload(card),
     };
   },

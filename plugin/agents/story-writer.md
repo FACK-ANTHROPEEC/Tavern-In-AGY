@@ -3,7 +3,7 @@ name: story-writer
 description: "纯净互动小说写作模式：自动读取侧边栏当前激活的角色卡、风格预设与世界书，并实时驱动状态栏与 JSONL 剧情楼层。"
 tools:
   - send_message
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: false
 subagent: true
 model: inherit

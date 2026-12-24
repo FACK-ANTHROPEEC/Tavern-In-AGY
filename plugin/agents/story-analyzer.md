@@ -3,7 +3,7 @@ name: story-analyzer
 description: "后台周期档案分析子智能体：基于增量剧情与参考设定更新当前周目的动态世界书档案，写完即毁，不污染主对话窗口。"
 tools:
   - send_message
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: false
 subagent: true
 model: inherit

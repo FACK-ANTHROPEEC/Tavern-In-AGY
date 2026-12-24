@@ -17,7 +17,7 @@ import { withHelperScriptIds } from '../src/core/helper-scripts.js';
 import { reloadSandboxDefaults, buildHelperScriptsStageHtml, buildSandboxedSrcDoc, sanitizeHelperScriptForInlineStage } from '../src/ui/sandbox-shim';
 import { createChatApiFetch, replyToApiProxy } from '../src/ui/sandbox-api-proxy';
 import { createContextEventSource, ST_EVENT_TYPES } from '../src/ui/st-context';
-import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-proxy.js';
+import { proxyChatApi, validateExternalProxyTargetUrl } from '../src/agy/external-api-client.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';

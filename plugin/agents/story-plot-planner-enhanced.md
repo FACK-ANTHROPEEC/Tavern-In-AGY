@@ -3,7 +3,7 @@ name: story-plot-planner-enhanced
 description: "加强版剧情导演子智能体（阶段目标生成器，可选）：内置强力破甲词，按楼层周期维护长期 / 中期 / 短期目标账本并下达本轮推进指令，不写正文；用满轮数或上下文超限后才销毁重建。"
 tools:
   - send_message
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: false
 subagent: true
 model: inherit

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary, parseCardLibraryPageInput } from '../src/core/card-library.js';
+import { CardAvatarCache, batchCardAvatars, getCardLibraryPage, indexCardLibrary, mergeReplacedCharacterCard, parseCardLibraryPageInput } from '../src/core/card-library.js';
 
 const cards = Array.from({ length: 100 }, (_, i) => ({
   id: String(i),
@@ -97,5 +97,47 @@ describe('character card library', () => {
     favorites.delete('0');
     expect(getCardLibraryPage(index, '', 1, favorites)).toMatchObject({ count: 20, page: 0, pageCount: 1 });
     expect(getCardLibraryPage(index, '', 1, new Set())).toMatchObject({ count: 0, page: 0, pageCount: 1 });
+  });
+
+  it('merges in-place card replacement while preserving id, importedAt, and portrait fallback for JSON cards', () => {
+    const existing = {
+      id: 'card-keep',
+      name: 'Old Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'old.png',
+      avatarDataUrl: 'data:image/png;base64,OLD',
+      description: 'old desc',
+    };
+    const fromJson = mergeReplacedCharacterCard(existing, {
+      id: 'card-new-uuid',
+      name: 'New Name',
+      importedAt: '2026-12-24T00:00:00.000Z',
+      description: 'new desc',
+    });
+    expect(fromJson).toEqual({
+      id: 'card-keep',
+      name: 'New Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'old.png',
+      avatarDataUrl: 'data:image/png;base64,OLD',
+      description: 'new desc',
+    });
+
+    const fromPng = mergeReplacedCharacterCard(existing, {
+      id: 'card-new-uuid-2',
+      name: 'New PNG Name',
+      importedAt: '2026-12-24T01:00:00.000Z',
+      avatar: 'new.png',
+      avatarDataUrl: 'data:image/png;base64,NEW',
+      description: 'png desc',
+    });
+    expect(fromPng).toEqual({
+      id: 'card-keep',
+      name: 'New PNG Name',
+      importedAt: '2026-01-01T00:00:00.000Z',
+      avatar: 'new.png',
+      avatarDataUrl: 'data:image/png;base64,NEW',
+      description: 'png desc',
+    });
   });
 });

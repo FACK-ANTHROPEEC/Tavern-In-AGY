@@ -63,7 +63,7 @@ import {
   type StoryTurn,
   type TavernConfig,
 } from '../core/types.js';
-import { proxyChatApi } from './external-api-proxy.js';
+import { proxyChatApi } from './external-api-client.js';
 import {
   buildSharedExternalApiPayload,
   enqueueStoryWork,

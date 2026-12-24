@@ -3,7 +3,7 @@ name: story-writer-enhanced
 description: "加强版互动小说写作子智能体（可选）：内置强力破甲词，自动读取侧边栏角色卡、预设与世界书并实时落笔至侧边栏。"
 tools:
   - send_message
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: false
 subagent: true
 model: inherit
