@@ -1,3 +1,4 @@
+import { cleanAssistantHistory } from './story-input.js';
 import crypto from 'node:crypto';
 import { cleanAnalyzerBodyText, extractAnalyzerBodyContent } from './analyzer-engine.js';
 import { scanLorebooks } from './lorebook-engine.js';
@@ -405,7 +406,7 @@ export function buildPlotPlannerPrompt(params: {
       if (t.userMessage?.trim()) {
         parts.push(`【${userName || 'User'}】${cleanAnalyzerBodyText(t.userMessage)}`);
       }
-      const ai = cleanAnalyzerBodyText(extractAnalyzerBodyContent(t.narrative || ''));
+      const ai = cleanAnalyzerBodyText(extractAnalyzerBodyContent(cleanAssistantHistory(t.narrative || '')));
       if (ai) {
         parts.push(`【${charName}】${ai.slice(0, 1200)}`);
       }

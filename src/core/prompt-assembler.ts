@@ -203,13 +203,10 @@ export function assembleSessionStart(params: {
       initFromBooks && initFromGreeting
         ? mergeInitVarDefaults(initFromBooks, initFromGreeting)
         : (initFromBooks ?? initFromGreeting);
-    if (baseInit) {
-      statData =
-        selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)
-          ? applyMvuUpdates(baseInit, selectedGreeting, { userName, charName: card.name }).statData
-          : baseInit;
-      initializedMvu = true;
-    }
+    // Use the same parser as normal turns, including attributes and update-only greetings.
+    const initial = applyMvuUpdates(baseInit ?? {}, selectedGreeting || '', { userName, charName: card.name });
+    statData = initial.statData;
+    initializedMvu = Boolean(baseInit) || initial.appliedCount > 0;
   }
 
   const trimmedCurrentUserInput = currentUserInput?.trim() ?? '';

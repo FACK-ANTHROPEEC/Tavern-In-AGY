@@ -92,8 +92,8 @@ const PROMPT_OPTION_TAG_NAMES = [
   'prompt_options',
 ] as const;
 
-function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): string {
-  if (!input || !input.includes('<')) return input;
+function pairedPromptSpans(input: string, tagNames: readonly string[]): TextSpan[] {
+  if (!input || !input.includes('<')) return [];
   const protectedSpans = findProtectedSpans(input, {
     fencedCode: true,
     inlineCode: true,
@@ -103,6 +103,19 @@ function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): s
   for (const tagName of tagNames) {
     spans.push(...findNestedTagSpans(scannable, tagName));
   }
+  return spans;
+}
+
+/** Only a single unambiguous menu can be the target of a numbered reply. */
+export function promptOptionBody(input: string): string {
+  const spans = pairedPromptSpans(input, PROMPT_OPTION_TAG_NAMES);
+  if (spans.length !== 1) return '';
+  const { start, end } = spans[0];
+  return input.slice(input.indexOf('>', start) + 1, input.lastIndexOf('<', end - 1)).trim();
+}
+
+function stripPairedTagsForPrompt(input: string, tagNames: readonly string[]): string {
+  const spans = pairedPromptSpans(input, tagNames);
   if (spans.length === 0) return input;
   return removeSpans(input, spans).replace(/\n{3,}/g, '\n\n').trim();
 }

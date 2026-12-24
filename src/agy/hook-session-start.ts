@@ -4,8 +4,8 @@ import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-hand
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
-import { resolveRegexScripts, stripPromptOptionBlocks } from '../core/regex-engine.js';
-import { stripMemorySummaryTags } from '../core/memory-engine.js';
+import { resolveRegexScripts } from '../core/regex-engine.js';
+import { buildStoryInput } from '../core/story-input.js';
 import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
@@ -29,7 +29,6 @@ import {
   type Lorebook,
   type ScriptInjectedPrompt,
 } from '../core/types.js';
-import { LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
 
 export interface SessionStartInput {
   conversationId?: string;
@@ -301,12 +300,9 @@ export function handleSessionStart(
     : null;
 
   // Always auto-resume existing story turns for the active card (or pending fork if staged)
-  let resumedStoryBlock = '';
-  const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
   const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
   const resumeDepthOffset = pendingDirectorInput ? 1 : 0;
-  let greetingDepth = resumeDepthOffset;
   // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
   // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
   const pendingForkNow = storage.peekPendingFork();
@@ -317,56 +313,20 @@ export function handleSessionStart(
     if (pendingFork.statData) {
       session.statData = { ...pendingFork.statData };
     }
-    // The session's counter tracks the floors committed so far, so the bundle's turn-scoped
-    // bookkeeping (scan turn, post-history / cooldown marks) uses the real turn number.
-    session.turnCount = pendingFork.turns.length;
-    greetingDepth = countHistoryMessages(pendingFork.turns) + resumeDepthOffset;
-    for (const t of pendingFork.turns.slice(-LORE_SCAN_RECENT_TURNS)) {
-      if (t.userMessage) recentTurnTexts.push(t.userMessage);
-      if (t.narrative) {
-        const cleanNarrative = stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative));
-        if (cleanNarrative) recentTurnTexts.push(cleanNarrative);
-      }
-    }
-    resumedStoryBlock = storyLog.formatForForkResume(
-      pendingFork.turns,
-      card.name,
-      config.legacyUserName || config.userName || 'User',
-      {
-        maxContextTokens: 150_000,
-        memoryPlugin: config.memoryPlugin,
-        depthOffset: resumeDepthOffset,
-      },
-      activeRegexScripts,
-    );
-  } else {
-    const existingTurns = storyLog.readTurns(storyKeyForAnalysis);
-    session.turnCount = existingTurns.length;
-    greetingDepth = countHistoryMessages(existingTurns) + resumeDepthOffset;
-    if (existingTurns.length > 0) {
-      for (const t of existingTurns.slice(-LORE_SCAN_RECENT_TURNS)) {
-        if (t.userMessage) recentTurnTexts.push(t.userMessage);
-        if (t.narrative) {
-          const cleanNarrative = stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative));
-          if (cleanNarrative) recentTurnTexts.push(cleanNarrative);
-        }
-      }
-      resumedStoryBlock = storyLog.formatForForkResume(
-        existingTurns,
-        card.name,
-        config.legacyUserName || config.userName || 'User',
-        {
-          maxContextTokens: 150_000,
-          memoryPlugin: config.memoryPlugin,
-          depthOffset: resumeDepthOffset,
-        },
-        activeRegexScripts,
-      );
-    }
   }
-  if (pendingDirectorInput) {
-    recentTurnTexts.push(pendingDirectorInput);
-  }
+  const turns = pendingFork?.turns ?? storyLog.readTurns(storyKeyForAnalysis);
+  session.turnCount = turns.length;
+  const greetingDepth = countHistoryMessages(turns) + resumeDepthOffset;
+  const { userInput, history, scanMessages: recentTurnTexts } = buildStoryInput(
+    turns, pendingDirectorInput || '', config, card, storyKeyForAnalysis,
+  );
+  const resumedStoryBlock = storyLog.formatForForkResume(
+    history,
+    card.name,
+    config.legacyUserName || config.userName || 'User',
+    { maxContextTokens: 150_000, memoryPlugin: config.memoryPlugin, depthOffset: resumeDepthOffset },
+    activeRegexScripts,
+  );
 
   const chatAnalysisLorebook = analyzerEnabled
     ? storage.getChatAnalysisLorebook(storyKeyForAnalysis)
@@ -402,7 +362,7 @@ export function handleSessionStart(
     session,
     resumedStoryBlock,
     recentTurnTexts,
-    currentUserInput: pendingDirectorInput || undefined,
+    currentUserInput: userInput || undefined,
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
     directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),

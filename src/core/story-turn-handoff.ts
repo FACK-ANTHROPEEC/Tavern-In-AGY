@@ -17,6 +17,19 @@ export function formatTurnHandoff(turnId: string): string {
   return `[Current Story Turn] Copy the following exact value as the "turnId" argument of story_commit_turn. Do not reuse an older value, and do not retry if the turn is stale. turnId: ${turnId}`;
 }
 
+/** Retire planning work for the old turn without interrupting TableDB or archive jobs. */
+export function clearPlotHandoff(session: SessionRuntime): void {
+  session.pendingPlotPlan = undefined;
+  if (session.pendingAnalyzerQueue) {
+    const kept = session.pendingAnalyzerQueue.filter(job => job.kind !== 'plot_plan');
+    session.pendingAnalyzerQueue = kept.length ? kept : undefined;
+  }
+  if (session.activeAnalyzerJob?.kind === 'plot_plan') {
+    session.activeAnalyzerJob = undefined;
+    session.activeAnalyzerJobParts = undefined;
+  }
+}
+
 export function clearTurnHandoff(session: SessionRuntime): void {
   session.lastUserInputForCommit = undefined;
   session.lastTurnPersona = undefined;

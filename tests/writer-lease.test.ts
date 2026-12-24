@@ -21,7 +21,7 @@ import {
   formatLeaseWakeUp,
   resolveLeasePolicy,
 } from '../src/core/writer-lease.js';
-import { resolveTableDatabaseConfig, type AgentLease, type StoryTurn } from '../src/core/types.js';
+import { createDefaultConfig, resolvePlotPlannerConfig, resolveTableDatabaseConfig, type AgentLease, type StoryTurn } from '../src/core/types.js';
 
 function leaseFixture(overrides: Partial<AgentLease> = {}): AgentLease {
   return {
@@ -54,7 +54,7 @@ describe('lease policy core', () => {
     const turns = [turn(1, '第一层正文。'), turn(2, '第二层正文。')];
     const hash = computeServedFloorsHash(turns, 1);
     const base = {
-      policy: resolveLeasePolicy({}, 'writer'),
+      policy: resolveLeasePolicy(createDefaultConfig(), 'writer'),
       storyKey: 'hero',
       contextSignature: 'sig',
       measuredContextTokens: 0,
@@ -530,6 +530,7 @@ describe('writer and planner leases across turns', () => {
   it('leases the plot planner too: reuses it, counts committed plans and retires it at the turn threshold', async () => {
     storage.saveConfig({
       plotPlanner: {
+        ...resolvePlotPlannerConfig(),
         enabled: true,
         contextTurns: 6,
         includeTableDbContext: false,
@@ -761,7 +762,7 @@ describe('writer and planner leases across turns', () => {
   });
 
   it('retires the planner lease with a kill instruction when the plot planner is switched off', () => {
-    const plotOn = { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' };
+    const plotOn = { ...resolvePlotPlannerConfig(), enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' };
     const plotOff = { ...plotOn, enabled: false };
     storage.saveConfig({ plotPlanner: plotOn });
     const plannerConv = 'sub-plot-1';
@@ -822,7 +823,7 @@ describe('writer and planner leases across turns', () => {
     });
     storage.saveConfig({
       activeLorebookIds: ['book-big'],
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+      plotPlanner: { ...resolvePlotPlannerConfig(), enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
     });
     markerOf('大词'); // the director enqueues this turn's plot_plan job
 
@@ -879,6 +880,8 @@ describe('writer and planner leases across turns', () => {
 
     // Waking the leased writer injects the delta through the hook, like its first bundle.
     const wake = { conversationId: writerConv, rootConversationId: mainWindow, lastUserInput: formatLeaseWakeUp('writer', turnId), invocationNum: 1 };
+    expect(handlePreInvocation({ ...wake, rootConversationId: 'foreign-root' }, storage)).toEqual({});
+    expect(storage.getSession('default').lastDeltaPullTurnId).not.toBe(turnId);
     const injected = handlePreInvocation(wake, storage);
     const text = injected.injectSteps?.map((s) => s.systemMessage.systemMessage).join('\n') ?? '';
     expect(text).toContain('[Current Story Turn · Delta]');
@@ -896,7 +899,7 @@ describe('writer and planner leases across turns', () => {
 
   it('injects the plot-planner task into a woken planner instead of a tool result', async () => {
     storage.saveConfig({
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
+      plotPlanner: { ...resolvePlotPlannerConfig(), enabled: true, contextTurns: 6, includeTableDbContext: false, enableChronicleRecall: false, customPrompt: '' },
     });
     const plannerConv = 'sub-plot-1';
     markerOf('第一句');
@@ -1001,7 +1004,7 @@ describe('writer and planner leases across turns', () => {
     storage.saveConfig({
       activeLorebookIds: ['book-lh'],
       tableDatabase: resolveTableDatabaseConfig({ enabled: true }),
-      plotPlanner: { enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', interval: 1 },
+      plotPlanner: { ...resolvePlotPlannerConfig(), enabled: true, contextTurns: 6, includeTableDbContext: true, enableChronicleRecall: true, customPrompt: '', interval: 1 },
     });
     const db = createStoryTableDatabaseState('hero', 'hero', buildDefaultTableTemplate());
     applyTableEditCommands(db, ['sheet_chronicle'], [
@@ -1190,6 +1193,7 @@ describe('writer and planner leases across turns', () => {
   it('never reuses or kills another root window\'s writer/planner leases when dispatching from a new window', async () => {
     storage.saveConfig({
       plotPlanner: {
+        ...resolvePlotPlannerConfig(),
         enabled: true,
         contextTurns: 6,
         includeTableDbContext: false,
@@ -1244,6 +1248,54 @@ describe('writer and planner leases across turns', () => {
     expect(win2Marker).toContain('Role="Story Plot Planner"');
     expect(storage.getSession('default').writerLease).toBeUndefined();
     expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('routes a repeated chat retry exactly once when the host advances its USER_INPUT step', async () => {
+    const transcriptPath = path.join(dataDir, 'retry.jsonl');
+    const send = (step_index: number, invocationNum = 1) => {
+      fs.appendFileSync(transcriptPath, JSON.stringify({ type: 'USER_INPUT', step_index, content: '继续' }) + '\n');
+      return handlePreInvocation({ conversationId: mainWindow, lastUserInput: '继续', invocationNum, transcriptPath }, storage)
+        .injectSteps?.[0]?.systemMessage.systemMessage;
+    };
+    const id = turnIdOf(send(1)!);
+    bootWriter(id);
+    await call('story_commit_turn', { turnId: id, narrative: '第一楼。' });
+    expect(send(1)).toBeUndefined();
+    expect(send(2)).toContain('Router · Reuse');
+    expect(send(2, 2)).toBeUndefined();
+    // No reply. A different transcript step with identical input is a real retry.
+    expect(send(3)).toContain('Router · Replace');
+    expect(send(3)).toBeUndefined();
+  });
+
+  it('revokes in-flight work on window takeover, preserving same-window work and background jobs', async () => {
+    const firstId = turnIdOf(markerOf('第一轮'));
+    bootWriter(firstId);
+    await call('story_commit_turn', { turnId: firstId, narrative: '保留这楼' });
+    const second = turnIdOf(markerOf('第二轮'));
+    pre('/rp');
+    expect(storage.getSession('default').lastTurnPersona).toBeDefined();
+    expect(handlePreInvocation({ conversationId: writerConv, lastUserInput: formatLeaseWakeUp('writer', second) }, storage)
+      .injectSteps).toBeDefined();
+    const shared = storage.getSession('default');
+    const job = {
+      kind: 'plot_plan', jobId: 'old', createdAt: Date.now(), cardId: 'hero', storyKey: 'hero',
+      taskKey: 'plot_plan', presetId: '', displayName: 'plot', source: 'auto', endOrdinal: 1,
+    } as const;
+    shared.activeAnalyzerJob = job;
+    shared.activeAnalyzerJobParts = ['expired'];
+    shared.pendingAnalyzerQueue = [job, { ...job, kind: 'table_db', jobId: 'keep' }];
+    storage.saveSession(shared);
+    handlePreInvocation({ conversationId: 'window-B', lastUserInput: '/rp' }, storage);
+    const transcriptPath = path.join(dataDir, 'late.jsonl');
+    fs.writeFileSync(transcriptPath, JSON.stringify({ type: 'PLANNER_RESPONSE', content: '旧窗口迟到的正文' }));
+    expect(await handleStopHook({ conversationId: writerConv, transcriptPath }, storage)).toEqual({});
+    const state = storage.getSession('default');
+    expect(state.activeAnalyzerJob).toBeUndefined();
+    expect(state.activeAnalyzerJobParts).toBeUndefined();
+    expect(state.pendingAnalyzerQueue?.map(job => job.jobId)).toEqual(['keep']);
+    expect(state.activeRpConversationId).toBe('window-B');
+    expect(new StoryLogStore(dataDir).readTurns('hero').map(t => t.narrative)).toEqual(['保留这楼']);
   });
 
   it('keeps reusing a healthy same-window writer across committed turns, and self-heals when a reuse turn never commits', async () => {

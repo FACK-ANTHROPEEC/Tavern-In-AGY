@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
 import {
   CURRENT_USER_INPUT_NOTICE,
   assembleSessionStart,
@@ -12,6 +12,7 @@ import { TavernStorage } from '../src/core/storage.js';
 import {
   createDefaultConfig,
   createDefaultState,
+  resolvePlotPlannerConfig,
   type CharacterCard,
   type Lorebook,
   type RegexScript,
@@ -43,6 +44,7 @@ function makeCard(overrides: Partial<CharacterCard> = {}): CharacterCard {
   return {
     id: 'card-sanitize',
     name: '诗子',
+    creatorNotes: '',
     description: '温柔严谨的专属执事女仆。',
     personality: '优雅沉稳',
     scenario: '午后书房',
@@ -312,5 +314,127 @@ describe('Prompt history sanitization and current user input notice', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('regressions after v0.11.2', () => {
+  let dir: string;
+  const card = makeCard({ id: 'case' });
+  const start = (directorMode = true, planner = false) => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'story-regression-'));
+    const storage = new TavernStorage(dir);
+    storage.saveCard(card);
+    storage.saveConfig({
+      enabled: true, activeCardId: card.id, directorMode, activeLorebookIds: ['book'],
+      plotPlanner: resolvePlotPlannerConfig({ enabled: planner, interval: 1 }),
+    });
+    storage.saveLorebook({
+      id: 'book', name: '测试', scanDepth: 6, tokenBudget: 2048, recursiveScanning: false,
+      maxRecursionSteps: 2, importedAt: '',
+      entries: ['秘境', '驿站'].map((key, i) => ({
+        uid: String(i + 1), comment: '地区', keys: [key], secondaryKeys: [], selective: false,
+        selectiveLogic: 0, constant: false, enabled: true, order: 10, position: 'after_char', content: 'BODY_' + i,
+      })),
+    });
+    const log = new StoryLogStore(dir);
+    const text = (out: ReturnType<typeof handlePreInvocation>) =>
+      out.injectSteps?.map(s => s.systemMessage.systemMessage).join('') ?? '';
+    const send = (lastUserInput: string, transcriptPath?: string) =>
+      text(handlePreInvocation({ conversationId: 'root', lastUserInput, transcriptPath }, storage));
+    const boot = (conversationId = 'writer', lastUserInput = '') =>
+      text(handleSessionStart({ conversationId, rootConversationId: 'root', lastUserInput }, storage));
+    send('/rp');
+    return { storage, log, send, boot };
+  };
+  afterEach(() => { if (dir) fs.rmSync(dir, { recursive: true, force: true }); });
+  const narrative = '前方岔路。<wave_options>1. 前往秘境 2. 返回驿站</wave_options>';
+  const options = ['前往秘境', '返回驿站'].map((text, i) => ({ label: String(i + 1), category: '', text }));
+
+  it.each(['选2', '第二个', '选择第2项', '2'])('resolves %s for fresh and reused writers without altering stored input', (input) => {
+    const { storage, log, send, boot } = start();
+    log.appendTurn(card.id, { userMessage: '上路', narrative, options });
+    send(input);
+    const fresh = boot();
+    const delta = buildTurnDelta({ storage, storyKey: card.id })!;
+    for (const prompt of [fresh, delta.text]) {
+      expect(prompt).toContain(input);
+      expect(prompt).toContain('返回驿站');
+      expect(prompt).toContain('BODY_1');
+      expect(prompt).not.toContain('前往秘境');
+      expect(prompt).not.toContain('BODY_0');
+    }
+    expect(storage.getSession('default').lastUserInputForCommit).toBe(input);
+    expect(log.readTurns(card.id)[0].narrative).toBe(narrative);
+  });
+
+  it('resolves inline numbered options from the selected opening without structured options', () => {
+    const { storage, send, boot } = start();
+    storage.saveCard({ ...card, alternateGreetings: [narrative] });
+    storage.saveConfig({ activeGreetingIndices: { [card.id]: 1 } });
+    send('选2');
+    const prompt = boot();
+    expect(prompt).toContain('返回驿站');
+    expect(prompt).not.toContain('前往秘境');
+  });
+
+  it('keeps non-selection numbers and out-of-range choices literal', () => {
+    const { log, send, boot } = start();
+    log.appendTurn(card.id, { narrative, options });
+    send('我买第二个苹果');
+    expect(boot()).not.toContain('返回驿站');
+    send('选3');
+    expect(boot('next')).not.toContain('返回驿站');
+  });
+
+  it('strips only exact paired tags, including nested and self-closing combinations', () => {
+    const keep = '<actions-log>归还钥匙</actions-log><choices:history>出门</choices:history>';
+    expect(stripPromptOptionBlocks(keep + '<actions type="a"><actions/>隐藏</actions>')).toBe(keep);
+  });
+
+  it('cleans fallback summaries before flattening the markup without changing player text', () => {
+    const { log } = start();
+    log.appendTurn(card.id, { userMessage: '玩家提到驿站', narrative });
+    log.appendTurn(card.id, { userMessage: '继续', narrative: '走远了' });
+    const resume = log.formatForForkResume(log.readTurns(card.id), 'A', 'B',
+      { memoryPlugin: { enabled: true, recentFullFloors: 2 } });
+    expect(resume).toContain('玩家提到驿站');
+    expect(resume).toContain('前方岔路');
+    expect(resume).not.toContain('前往秘境');
+  });
+
+  it.each(['继续', '选2'])('cleans the planner scene and keyword scan for %s', input => {
+    const { log, send, boot } = start(true, true);
+    log.appendTurn(card.id, { narrative });
+    expect(send(input)).toContain('Two-Stage');
+    const plot = boot('planner', '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。');
+    expect(plot).toContain('前方岔路');
+    expect(plot).not.toContain('BODY_0');
+    expect(plot).not.toContain('前往秘境');
+    expect(plot.includes('BODY_1')).toBe(input === '选2');
+  });
+
+  it.each(['PLANNER_RESPONSE', 'MODEL_OUTPUT'])('cleans only %s transcript text in non-director lore scans', type => {
+    const { send } = start(false);
+    send('入场');
+    const transcript = path.join(dir, 'transcript.jsonl');
+    fs.writeFileSync(transcript, [
+      { type: 'USER_INPUT', step_index: 1, content: '<options>驿站</options>' },
+      { type, content: '前方岔路。<options>秘境</options><memory_summary>秘境</memory_summary>' },
+      { type: 'USER_INPUT', step_index: 2, content: '继续' },
+    ].map(obj => JSON.stringify(obj)).join('\n'));
+    const out = send('继续', transcript);
+    expect(out).toContain('BODY_1');
+    expect(out).not.toContain('BODY_0');
+  });
+
+  it('applies attributed opening MVU exactly once and accepts update-only openings', () => {
+    const render = (firstMessage: string, statData = {}) => assembleSessionStart({
+      config: createDefaultConfig(), card: makeCard({ firstMessage }), preset: null, lorebooks: [],
+      session: makeSession({ statData }),
+    });
+    const opening = '<initvar>{"gold":50}</initvar><update type="change">_.add("gold", 25);</update>';
+    expect(render(opening).statData.gold).toBe(75);
+    expect(render(opening, { gold: 75 }).statData.gold).toBe(75);
+    expect(render('<update>_.set("gold", 75);</update>').statData.gold).toBe(75);
   });
 });

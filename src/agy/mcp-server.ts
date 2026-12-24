@@ -2,7 +2,7 @@ import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedChara
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearTurnHandoff } from '../core/story-turn-handoff.js';
+import { clearPlotHandoff, clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -348,10 +348,7 @@ function initCardMvuIfEmpty(
   extraLorebooks: Lorebook[] = [],
 ): Record<string, unknown> {
   const { base, selectedGreeting } = resolveCardBaseInitVar(card, userName, greetingIndex, extraLorebooks);
-  if (selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)) {
-    return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
-  }
-  return base;
+  return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
 }
 
 function getActiveStoryKey(config: TavernConfig): string {
@@ -629,7 +626,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.11.2';
+export const RUNTIME_VERSION = '0.11.3';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -3353,16 +3350,8 @@ registerAppAction(
     }
     if (patch.directorMode === false) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
-      shared.pendingPlotPlan = undefined;
-      // Director Mode off: the leased writer and planner must not survive into another mode.
+      clearPlotHandoff(shared);
       clearAllLeases(shared);
-      if (shared.pendingAnalyzerQueue) {
-        const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
-        shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
-      }
-      if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
-        shared.activeAnalyzerJob = undefined;
-      }
       storage.saveSession(shared);
     }
     // When switching active card, restore active chat slot's statData or card [initvar]
@@ -4839,14 +4828,7 @@ registerAppAction(
       patch.plotPlanner = nextPlot;
       if (!nextPlot.enabled) {
         const shared = storage.getSession(DEFAULT_SESSION_ID);
-        shared.pendingPlotPlan = undefined;
-        if (shared.pendingAnalyzerQueue) {
-          const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
-          shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
-        }
-        if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
-          shared.activeAnalyzerJob = undefined;
-        }
+        clearPlotHandoff(shared);
         storage.saveSession(shared);
       }
     }
