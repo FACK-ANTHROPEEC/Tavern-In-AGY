@@ -125,7 +125,7 @@ npm run install:plugin   # Builds the dependency-free bundle and installs it ato
 ```
 
 ### Getting Started
-1. Refresh `tavern-in-agy` under Antigravity's **MCP Servers** settings (restart Antigravity once on first install or if the side pane still shows a cached UI);
+1. Restart Antigravity after installation;
 2. Open any new chat window and send **`/rp`** — the warm ink reader opens on the right and binds *only that window* to Director Mode;
 3. Import and activate your local Character Card, Preset, and World Info in the side pane, then chat normally in the window (or directly from the reader composer);
 4. Send **`/rp off`** anytime to exit RP mode for that window.
@@ -139,7 +139,7 @@ npm run install:plugin   # Builds the dependency-free bundle and installs it ato
 
 Updates only replace program code and manifests—your imported cards, favorites, personas, presets, and saves inside `~/.gemini/antigravity/plugin_data/tavern-in-agy` (`${PLUGIN_DATA}`) are **never overwritten**. Legacy data stored inside an older install directory is migrated to this external data directory automatically on first run.
 
-After updating, refresh `tavern-in-agy` under Antigravity's **MCP Servers** settings and reopen the side pane (or restart Antigravity if the cached UI persists).
+Restart Antigravity after updating to load the new version.
 
 ### Uninstall
 

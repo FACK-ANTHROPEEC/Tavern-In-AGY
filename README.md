@@ -123,7 +123,7 @@ npm run install:plugin   # 自动构建免依赖发行包并原子安装（无�
 ```
 
 ### 上手使用
-1. 安装后前往 Antigravity 的 **MCP Servers** 设置刷新 `tavern-in-agy`（首次安装未识别到或界面缓存旧版本时，重启一次 Antigravity）；
+1. 安装完成后重启 Antigravity；
 2. 打开任意新对话窗口，输入 **`/rp`** 回车，右侧将弹出暖墨阅读器并将**仅当前这一个窗口**绑定为单窗口导演模式；
 3. 在侧边栏的「角色」「预设」「世界书」页导入并激活你的本地文件，直接在对话窗口（或侧边栏输入框）发话即可开始演绎；
 4. 随时输入 **`/rp off`** 即可退出当前窗口的 RP 模式。
@@ -137,7 +137,7 @@ npm run install:plugin   # 自动构建免依赖发行包并原子安装（无�
 
 更新只会覆盖程序代码与插件清单，**绝不会覆盖**插件数据目录 `~/.gemini/antigravity/plugin_data/tavern-in-agy`（`${PLUGIN_DATA}`）中的角色卡、收藏、玩家人设、预设与存档；旧版遗留的安装目录内 `data/` 会在首次运行新安装器时自动迁移到该外部数据目录。
 
-更新完成后，在 Antigravity 的 **MCP Servers** 设置中刷新 `tavern-in-agy` 并重开右侧边栏即可；如遇页面版本未刷新，重启一次 Antigravity。
+更新完成后，重启 Antigravity 即可加载新版本。
 
 ### 卸载
 

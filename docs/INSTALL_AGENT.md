@@ -34,7 +34,7 @@
    - macOS / Linux：在该解压目录执行
      sh ./install.sh
 4. 不要覆盖或删除 ~/.gemini/antigravity/plugin_data/tavern-in-agy 里的任何用户数据；不要强制退出 Antigravity。
-5. 安装成功后，读取 ~/.gemini/config/plugins/tavern-in-agy/plugin.json 和 .tavern-install.json，核对版本号与刚下载的版本一致。然后告诉我：需要去 Antigravity 的 MCP Servers 设置里刷新 tavern-in-agy，并重开右侧边栏（如果界面仍显示旧版本，重启一次 Antigravity）。
+5. 安装成功后，读取 ~/.gemini/config/plugins/tavern-in-agy/plugin.json 和 .tavern-install.json，核对版本号与刚下载的版本一致。然后告诉我：安装已完成，需要重启 Antigravity 以加载新版本。
 ```
 
 ## 3. 手动安装与覆盖更新
@@ -76,13 +76,9 @@ sh ./install.sh --json
 5. 再次逐文件校验哈希，失败自动回滚旧版本并输出“已自动回滚”。
    - 如果 Windows 因文件被占用无法重命名目录，会自动降级为“先完整备份、再原位覆盖”策略。
 
-### 步骤 D：让 Antigravity 加载新版本
+### 步骤 D：重启 Antigravity 加载新版本
 
-安装完成后**无需立即退出 Antigravity**，但当前已加载的 MCP Server 进程仍是旧内存代码，因此：
-
-1. 打开 Antigravity 的 **MCP Servers** 设置，找到 `tavern-in-agy` 并点击 **Refresh / 重启**（若找不到刷新入口，直接重启 Antigravity）；
-2. 关闭并重新打开右侧 TavernInAGY 边栏，确认界面右上角版本号与刚安装的 `plugin.json` 版本一致；
-3. 新开一个对话输入 `/rp` 验证。
+安装器输出 `TavernInAGY v<版本> 安装完成，请重启 Antigravity。` 即表示安装成功。当前已加载的 MCP Server 进程仍是旧内存代码，**请重启 Antigravity**，随后打开右侧 TavernInAGY 边栏，确认界面右上角版本号与刚安装的 `plugin.json` 一致（可新开对话输入 `/rp` 验证）。
 
 ## 4. 卸载
 

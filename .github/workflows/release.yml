@@ -57,28 +57,44 @@ jobs:
           if [[ "${RELEASE_TAG}" == *-* ]]; then
             PRERELEASE_FLAG="--prerelease"
           fi
-          NOTES=$(cat <<EOF
-          ## TavernInAGY ${RELEASE_TAG}
 
-          免编译、免 \`node_modules\` 独立发行包（后端 esbuild 预打包 + 单文件前端 UI + 跨平台安装/卸载脚本）。
+          # 1. Generate update summary from commits/PRs since the previous release.
+          SUMMARY=$(gh api "repos/${GH_REPO}/releases/generate-notes" -X POST \
+            -f tag_name="${RELEASE_TAG}" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq '.body' 2>/dev/null || true)
+          if [ -z "${SUMMARY}" ] || [ "${SUMMARY}" = "null" ]; then
+            PREV_TAG=$(git tag --merged HEAD --sort=-version:refname | grep -v -x "${RELEASE_TAG}" | head -n 1 || true)
+            if [ -n "${PREV_TAG}" ]; then
+              SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 30 "${PREV_TAG}..HEAD" || true)
+            fi
+            if [ -z "${SUMMARY}" ]; then
+              SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 15 HEAD)
+            fi
+          fi
 
-          ### 安装与更新（推荐）
-          1. 下载 \`tavern-in-agy-v*.zip\` 并完整解压到任意临时目录（不要在 \`~/.gemini/config/plugins/\` 内解压）。
-          2. 安装或覆盖更新（旧数据自动保留）：
-             - Windows: \`powershell -NoProfile -ExecutionPolicy Bypass -File .\\install.ps1\`
-             - macOS / Linux: \`sh ./install.sh\`
-          3. 在 Antigravity 的 MCP Servers 中刷新 \`tavern-in-agy\` 并重开右侧边栏（或重启 Antigravity）。
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## 本次更新摘要"
+            echo ""
+            echo "${SUMMARY}"
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 安装与更新"
+            echo "下载下方 \`tavern-in-agy-v*.zip\`（非 Source code）完整解压后运行（个人数据保留）："
+            echo "- Windows：\`powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1\`"
+            echo "- macOS / Linux：\`sh ./install.sh\`"
+            echo ""
+            echo "安装或升级完成后，请重启 Antigravity。"
+            echo ""
+            echo "### 卸载"
+            echo "- 保留角色卡与存档：运行 \`uninstall.ps1\`（Windows）或 \`sh ./uninstall.sh\`（macOS / Linux）。"
+            echo "- 连同用户数据删除：卸载时追加 \`--purge-data\`。"
+          } > "${NOTES_FILE}"
 
-          ### 卸载
-          - 默认保留角色卡与存档：运行 \`uninstall.ps1\`（Windows）或 \`sh ./uninstall.sh\`（macOS / Linux）。
-          - 连同用户数据一起删除：卸载时追加 \`--purge-data\`。
-
-          ### 校验
-          可用同名 \`.sha256\` 文件核对 ZIP 与 \`.bundle.gz\` 的 SHA-256。详细 Agent 安装指南见仓库 \`docs/INSTALL_AGENT.md\`。
-          EOF
-          )
           if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
-            gh release edit "${RELEASE_TAG}" --notes "${NOTES}" ${PRERELEASE_FLAG}
+            gh release edit "${RELEASE_TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
             gh release upload "${RELEASE_TAG}" \
               "dist-release/tavern-in-agy-v"*.zip \
               "dist-release/tavern-in-agy-v"*.zip.sha256 \
@@ -88,7 +104,7 @@ jobs:
           else
             gh release create "${RELEASE_TAG}" \
               --title "TavernInAGY ${RELEASE_TAG}" \
-              --notes "${NOTES}" \
+              --notes-file "${NOTES_FILE}" \
               ${PRERELEASE_FLAG} \
               "dist-release/tavern-in-agy-v"*.zip \
               "dist-release/tavern-in-agy-v"*.zip.sha256 \

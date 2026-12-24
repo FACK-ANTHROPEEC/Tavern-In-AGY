@@ -53,11 +53,7 @@ try {
   if (opts.json) {
     console.log(JSON.stringify(result));
   } else {
-    console.log(`已安装 TavernInAGY v${result.version} 到：${result.destination}`);
-    console.log(`安装模式：${result.replacement === 'in-place' ? '原位安全覆盖' : '整目录原子替换'}${result.backup ? `（旧版本备份：${result.backup}）` : ''}`);
-    console.log('插件为免 node_modules 独立包，不会修改或链接你的源码目录；个人角色卡、存档与设置均保留在 plugin_data 数据目录。');
-    console.log('插件已在安装过程中重新启用，但安装过程没有关闭 Antigravity。');
-    console.log('请前往 Antigravity 的「MCP Servers」刷新 tavern-in-agy 并重开右侧边栏（或直接重启 Antigravity）以加载新版本。');
+    console.log(`TavernInAGY v${result.version} 安装完成，请重启 Antigravity。`);
   }
 } catch (error) {
   console.error(`安装失败：${error.message}`);
