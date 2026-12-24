@@ -9,6 +9,8 @@ import {
   installPanelBridge,
   buildSandboxedSrcDoc,
   normalizeSandboxMessageOps,
+  replyToHelperControl,
+  type SandboxHelperControlHandler,
   type SandboxMessageMutator,
   type SandboxRegexScript,
   type SandboxScopedVariables,
@@ -29,7 +31,10 @@ interface MvuZodRuntimeHostProps {
   panelScope?: string;
   onScriptButtonsSync?: (scriptId: string, buttons: TavernHelperScriptButton[]) => void;
   onApiProxy?: SandboxApiProxy;
+  onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
+  presetNames?: string[];
+  activePresetName?: string | null;
   onReadyChange?: (ready: boolean) => void;
   frontend: CardFrontendPayload | null;
   statData: Record<string, unknown>;
@@ -60,7 +65,10 @@ export function MvuZodRuntimeHost({
   panelScope,
   onScriptButtonsSync,
   onApiProxy,
+  onHelperControl,
   onExportFile,
+  presetNames,
+  activePresetName,
   onReadyChange,
   frontend,
   statData,
@@ -155,6 +163,8 @@ export function MvuZodRuntimeHost({
         onNotice?.(msg.text);
       } else if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:helperControl') {
+        replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
         void onExportFile?.({
           filename: msg.filename,
@@ -238,7 +248,7 @@ export function MvuZodRuntimeHost({
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
+  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onHelperControl, onExportFile, onScriptButtonsSync, onNotice, onSettlementPreview]);
 
   // Only abort in-flight prepareGeneration calls when the host actually unmounts,
   // never when callback props re-bind during a turn or stat update.
@@ -315,6 +325,8 @@ export function MvuZodRuntimeHost({
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       regexScripts,
+      presetNames,
+      activePresetName,
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scriptsSignature, widgetId, userName]);

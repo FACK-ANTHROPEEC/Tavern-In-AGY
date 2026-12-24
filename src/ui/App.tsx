@@ -60,6 +60,7 @@ import { buildChatRows, type ChatRowTarget } from './chat-rows';
 import {
   ensureHostJQuery,
   isProseBeautifierScript,
+  type SandboxHelperControlHandler,
   type SandboxMessageMutator,
   type SandboxMessageOp,
   type SandboxMessageResult,
@@ -485,6 +486,124 @@ export function AppView() {
     }
     return response;
   }, [proxyScope]);
+
+  const handleHelperControl = useCallback<SandboxHelperControlHandler>(async ({ op, payload }) => {
+    const app = appRef.current;
+    if (!app) return { ok: false, error: '侧栏尚未连接后端服务' };
+
+    const scheduleBootstrapSync = () => {
+      void callAppTool(app, 'story_app_bootstrap', {})
+        .then((res) => {
+          const next = res?.structuredContent as BootstrapData | undefined;
+          if (!res?.isError && next && next.config) {
+            setData((prev) => (prev ? { ...prev, ...next } : next));
+          }
+        })
+        .catch(() => {});
+    };
+
+    try {
+      if (op === 'regexGet') {
+        const res = await callAppTool(app, 'story_app_get_regexes', {
+          scope: payload.scope,
+          targetName: typeof payload.targetName === 'string' ? payload.targetName : undefined,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        return res?.isError ? { ok: false, error: '读取正则失败' } : { ok: true, data: sc };
+      }
+      if (op === 'regexReplace') {
+        const res = await callAppTool(app, 'story_app_replace_regexes', {
+          scope: payload.scope,
+          targetName: typeof payload.targetName === 'string' ? payload.targetName : undefined,
+          regexes: Array.isArray(payload.regexes) ? payload.regexes : [],
+          receiptOnly: true,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '保存正则失败' };
+        if (sc.changed) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookCreate') {
+        const res = await callAppTool(app, 'story_app_create_worldbook', {
+          name: String(payload.name ?? ''),
+          entries: Array.isArray(payload.entries) ? payload.entries : undefined,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '创建世界书失败' };
+        if (sc.created) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookDelete') {
+        const res = await callAppTool(app, 'story_app_delete_worldbook', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '删除世界书失败' };
+        if (sc.deleted) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'worldbookRebind') {
+        const res = await callAppTool(app, 'story_app_rebind_char_worldbooks', {
+          primary: payload.primary === null ? null : (typeof payload.primary === 'string' ? payload.primary : undefined),
+          additional: Array.isArray(payload.additional) ? payload.additional.map(String) : undefined,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '重绑世界书失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'presetGet') {
+        const res = await callAppTool(app, 'story_app_get_preset_full', {
+          name: String(payload.name ?? 'in_use'),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        return res?.isError ? { ok: false, error: '读取预设失败' } : { ok: true, data: sc };
+      }
+      if (op === 'presetReplace') {
+        const res = await callAppTool(app, 'story_app_replace_preset', {
+          name: String(payload.name ?? 'in_use'),
+          preset: payload.preset && typeof payload.preset === 'object' ? payload.preset : {},
+          createIfMissing: Boolean(payload.createIfMissing),
+          receiptOnly: true,
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '保存预设失败' };
+        if (sc.changed) scheduleBootstrapSync();
+        return { ok: true, data: sc };
+      }
+      if (op === 'presetLoad') {
+        const res = await callAppTool(app, 'story_app_load_preset_by_name', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '切换预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, name: String(payload.name ?? ''), ...sc } };
+      }
+      if (op === 'presetDelete') {
+        const res = await callAppTool(app, 'story_app_delete_preset_by_name', {
+          name: String(payload.name ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '删除预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, ...sc } };
+      }
+      if (op === 'presetRename') {
+        const res = await callAppTool(app, 'story_app_rename_preset', {
+          oldName: String(payload.oldName ?? ''),
+          newName: String(payload.newName ?? ''),
+        });
+        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
+        if (res?.isError) return { ok: false, error: '重命名预设失败' };
+        scheduleBootstrapSync();
+        return { ok: true, data: { ok: true, ...sc } };
+      }
+      return { ok: false, error: `未知控制操作: ${String(op)}` };
+    } catch (err) {
+      return { ok: false, error: err instanceof Error ? err.message : String(err) };
+    }
+  }, []);
   const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
     const app = appRef.current;
     if (!app) return;
@@ -1448,6 +1567,11 @@ export function AppView() {
   const floorCharacter = activeCard?.charData ?? frontend?.charData;
   const floorAvatar = activeCard?.avatar ?? frontend?.charData?.avatar;
   const floorExtensions = frontend?.customExtensions;
+  const presetNames = useMemo(
+    () => (data?.presets ?? []).map((p) => p.name),
+    [data?.presets],
+  );
+  const activePresetName = activePreset?.name ?? null;
   // Bootstrap polling returns fresh objects for unchanged character data. Preserve the
   // frame when only object identity changes, including for cards without helper scripts.
   const floorCardContext = useMemo(() => ({
@@ -1455,9 +1579,12 @@ export function AppView() {
     chatSlot: slotKey,
     charData: floorCharacter && { ...floorCharacter, avatar: floorAvatar },
     customExtensions: floorExtensions,
+    presetNames,
+    activePresetName,
   }), [cardKey, slotKey, floorExtensions, floorCharacter?.name, floorAvatar,
     floorCharacter?.description, floorCharacter?.personality, floorCharacter?.scenario,
-    floorCharacter?.first_mes, JSON.stringify(floorCharacter?.tags)]);
+    floorCharacter?.first_mes, JSON.stringify(floorCharacter?.tags),
+    JSON.stringify(presetNames), activePresetName]);
   const loadFloorSnapshot = useCallback(async (turnId: string) => {
     if (savedSnapshots.has(turnId)) return savedSnapshots.get(turnId) ?? null;
     const result = appRef.current
@@ -2436,7 +2563,10 @@ export function AppView() {
         panelScope={panelScope}
         onScriptButtonsSync={handleButtonsSync}
         onApiProxy={handleApiProxy}
+        onHelperControl={handleHelperControl}
         onExportFile={handleExportFile}
+        presetNames={presetNames}
+        activePresetName={activePresetName}
         statData={data.statData ?? {}}
         scopedVariables={activeScopedVars}
         userName={data.config.userName || 'User'}
@@ -2705,6 +2835,7 @@ export function AppView() {
                     <FloorRenderer
                       cardContext={floorCardContext}
                       onApiProxy={handleApiProxy}
+                      onHelperControl={handleHelperControl}
                       onExportFile={handleExportFile}
                       key={`opening-${activeCard.id}-${gIdx}`}
                       narrative={currentOpening
@@ -2899,6 +3030,7 @@ export function AppView() {
                         turnId={t.turnId}
                         loadSnapshot={loadFloorSnapshot}
                         onApiProxy={handleApiProxy}
+                        onHelperControl={handleHelperControl}
                         onExportFile={handleExportFile}
                         narrative={t.narrative}
                         displayNarrative={t.displayNarrative}
@@ -4341,7 +4473,10 @@ export function AppView() {
                 frontend ? (
                   <TavernFrontendHost
                     onApiProxy={handleApiProxy}
+                    onHelperControl={handleHelperControl}
                     onExportFile={handleExportFile}
+                    presetNames={presetNames}
+                    activePresetName={activePresetName}
                     chatSlot={data.activeChatSlot}
                     activeGreetingIndex={greetingIndex}
                     frontend={frontend}
