@@ -326,8 +326,17 @@ export class TavernStorage {
       this.invalidateCache(p);
     }
     const cfg = this.getConfig();
+    const cfgPatch: Partial<TavernConfig> = {};
     if (cfg.activeCardId === id) {
-      this.saveConfig({ activeCardId: null });
+      cfgPatch.activeCardId = null;
+    }
+    if (cfg.activeChatSlots && id in cfg.activeChatSlots) {
+      const nextSlots = { ...cfg.activeChatSlots };
+      delete nextSlots[id];
+      cfgPatch.activeChatSlots = nextSlots;
+    }
+    if (Object.keys(cfgPatch).length > 0) {
+      this.saveConfig(cfgPatch);
     }
     const favorites = this.readCardFavoriteIds();
     if (favorites.includes(id)) {
@@ -337,7 +346,85 @@ export class TavernStorage {
         // A deleted card is excluded from the shelf even if its preference cannot be cleared yet.
       }
     }
+    const pendingFork = this.peekPendingFork();
+    if (pendingFork?.cardId === id) {
+      this.consumePendingFork();
+    }
+    // Cascade-remove all per-playthrough artifacts belonging to this card (default + extra slots).
+    this.deleteCardScopedFiles('stories', '.jsonl', id);
+    this.deleteCardScopedFiles('chat-lorebooks', '.json', id);
+    this.deleteCardScopedFiles('analyzer-state', '.json', id);
+    this.deleteCardScopedFiles('director', '.json', id);
+    this.deleteCardScopedFiles('table-db', '.json', id);
+    this.pruneCardSessionData(id);
     return true;
+  }
+
+  private matchesCardStoryKey(storyKey: string, cardId: string): boolean {
+    return storyKey === cardId || storyKey.startsWith(`${cardId}__slot_`);
+  }
+
+  private deleteCardScopedFiles(folder: string, ext: string, cardId: string): number {
+    const dir = this.subPath(folder);
+    if (!fs.existsSync(dir)) return 0;
+    const safeCard = safeId(cardId);
+    const exactName = `${safeCard}${ext}`;
+    const slotPrefix = `${safeCard}__slot_`;
+    let removed = 0;
+    for (const file of fs.readdirSync(dir)) {
+      if (file !== exactName && !(file.startsWith(slotPrefix) && file.endsWith(ext))) continue;
+      const fp = path.join(dir, file);
+      try {
+        if (fs.statSync(fp).isFile()) {
+          fs.unlinkSync(fp);
+          removed += 1;
+        }
+      } finally {
+        this.invalidateCache(fp);
+      }
+    }
+    return removed;
+  }
+
+  private pruneCardSessionData(cardId: string): void {
+    const sessionPath = this.subPath('sessions', 'default.json');
+    if (!fs.existsSync(sessionPath)) return;
+    const session = this.getSession('default');
+    let dirty = false;
+    const scoped = session.scopedVariables;
+    if (scoped) {
+      if (scoped.characterByCardId && cardId in scoped.characterByCardId) {
+        delete scoped.characterByCardId[cardId];
+        dirty = true;
+      }
+      for (const bucket of [scoped.chatByStoryKey, scoped.scriptByStoryKey]) {
+        if (!bucket) continue;
+        for (const key of Object.keys(bucket)) {
+          if (this.matchesCardStoryKey(key, cardId)) {
+            delete bucket[key];
+            dirty = true;
+          }
+        }
+      }
+    }
+    if (session.writerLease?.storyKey && this.matchesCardStoryKey(session.writerLease.storyKey, cardId)) {
+      session.writerLease = undefined;
+      dirty = true;
+    }
+    if (session.plannerLease?.storyKey && this.matchesCardStoryKey(session.plannerLease.storyKey, cardId)) {
+      session.plannerLease = undefined;
+      dirty = true;
+    }
+    if (Array.isArray(session.pendingAnalyzerQueue) && session.pendingAnalyzerQueue.length > 0) {
+      const kept = session.pendingAnalyzerQueue.filter((job) => job.cardId !== cardId);
+      if (kept.length !== session.pendingAnalyzerQueue.length) {
+        session.pendingAnalyzerQueue = kept;
+        dirty = true;
+      }
+    }
+    if (dirty) {
+      this.saveSession(session);
+    }
   }
 
   // --- Presets ---
@@ -620,6 +707,16 @@ export class TavernStorage {
       this.invalidateCache(p);
     }
     return state;
+  }
+
+  deleteStoryDirectorState(storyKey: string): void {
+    const p = this.subPath('director', `${safeId(storyKey)}.json`);
+    if (!fs.existsSync(p)) return;
+    try {
+      fs.unlinkSync(p);
+    } finally {
+      this.invalidateCache(p);
+    }
   }
 
   // --- Per-Playthrough Structured Memory Database (`table-db/<storyKey>.json`) ---

@@ -3596,6 +3596,7 @@ registerAppAction(
     storyLog.deleteSlot(storyKey);
     storage.deleteChatAnalysisLorebook(storyKey);
     storage.deleteStoryAnalyzerState(storyKey);
+    storage.deleteStoryDirectorState(storyKey);
     storage.deleteStoryTableDatabase(storyKey);
     const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
     if (sessionForCleanup.scopedVariables) {
