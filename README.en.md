@@ -50,7 +50,7 @@ Before using, modifying, or distributing this project, please read and follow th
 | **Single-Window Director Engine** | `/rp` scopes RP strictly to the active window; defaults to **zero-tool plain-text generation** + **cross-turn writer lease reuse** (one-click switch back to fresh per-turn rebuilds), with cross-window takeover & stall recovery |
 | **Deep SillyTavern Compatibility** | PNG (V2/V3) & JSON character cards (including **in-place non-destructive updates**), multi-section presets, external/embedded World Info, 3-tier regex, QuickJS WASM EJS, MVU (+ Zod), JS-Slash-Runner / `TavernHelper` runtime APIs, and CSP-safe `iframe` sandboxing |
 | **Layered Long-Term Memory (Optional)** | **Independently toggleable** sliding-window turn summaries & per-save structured TableDB, plus optional RUBY v3 periodic profile analyzer, plot director, and external OpenAI-compatible auxiliary models |
-| **Multi-Save & IM Bridge (Optional)** | Non-destructive branching saves per card, SillyTavern JSONL chat import, and optional bidirectional IM bridges (Telegram, Feishu/Lark, Discord, Matrix) |
+| **Multi-Save & Cross-Device (Optional)** | Non-destructive branching saves per card, SillyTavern JSONL chat import, **Mobile Companion PWA (QR E2E encrypted reader + optional Cloudflare Quick Tunnel HTTPS)**, and optional bidirectional IM bridges (Telegram, Feishu/Lark, Discord, Matrix) |
 
 ---
 
@@ -91,8 +91,11 @@ Before using, modifying, or distributing this project, please read and follow th
 - **External Auxiliary Model API (OpenAI-Compatible)**:
   - Offload background summarization, TableDB extraction, periodic analysis, and plot planning to any OpenAI-compatible lightweight model—completely separate from your Antigravity session quota and credentials.
 
-### 💾 5. Branching Saves & Optional IM Bridges
+### 💾 5. Branching Saves, Mobile Companion PWA & Optional IM Bridges
 - **Non-Destructive Multi-Saves**: Maintain unlimited independent playthroughs per character card (`+ New Save`) and import standard SillyTavern JSONL chat logs.
+- **Mobile Companion Reader (PWA, Optional, Off by Default)**:
+  - Toggle on under **State & Settings → External Connections**, scan the QR code or enter the 8-digit pairing code to read and continue stories from your phone with a dedicated compact mobile layout (single-row header, slide-down menu drawer, collapsible composer toolbar).
+  - All payloads and SSE updates are protected with **ChaCha20-Poly1305 end-to-end encryption** (the pairing code stays inside the URL `#fragment`), with an optional one-click **Cloudflare Quick Tunnel HTTPS** mode that requires no firewall setup. Turns relay serially through your active desktop side pane with zero Antigravity credential access.
 - **Bidirectional IM Bridge (Optional, Off by Default)**: Connect **Telegram, Feishu (Lark), Discord, or Matrix** when desired; zero external connections are made when disabled.
 
 ---

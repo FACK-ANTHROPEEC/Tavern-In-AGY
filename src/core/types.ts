@@ -821,12 +821,75 @@ export interface TavernConfig {
   promptPadding?: PromptPaddingConfig;
   /** External IM two-way bridge configuration (non-secret settings; secrets live in im-secrets.json) */
   imBridge?: ImBridgeConfig;
+  /** Optional local Companion Web (PWA) server for phone/tablet access on LAN or private VPN */
+  companionWeb?: CompanionWebConfig;
   /** Periodic character/worldbook background analyzer configuration (compatible with card-embedded RUBY configs) */
   periodicAnalyzer?: PeriodicAnalyzerConfig;
   /** Structured multi-sheet memory database (clean-room shujuku compatible) */
   tableDatabase?: TableDatabaseConfig;
   /** Pre-generation QRF plot planner configuration (requires directorMode) */
   plotPlanner?: PlotPlannerConfig;
+}
+
+export type CompanionBindMode = 'lan' | 'loopback';
+
+export type CompanionTunnelState = 'off' | 'downloading' | 'starting' | 'running' | 'error';
+
+export interface CompanionWebConfig {
+  enabled: boolean;
+  bindMode: CompanionBindMode;
+  port: number;
+  /** Optional Cloudflare Quick Tunnel (cloudflared) for zero-firewall HTTPS access */
+  publicTunnel?: boolean;
+}
+
+export interface CompanionWebStatusSummary {
+  enabled: boolean;
+  running: boolean;
+  bindMode: CompanionBindMode;
+  host: string;
+  port: number;
+  lanUrls: string[];
+  localUrl: string;
+  pairUrl: string | null;
+  pairCode: string | null;
+  qrSvg: string | null;
+  connectedClients: number;
+  desktopRelayOnline: boolean;
+  publicTunnelEnabled: boolean;
+  tunnelState: CompanionTunnelState;
+  tunnelUrl: string | null;
+  tunnelBinaryReady: boolean;
+  tunnelError?: string;
+  lastError?: string;
+}
+
+export const DEFAULT_COMPANION_WEB_PORT = 18765;
+
+export function createDefaultCompanionWebConfig(): CompanionWebConfig {
+  return {
+    enabled: false,
+    bindMode: 'lan',
+    port: DEFAULT_COMPANION_WEB_PORT,
+    publicTunnel: false,
+  };
+}
+
+export function resolveCompanionWebConfig(partial?: Partial<CompanionWebConfig>): CompanionWebConfig {
+  const def = createDefaultCompanionWebConfig();
+  if (!partial) return def;
+  const rawPort = partial.port;
+  const port =
+    typeof rawPort === 'number' && Number.isInteger(rawPort) && rawPort >= 1024 && rawPort <= 65535
+      ? rawPort
+      : def.port;
+  const bindMode: CompanionBindMode = partial.bindMode === 'loopback' ? 'loopback' : 'lan';
+  return {
+    enabled: Boolean(partial.enabled),
+    bindMode,
+    port,
+    publicTunnel: Boolean(partial.publicTunnel),
+  };
 }
 
 export function createDefaultImOutputFormat(): ImOutputFormatConfig {

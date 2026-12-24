@@ -1,6 +1,5 @@
-import type { App } from '@modelcontextprotocol/ext-apps';
 import type { SandboxWorldbookEntry } from './sandbox-shim';
-import { callAppTool } from './app-rpc';
+import { callAppTool, type AppRpcClient } from './app-rpc';
 
 export interface NativeWorldInfo {
   entries: Record<string, Record<string, unknown>>;
@@ -78,7 +77,7 @@ export function sortWorldInfoItems<T>(
 
 export type WorldbookTarget = { bookName: string; cardId: string } | { bookId: string } | { embeddedCardId: string; entryKey: string };
 
-export async function readWorldbook(app: App, target: WorldbookTarget, format: 'helper' | 'native') {
+export async function readWorldbook(app: AppRpcClient, target: WorldbookTarget, format: 'helper' | 'native') {
   let offset = 0;
   let revision: string | undefined;
   const parts: string[] = [];
