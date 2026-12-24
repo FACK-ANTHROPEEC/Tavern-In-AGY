@@ -170,45 +170,47 @@ export function CompanionWebSettings({ config, status, onSave, onRotateSecret }:
             </div>
           )}
 
-          <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
-            <label className="companion-field">
-              <span className="muted">监听范围</span>
-              <select
-                className="input"
-                value={bindMode}
-                disabled={busy}
-                onChange={(e) => {
-                  const nextMode = e.currentTarget.value === 'loopback' ? 'loopback' : 'lan';
-                  void runAction(() => onSave({ bindMode: nextMode }));
-                }}
-              >
-                <option value="lan">局域网 LAN（同 Wi-Fi 手机直接扫码）</option>
-                <option value="loopback">仅本机 127.0.0.1（配合 Tailscale / 隧道）</option>
-              </select>
-            </label>
-
-            <label className="companion-field" style={{ maxWidth: 150 }}>
-              <span className="muted">监听端口</span>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <input
+          {(!publicTunnel || Boolean(status?.lastError)) && (
+            <div className="row" style={{ gap: 10, flexWrap: 'wrap' }}>
+              <label className="companion-field">
+                <span className="muted">监听范围</span>
+                <select
                   className="input"
-                  type="number"
-                  min={1024}
-                  max={65535}
-                  value={portDraft}
+                  value={bindMode}
                   disabled={busy}
-                  onChange={(e) => setPortDraft(e.currentTarget.value)}
-                  onBlur={commitPort}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') commitPort();
+                  onChange={(e) => {
+                    const nextMode = e.currentTarget.value === 'loopback' ? 'loopback' : 'lan';
+                    void runAction(() => onSave({ bindMode: nextMode }));
                   }}
-                />
-                <button type="button" className="btn btn-xs" disabled={busy} onClick={commitPort}>
-                  应用
-                </button>
-              </div>
-            </label>
-          </div>
+                >
+                  <option value="lan">局域网 LAN（同 Wi-Fi 手机直接扫码）</option>
+                  <option value="loopback">仅本机 127.0.0.1（配合 Tailscale / 隧道）</option>
+                </select>
+              </label>
+
+              <label className="companion-field" style={{ maxWidth: 150 }}>
+                <span className="muted">监听端口</span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    className="input"
+                    type="number"
+                    min={1024}
+                    max={65535}
+                    value={portDraft}
+                    disabled={busy}
+                    onChange={(e) => setPortDraft(e.currentTarget.value)}
+                    onBlur={commitPort}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') commitPort();
+                    }}
+                  />
+                  <button type="button" className="btn btn-xs" disabled={busy} onClick={commitPort}>
+                    应用
+                  </button>
+                </div>
+              </label>
+            </div>
+          )}
 
           {status?.running && status.pairUrl && (
             <div className="companion-pair-panel">
