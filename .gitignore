@@ -34,3 +34,5 @@ Thumbs.db
 *.log
 
 .workbuddy-ai/
+
+dist-release/

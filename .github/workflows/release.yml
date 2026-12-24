@@ -1,0 +1,97 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag to publish (e.g. v0.11.4-beta.1). Must match package.json version with v prefix.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify tag matches package version
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ -n "${GITHUB_REF_NAME:-}" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            ACTUAL_TAG="${GITHUB_REF_NAME}"
+          else
+            ACTUAL_TAG="${INPUT_TAG_NAME}"
+          fi
+          if [ "${ACTUAL_TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Tag '${ACTUAL_TAG}' does not match package.json version '${PKG_VERSION}' (expected '${EXPECTED_TAG}'). Run 'npm run bump:version -- ${PKG_VERSION}' first."
+            exit 1
+          fi
+          echo "RELEASE_TAG=${EXPECTED_TAG}" >> "$GITHUB_ENV"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          NOTES=$(cat <<EOF
+          ## TavernInAGY ${RELEASE_TAG}
+
+          免编译、免 \`node_modules\` 独立发行包（后端 esbuild 预打包 + 单文件前端 UI + 跨平台安装/卸载脚本）。
+
+          ### 安装与更新（推荐）
+          1. 下载 \`tavern-in-agy-v*.zip\` 并完整解压到任意临时目录（不要在 \`~/.gemini/config/plugins/\` 内解压）。
+          2. 安装或覆盖更新（旧数据自动保留）：
+             - Windows: \`powershell -NoProfile -ExecutionPolicy Bypass -File .\\install.ps1\`
+             - macOS / Linux: \`sh ./install.sh\`
+          3. 在 Antigravity 的 MCP Servers 中刷新 \`tavern-in-agy\` 并重开右侧边栏（或重启 Antigravity）。
+
+          ### 卸载
+          - 默认保留角色卡与存档：运行 \`uninstall.ps1\`（Windows）或 \`sh ./uninstall.sh\`（macOS / Linux）。
+          - 连同用户数据一起删除：卸载时追加 \`--purge-data\`。
+
+          ### 校验
+          可用同名 \`.sha256\` 文件核对 ZIP 与 \`.bundle.gz\` 的 SHA-256。详细 Agent 安装指南见仓库 \`docs/INSTALL_AGENT.md\`。
+          EOF
+          )
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --notes "${NOTES}" ${PRERELEASE_FLAG}
+            gh release upload "${RELEASE_TAG}" \
+              "dist-release/tavern-in-agy-v"*.zip \
+              "dist-release/tavern-in-agy-v"*.zip.sha256 \
+              "dist-release/tavern-in-agy-v"*.bundle.gz \
+              "dist-release/tavern-in-agy-v"*.bundle.gz.sha256 \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              --title "TavernInAGY ${RELEASE_TAG}" \
+              --notes "${NOTES}" \
+              ${PRERELEASE_FLAG} \
+              "dist-release/tavern-in-agy-v"*.zip \
+              "dist-release/tavern-in-agy-v"*.zip.sha256 \
+              "dist-release/tavern-in-agy-v"*.bundle.gz \
+              "dist-release/tavern-in-agy-v"*.bundle.gz.sha256
+          fi

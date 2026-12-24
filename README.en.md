@@ -100,46 +100,50 @@ Before using, modifying, or distributing this project, please read and follow th
 ## 🚀 Quick Start
 
 > **Note for AI Assistants (Antigravity Agents) Installing or Updating**:  
-> This is a local directory plugin (not a remote Marketplace package). Clone the repository to a permanent location (e.g., `~/Tavern-In-AGY`) and run the commands below in order. `npm run install:plugin` builds `dist/` if needed and copies both compiled artifacts and manifests into `~/.gemini/config/plugins/tavern-in-agy` (Antigravity **automatically discovers and enables** local plugins there—**no restricted Language Server RPC or manual edits to `~/.gemini/config/config.json` are needed**).  
-> **⚠️ Important Update Warning**: The `plugin/` directory in Git only contains manifests, **not** compiled `dist/` files. Never update by copying `plugin/` alone—always run `npm run update` (or `git pull` → `npm install` → `npm run build` → `npm run install:plugin`).
+> Prefer **prebuilt GitHub Release ZIPs** (no compilation, no `node_modules` inside the plugin folder). Full instructions and a ready-to-paste agent prompt are in **[docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md)** (self-test builds are currently published at `https://github.com/Steven-DD/Tavern-In-AGY/releases`).  
+> **⚠️ Important Update Warning**: The `plugin/` directory in Git only contains manifests, **not** compiled `dist/` files. Never update by copying `plugin/` alone. Download `tavern-in-agy-v*.zip` and run its installer, or run `npm run install:plugin` inside a source checkout (which now installs the same self-contained bundle without `node_modules` junctions).
 
 ### Prerequisites
-- **Node.js 18+** (20+ recommended) and **Git**
+- **For the installer**: Node.js **20+** (uses system `node` first, then Antigravity's bundled `agy-node` automatically)
 - Latest **Google Antigravity**
 
-### 3-Step Installation
+### Option A: Release Package (Recommended — No `npm install`)
+
+1. Download `tavern-in-agy-v<version>.zip` from Releases (**not** `Source code (zip)`) and extract it completely into a temp folder.
+2. Run from that extracted folder:
+   - **Windows**: `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`
+   - **macOS / Linux**: `sh ./install.sh`
+3. The installer atomically installs the self-contained bundle (esbuild-bundled backend + single-file UI + QuickJS WASM + inline EJS vendor) into `~/.gemini/config/plugins/tavern-in-agy`, backing up the previous version and rolling back on failure. Antigravity **automatically discovers and enables** local plugins there.
+
+### Option B: Build from Source (Developers)
 
 ```bash
-# 1. Clone into a permanent folder for easy future updates
-git clone https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY.git
+git clone https://github.com/Steven-DD/Tavern-In-AGY.git
 cd Tavern-In-AGY
-
-# 2. Install dependencies and build backend + UI
 npm install
-npm run build
-
-# 3. Install to Antigravity's global plugin directory (~/.gemini/config/plugins/tavern-in-agy)
-npm run install:plugin
+npm run install:plugin   # Builds the dependency-free bundle and installs it atomically
 ```
 
 ### Getting Started
-1. Restart Antigravity once if the newly installed plugin does not appear immediately;
+1. Refresh `tavern-in-agy` under Antigravity's **MCP Servers** settings (restart Antigravity once on first install or if the side pane still shows a cached UI);
 2. Open any new chat window and send **`/rp`** — the warm ink reader opens on the right and binds *only that window* to Director Mode;
 3. Import and activate your local Character Card, Preset, and World Info in the side pane, then chat normally in the window (or directly from the reader composer);
 4. Send **`/rp off`** anytime to exit RP mode for that window.
 
 ---
 
-## 🔄 Updating
+## 🔄 Updating & Uninstalling
 
-```bash
-cd Tavern-In-AGY
-npm run update
-```
+- **Release users**: Download the newer `tavern-in-agy-v*.zip`, extract it, and run `install.ps1` / `install.sh` again (previous install is backed up and stale files removed).
+- **Source users**: Run `npm run update` inside your clone (`git pull && npm install && npm run install:plugin`).
 
-`npm run update` runs `git pull && npm install && npm run build && npm run install:plugin`. It updates only the compiled code and manifests—your imported cards, favorites, personas, presets, and saves inside `${PLUGIN_DATA}` (or local `data/`) are **never overwritten**.
+Updates only replace program code and manifests—your imported cards, favorites, personas, presets, and saves inside `~/.gemini/antigravity/plugin_data/tavern-in-agy` (`${PLUGIN_DATA}`) are **never overwritten**. Legacy data stored inside an older install directory is migrated to this external data directory automatically on first run.
 
 After updating, refresh `tavern-in-agy` under Antigravity's **MCP Servers** settings and reopen the side pane (or restart Antigravity if the cached UI persists).
+
+### Uninstall
+
+Run `uninstall.ps1` (Windows) or `sh ./uninstall.sh` (macOS / Linux) from the extracted package (or `npm run uninstall:plugin` from a checkout). It cleanly deregisters the plugin, sidecar, and its own hooks, removes program files, and **keeps user data by default**. Pass `--purge-data` only if you also want to permanently delete cards and saves. See [docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md#4-卸载).
 
 ---
 
@@ -153,6 +157,7 @@ npm run install:plugin
 ```
 
 Additional documentation (currently in Chinese):
+- [Install / Update / Uninstall Guide (with Agent prompt)](./docs/INSTALL_AGENT.md)
 - [Development Guide](./DEVELOPMENT.md)
 - [Architecture Design](./docs/DESIGN.md)
 - [Progress Snapshot](./PROGRESS.md)

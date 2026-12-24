@@ -300,7 +300,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.11.3';
+const UI_VERSION = '0.11.4-beta.1';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';

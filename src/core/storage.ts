@@ -26,7 +26,26 @@ import {
 import type { StoryAnalyzerState } from './analyzer-engine.js';
 import type { StoryTableDatabaseState } from './table-db-types.js';
 
-const RUNTIME_DATA_DIR_POINTER = path.join(
+export const DEFAULT_PLUGIN_DATA_DIR = path.join(
+  os.homedir(),
+  '.gemini',
+  'antigravity',
+  'plugin_data',
+  'tavern-in-agy',
+);
+
+const LEGACY_INSTALL_DATA_DIR = path.join(
+  os.homedir(),
+  '.gemini',
+  'config',
+  'plugins',
+  'tavern-in-agy',
+  'data',
+);
+
+// Stored OUTSIDE the installed program directory so atomic directory-swap updates never strand it.
+const RUNTIME_DATA_DIR_POINTER = path.join(DEFAULT_PLUGIN_DATA_DIR, '.runtime-data-dir');
+const LEGACY_INSTALL_DIR_POINTER = path.join(
   os.homedir(),
   '.gemini',
   'config',
@@ -35,21 +54,43 @@ const RUNTIME_DATA_DIR_POINTER = path.join(
   '.runtime-data-dir',
 );
 
+function hasLegacyStoreData(dir: string): boolean {
+  try {
+    if (!fs.existsSync(dir)) return false;
+    return (
+      fs.existsSync(path.join(dir, 'config.json')) ||
+      fs.existsSync(path.join(dir, 'cards')) ||
+      fs.existsSync(path.join(dir, 'stories'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function resolveDataDir(override?: string): string {
   if (override) return path.resolve(override);
   if (process.env.TAVERN_DATA_DIR) return path.resolve(process.env.TAVERN_DATA_DIR);
   if (process.env.PLUGIN_DATA) return path.resolve(process.env.PLUGIN_DATA);
-  if (!process.env.VITEST && fs.existsSync(RUNTIME_DATA_DIR_POINTER)) {
-    try {
-      const pointed = fs.readFileSync(RUNTIME_DATA_DIR_POINTER, 'utf8').trim();
-      if (pointed && fs.existsSync(pointed)) {
-        return path.resolve(pointed);
+  if (!process.env.VITEST) {
+    for (const pointerPath of [RUNTIME_DATA_DIR_POINTER, LEGACY_INSTALL_DIR_POINTER]) {
+      if (!fs.existsSync(pointerPath)) continue;
+      try {
+        const pointed = fs.readFileSync(pointerPath, 'utf8').trim();
+        if (pointed) {
+          ensureDir(pointed);
+          return path.resolve(pointed);
+        }
+      } catch {
+        // try next pointer candidate
       }
-    } catch {
-      // ignore pointer read errors
     }
   }
-  return path.join(os.homedir(), '.gemini', 'config', 'plugins', 'tavern-in-agy', 'data');
+  // Continue using legacy install-dir data only when it already holds real user data
+  // (the lifecycle installer migrates it to DEFAULT_PLUGIN_DATA_DIR before swapping).
+  if (!process.env.VITEST && hasLegacyStoreData(LEGACY_INSTALL_DATA_DIR)) {
+    return path.resolve(LEGACY_INSTALL_DATA_DIR);
+  }
+  return path.resolve(DEFAULT_PLUGIN_DATA_DIR);
 }
 
 /**
@@ -58,17 +99,19 @@ export function resolveDataDir(override?: string): string {
  */
 export function publishRuntimeDataDirPointer(dataDir: string): void {
   if (process.env.VITEST) return;
-  if (!process.env.TAVERN_DATA_DIR && !process.env.PLUGIN_DATA) return;
   try {
-    ensureDir(path.dirname(RUNTIME_DATA_DIR_POINTER));
     const resolved = path.resolve(dataDir);
-    if (fs.existsSync(RUNTIME_DATA_DIR_POINTER)) {
-      const existing = fs.readFileSync(RUNTIME_DATA_DIR_POINTER, 'utf8').trim();
-      if (existing === resolved) return;
+    for (const pointerPath of [RUNTIME_DATA_DIR_POINTER, LEGACY_INSTALL_DIR_POINTER]) {
+      try {
+        if (fs.existsSync(pointerPath) && fs.readFileSync(pointerPath, 'utf8').trim() === resolved) continue;
+        ensureDir(path.dirname(pointerPath));
+        const tmp = `${pointerPath}.${process.pid}.${Date.now()}.tmp`;
+        fs.writeFileSync(tmp, resolved + '\n', 'utf8');
+        renameWithRetry(tmp, pointerPath);
+      } catch {
+        // best-effort for individual pointer location
+      }
     }
-    const tmp = `${RUNTIME_DATA_DIR_POINTER}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, resolved + '\n', 'utf8');
-    renameWithRetry(tmp, RUNTIME_DATA_DIR_POINTER);
   } catch {
     // non-fatal best-effort hint for sidecar discovery
   }
