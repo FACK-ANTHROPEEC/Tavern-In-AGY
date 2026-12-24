@@ -4,6 +4,7 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { resolveImBridgeConfig } from '../src/core/types.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
@@ -59,6 +60,35 @@ describe('turn and save integrity across the host hooks', () => {
     await server?.close();
     vi.unstubAllEnvs();
     fs.rmSync(dataDir, {recursive: true, force: true});
+  });
+
+  it('saves the original numeric selection even if the writer echoes its annotated prompt', async () => {
+    await call('story_commit_turn', { narrative: '来到路口。', options: ['上山', '返回驿站'] });
+    const prompt = pre('选2');
+    expect(JSON.stringify(prompt)).toContain('返回驿站');
+    expect(JSON.stringify(prompt)).not.toContain('上山');
+    await call('story_commit_turn', {
+      turnId: hookTurnId(prompt), narrative: '到达了。', userMessage: '选2\n【已选行动】返回驿站',
+    });
+    expect(log.readTurns('hero').at(-1)?.userMessage).toBe('选2');
+    storage.saveConfig({ directorMode: true });
+    pre('打听消息');
+    const resume = handleSessionStart({ conversationId: 'fresh', rootConversationId: conversationId }, storage);
+    expect(JSON.stringify(resume)).toContain('返回驿站');
+    expect(JSON.stringify(resume)).not.toContain('上山');
+  });
+
+  it('initializes attributed MVU updates once across new slot, writer startup and commit', async () => {
+    storage.saveCard({
+      ...storage.getCard('hero')!,
+      firstMessage: '<initvar>{"gold":50}</initvar><UpdateVariable type="change">_.add("gold", 25);</UpdateVariable>',
+    });
+    const slot = await call('story_app_new_chat_slot');
+    expect(slot.statData.gold).toBe(75);
+    const turnId = hookTurnId(pre('查看金币'));
+    expect(storage.getSession(conversationId).statData.gold).toBe(75);
+    await call('story_commit_turn', { turnId, narrative: '数清了。' });
+    expect((await call('story_app_bootstrap')).statData.gold).toBe(75);
   });
 
   it('commits three-argument MVU updates through the real tool and persists new values', async () => {
@@ -236,9 +266,9 @@ describe('turn and save integrity across the host hooks', () => {
   });
 
   it('leaves the second IM message queued while the director writer owns its first turn', async () => {
-    storage.saveConfig({directorMode:true, writerCommitMode:'mcp_tool', imBridge:{
+    storage.saveConfig({directorMode:true, writerCommitMode:'mcp_tool', imBridge:resolveImBridgeConfig({
       enabled:true, inboundEnabled:true, inboundMode:'relay', outboundEnabled:false,
-    }});
+    })});
     pre('导演中的一轮');
     const writer = handleSessionStart({conversationId:'writer'}, storage);
     expect(JSON.stringify(writer)).toContain('导演中的一轮');

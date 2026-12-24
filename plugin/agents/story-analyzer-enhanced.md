@@ -3,7 +3,7 @@ name: story-analyzer-enhanced
 description: "加强版后台周期档案分析子智能体（可选）：内置强力破甲词，基于增量剧情与参考设定更新当前周目的动态世界书档案，写完即毁。"
 tools:
   - send_message
-excludeDefaultComponents: true
+excludeDefaultComponents: false
 mainAgent: false
 subagent: true
 model: inherit

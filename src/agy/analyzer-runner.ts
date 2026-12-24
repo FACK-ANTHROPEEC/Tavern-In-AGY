@@ -55,7 +55,7 @@ import {
   planTableDbJobsForCommit,
   runExternalApiTableDbGroups,
 } from './table-db-runner.js';
-import { proxyChatApi } from './external-api-proxy.js';
+import { proxyChatApi } from './external-api-client.js';
 import {
   buildSharedExternalApiPayload,
   enqueueStoryWork,

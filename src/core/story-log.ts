@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { ChatSlotSummary, MemoryPluginConfig, RegexScript, StoryTurn } from './types.js';
-import { applyRegexScripts } from './regex-engine.js';
+import { applyRegexScripts, stripPromptOptionBlocks } from './regex-engine.js';
 import { renameWithRetry } from './storage.js';
 import { splitMvuNarrative } from './mvu-engine.js';
 import {
@@ -62,6 +62,50 @@ export interface ResumeBudgetOptions {
   maxTurns?: number;
   /** Optional memory plugin config; when enabled, only recentFullFloors are sent in full prose and earlier turns are condensed to memorySummary. */
   memoryPlugin?: Partial<MemoryPluginConfig>;
+  /**
+   * Starting SillyTavern message depth for the most recent historical message (default: 0).
+   * Pass `1` when a new current-turn user input follows the history so the previous AI floor
+   * receives `depth = 1` and `minDepth: 1` promptOnly cleanup regexes match as in SillyTavern.
+   */
+  depthOffset?: number;
+}
+
+/**
+ * Counts how many SillyTavern chat messages (user + assistant) are represented by `turns`,
+ * used to compute the accurate depth of Turn #0 (opening greeting) before `turns`.
+ */
+export function countHistoryMessages(turns: readonly StoryTurn[]): number {
+  let count = 0;
+  for (const t of turns) {
+    if (t.userMessage) count += 1;
+    if (!t.userOnly) count += 1;
+  }
+  return count;
+}
+
+function sanitizeAiTurnForPrompt(
+  narrative: string,
+  regexScripts: RegexScript[],
+  aiDepth: number,
+  macroCtx: {
+    char: string;
+    user: string;
+    persona: string;
+    scenario: string;
+    vars: Record<string, string>;
+  },
+): string {
+  const withoutMemory = stripMemorySummaryTags(narrative);
+  const afterRegex =
+    regexScripts.length > 0
+      ? applyRegexScripts(withoutMemory, regexScripts, {
+          placement: 2,
+          target: 'prompt',
+          depth: aiDepth,
+          macroCtx,
+        })
+      : withoutMemory;
+  return stripPromptOptionBlocks(afterRegex);
 }
 
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
@@ -389,7 +433,7 @@ export class StoryLogStore {
       const fullBlocks: string[] = [];
       let usedTokens = 0;
       let usedBytes = 0;
-      let msgDepth = 0;
+      let msgDepth = Math.max(0, Math.floor(opts.depthOffset ?? 0));
 
       for (let i = split.fullEntries.length - 1; i >= 0; i--) {
         const { turn: t, includeUserFull } = split.fullEntries[i];
@@ -410,16 +454,7 @@ export class StoryLogStore {
           parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
         }
         if (!t.userOnly) {
-          const strippedNarrative = stripMemorySummaryTags(t.narrative);
-          const aiText =
-            regexScripts.length > 0
-              ? applyRegexScripts(strippedNarrative, regexScripts, {
-                  placement: 2,
-                  target: 'prompt',
-                  depth: aiDepth,
-                  macroCtx: resumeMacroCtx(t),
-                })
-              : strippedNarrative;
+          const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
           parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
         }
 
@@ -503,7 +538,7 @@ export class StoryLogStore {
     const selectedBlocks: string[] = [];
     let usedTokens = 0;
     let usedBytes = 0;
-    let msgDepth = 0;
+    let msgDepth = Math.max(0, Math.floor(opts.depthOffset ?? 0));
 
     for (let i = candidateTurns.length - 1; i >= 0; i--) {
       const t = candidateTurns[i];
@@ -524,15 +559,7 @@ export class StoryLogStore {
         parts.push(`\n### Turn ${t.index} (${t.userName || userName})\n${userText}`);
       }
       if (!t.userOnly) {
-        const aiText =
-          regexScripts.length > 0
-            ? applyRegexScripts(t.narrative, regexScripts, {
-                placement: 2,
-                target: 'prompt',
-                depth: aiDepth,
-                macroCtx: resumeMacroCtx(t),
-              })
-            : t.narrative;
+        const aiText = sanitizeAiTurnForPrompt(t.narrative, regexScripts, aiDepth, resumeMacroCtx(t));
         parts.push(`\n### Turn ${t.index} (${charName})\n${aiText}`);
       }
 

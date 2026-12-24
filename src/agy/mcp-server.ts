@@ -1,8 +1,8 @@
-import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE } from '../core/card-library.js';
+import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard } from '../core/card-library.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearTurnHandoff } from '../core/story-turn-handoff.js';
+import { clearPlotHandoff, clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -33,7 +33,7 @@ import {
 } from './table-db-runner.js';
 import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import { commitStoryTurn } from './commit-turn.js';
-import { proxyChatApi } from './external-api-proxy.js';
+import { proxyChatApi } from './external-api-client.js';
 import {
   buildSanitizedImBridgeStatus,
   dispatchImTurnOutput,
@@ -116,7 +116,7 @@ import {
   type TavernHelperScript,
 } from '../core/types.js';
 
-export { validateExternalProxyTargetUrl } from './external-api-proxy.js';
+export { validateExternalProxyTargetUrl } from './external-api-client.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -349,10 +349,7 @@ function initCardMvuIfEmpty(
   extraLorebooks: Lorebook[] = [],
 ): Record<string, unknown> {
   const { base, selectedGreeting } = resolveCardBaseInitVar(card, userName, greetingIndex, extraLorebooks);
-  if (selectedGreeting && /<update(?:variable)?>/i.test(selectedGreeting)) {
-    return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
-  }
-  return base;
+  return applyMvuUpdates(base, selectedGreeting, { userName, charName: card.name }).statData;
 }
 
 function getActiveStoryKey(config: TavernConfig): string {
@@ -645,7 +642,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.11.0';
+export const RUNTIME_VERSION = '0.11.3';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -1112,6 +1109,7 @@ server.registerTool(
         if (leaseSession.plannerLease) {
           leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
           leaseSession.plannerLease.lastUsedAt = Date.now();
+          leaseSession.plannerLease.pendingReuseTurnId = undefined;
           const ctx = activeJobBeforeCommit?.plannerContext;
           if (ctx) {
             // So the next task for this planner only carries what changed since this one.
@@ -2038,6 +2036,164 @@ registerAppAction(
   },
 );
 
+function listAvailableWorldbookNames(): string[] {
+  const cfg = storage.getConfig();
+  const card = cfg.activeCardId ? storage.getCard(cfg.activeCardId) : null;
+  const names: string[] = [];
+  if (card?.embeddedLorebook?.name) names.push(card.embeddedLorebook.name);
+  for (const book of storage.listLorebooks()) {
+    if (book.name && !names.includes(book.name)) names.push(book.name);
+  }
+  return names;
+}
+
+registerAppAction(
+  'story_app_create_worldbook',
+  {
+    title: 'Create External Worldbook from Helper Script',
+    description: 'Create a new standalone lorebook from TavernHelper createWorldbook / createLorebook.',
+    inputSchema: {
+      name: z.string(),
+      entries: z.array(z.record(z.string(), z.unknown())).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name, entries }) => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return {
+        content: [{ type: 'text', text: 'worldbook name cannot be empty' }],
+        structuredContent: { ok: false, created: false, error: '世界书名称不能为空', worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+    const existing = storage.listLorebooks().find((b) => b.name === trimmed || b.id === trimmed);
+    const cfg = storage.getConfig();
+    const card = cfg.activeCardId ? storage.getCard(cfg.activeCardId) : null;
+    if (existing || (card?.embeddedLorebook && card.embeddedLorebook.name === trimmed)) {
+      return {
+        content: [{ type: 'text', text: `worldbook already exists: ${trimmed}` }],
+        structuredContent: { ok: true, created: false, name: trimmed, worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+    const book = parseLorebookJson({ name: trimmed, entries: [] }, trimmed);
+    if (Array.isArray(entries) && entries.length > 0) {
+      book.entries = entries.map((e, idx) => normalizeSandboxEntryToLorebookEntry(e, idx));
+    }
+    storage.saveLorebook(book);
+    return {
+      content: [{ type: 'text', text: `created worldbook ${book.name}` }],
+      structuredContent: {
+        ok: true,
+        created: true,
+        bookId: book.id,
+        name: book.name,
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_delete_worldbook',
+  {
+    title: 'Delete External Worldbook from Helper Script',
+    description: 'Delete a standalone lorebook from TavernHelper deleteWorldbook / deleteLorebook.',
+    inputSchema: {
+      name: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name }) => {
+    const trimmed = name.trim();
+    if (!trimmed) {
+      return {
+        content: [{ type: 'text', text: 'worldbook name cannot be empty' }],
+        structuredContent: { ok: false, deleted: false, name: '', worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+    const matched = storage.listLorebooks().find((b) => b.name === trimmed || b.id === trimmed);
+    if (!matched) {
+      return {
+        content: [{ type: 'text', text: `worldbook not found: ${trimmed}` }],
+        structuredContent: { ok: true, deleted: false, name: trimmed, worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+    const deleted = storage.deleteLorebook(matched.id);
+    return {
+      content: [{ type: 'text', text: deleted ? `deleted worldbook ${matched.name}` : `worldbook not deleted: ${trimmed}` }],
+      structuredContent: {
+        ok: true,
+        deleted,
+        bookId: matched.id,
+        name: matched.name,
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rebind_char_worldbooks',
+  {
+    title: 'Rebind Character Worldbooks from Helper Script',
+    description: 'Update active external lorebooks bound to the current character (TavernHelper rebindCharWorldbooks).',
+    inputSchema: {
+      primary: z.string().nullable().optional(),
+      additional: z.array(z.string()).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ primary, additional }) => {
+    const cfg = storage.getConfig();
+    const card = cfg.activeCardId ? storage.getCard(cfg.activeCardId) : null;
+    const allBooks = storage.listLorebooks();
+    const resolveExternalId = (name: string | null | undefined): string | null => {
+      if (!name || !name.trim()) return null;
+      const t = name.trim();
+      const found = allBooks.find((b) => b.name === t || b.id === t);
+      return found ? found.id : null;
+    };
+
+    const nextActiveIds: string[] = [];
+    const pushUnique = (id: string | null) => {
+      if (id && !nextActiveIds.includes(id)) nextActiveIds.push(id);
+    };
+
+    const primaryExtId = resolveExternalId(primary);
+    pushUnique(primaryExtId);
+    for (const addName of additional ?? []) {
+      pushUnique(resolveExternalId(addName));
+    }
+
+    if (!isDeepStrictEqual(cfg.activeLorebookIds, nextActiveIds)) {
+      storage.saveConfig({ activeLorebookIds: nextActiveIds });
+    }
+
+    const resolvedPrimary =
+      primary === null
+        ? null
+        : primary && card?.embeddedLorebook?.name === primary.trim()
+          ? card.embeddedLorebook.name
+          : primaryExtId
+            ? (allBooks.find((b) => b.id === primaryExtId)?.name ?? null)
+            : (card?.embeddedLorebook?.name ?? null);
+    const resolvedAdditional = nextActiveIds
+      .map((id) => allBooks.find((b) => b.id === id)?.name)
+      .filter((n): n is string => Boolean(n && n !== resolvedPrimary));
+
+    return {
+      content: [{ type: 'text', text: 'rebound character worldbooks' }],
+      structuredContent: {
+        ok: true,
+        primary: resolvedPrimary,
+        additional: resolvedAdditional,
+        activeLorebookIds: nextActiveIds,
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
+  },
+);
+
 const pendingUploads = new Map<
   string,
   { chunks: Array<string | undefined>; chunkBytes: number[]; totalBytes: number; total: number; createdAt: number }
@@ -2134,7 +2290,7 @@ registerAppAction(
   'story_app_import_card',
   {
     title: 'Import Character Card',
-    description: 'Import a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
+    description: 'Import or in-place replace a Character Card PNG or JSON character card (supports direct JSON, base64, or chunked uploadId).',
     inputSchema: {
       filename: z.string(),
       contentBase64: z.string().optional(),
@@ -2143,10 +2299,17 @@ registerAppAction(
       avatarDataUrl: z.string().optional(),
       isPng: z.boolean().optional(),
       setActive: z.boolean().optional(),
+      replaceCardId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive }) => {
+  async ({ filename, contentBase64, jsonText, uploadId, avatarDataUrl, isPng, setActive, replaceCardId }) => {
+    const trimmedReplaceId = replaceCardId?.trim();
+    const existingCard = trimmedReplaceId ? storage.getCard(trimmedReplaceId) : null;
+    if (trimmedReplaceId && !existingCard) {
+      throw new Error(`Character card not found: ${trimmedReplaceId}`);
+    }
+
     const fallbackName = filename.replace(/\.(png|json)$/i, '');
     let card: CharacterCard;
     if (uploadId || jsonText !== undefined) {
@@ -2163,13 +2326,26 @@ registerAppAction(
     } else {
       throw new Error('Missing card payload (expected jsonText, uploadId, or contentBase64)');
     }
+
+    if (existingCard) {
+      card = mergeReplacedCharacterCard(existingCard, card);
+    }
+
     storage.saveCard(card);
-    if (setActive !== false) {
+    if (existingCard) {
+      const cfg = storage.getConfig();
+      if (cfg.activeCardId === card.id) {
+        const shared = storage.getSession(DEFAULT_SESSION_ID);
+        clearAllLeases(shared);
+        storage.saveSession(shared);
+        syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
+      }
+    } else if (setActive !== false) {
       const cfg = storage.saveConfig({ activeCardId: card.id });
       syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
     }
     return {
-      content: [{ type: 'text', text: `Imported card ${card.name}` }],
+      content: [{ type: 'text', text: existingCard ? `Updated card ${card.name}` : `Imported card ${card.name}` }],
       structuredContent: importBootstrapPayload(card),
     };
   },
@@ -3195,16 +3371,8 @@ registerAppAction(
     }
     if (patch.directorMode === false) {
       const shared = storage.getSession(DEFAULT_SESSION_ID);
-      shared.pendingPlotPlan = undefined;
-      // Director Mode off: the leased writer and planner must not survive into another mode.
+      clearPlotHandoff(shared);
       clearAllLeases(shared);
-      if (shared.pendingAnalyzerQueue) {
-        const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
-        shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
-      }
-      if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
-        shared.activeAnalyzerJob = undefined;
-      }
       storage.saveSession(shared);
     }
     // When switching active card, restore active chat slot's statData or card [initvar]
@@ -4682,14 +4850,7 @@ registerAppAction(
       patch.plotPlanner = nextPlot;
       if (!nextPlot.enabled) {
         const shared = storage.getSession(DEFAULT_SESSION_ID);
-        shared.pendingPlotPlan = undefined;
-        if (shared.pendingAnalyzerQueue) {
-          const kept = shared.pendingAnalyzerQueue.filter((j) => j.kind !== 'plot_plan');
-          shared.pendingAnalyzerQueue = kept.length > 0 ? kept : undefined;
-        }
-        if (shared.activeAnalyzerJob?.kind === 'plot_plan') {
-          shared.activeAnalyzerJob = undefined;
-        }
+        clearPlotHandoff(shared);
         storage.saveSession(shared);
       }
     }

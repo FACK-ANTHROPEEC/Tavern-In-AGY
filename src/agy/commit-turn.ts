@@ -1,3 +1,4 @@
+import { choiceNumber } from '../core/story-input.js';
 import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { readableMvuData } from '../core/mvu-data.js';
@@ -158,6 +159,8 @@ export async function commitStoryTurn(
     })
     .filter((o) => o.text.length > 0);
   const resolvedUserMessage =
+    // The writer may echo the expanded action. Preserve the player's original selection.
+    (turnPersona && choiceNumber(session.lastUserInputForCommit ?? '') && session.lastUserInputForCommit?.trim()) ||
     (args.userMessage && args.userMessage.trim()) ||
     ((!session.lastTurnPersona || turnPersona) && session.lastUserInputForCommit?.trim()) ||
     undefined;
@@ -191,6 +194,8 @@ export async function commitStoryTurn(
       turn.index,
     );
     session.writerLease.lastUsedAt = Date.now();
+    session.writerLease.pendingReuseTurnId = undefined;
+    session.writerLease.pendingReuseFloorCount = undefined;
   }
   // Story director receipt: the writer's one-line report of what this floor advanced.
   const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';

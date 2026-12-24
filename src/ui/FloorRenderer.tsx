@@ -14,6 +14,8 @@ import {
   buildSandboxedSrcDoc,
   normalizeSandboxMessageOps,
   parseSlashCommandAction,
+  replyToHelperControl,
+  type SandboxHelperControlHandler,
   type SandboxMessageMutator,
   type SandboxScopedVariables,
   proseTextToStMesHtml,
@@ -24,8 +26,9 @@ import {
 } from './sandbox-shim';
 
 interface FloorRendererProps {
-  cardContext?: Pick<SandboxShimOptions, 'cardId' | 'chatSlot' | 'charData' | 'customExtensions'>;
+  cardContext?: Pick<SandboxShimOptions, 'cardId' | 'chatSlot' | 'charData' | 'customExtensions' | 'presetNames' | 'activePresetName'>;
   onApiProxy?: SandboxApiProxy;
+  onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
   narrative: string;
   displayNarrative?: string;
@@ -96,6 +99,7 @@ function renderProseText(text: string, keyPrefix: string) {
 function InlineRegexWidget({
   cardContext,
   onApiProxy,
+  onHelperControl,
   onExportFile,
   html,
   title,
@@ -122,6 +126,7 @@ function InlineRegexWidget({
 }: {
   cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
+  onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
   html: string;
   title?: string;
@@ -157,6 +162,8 @@ function InlineRegexWidget({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:helperControl') {
+        replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
         void onExportFile?.({
           filename: msg.filename,
@@ -233,7 +240,7 @@ function InlineRegexWidget({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onExportFile]);
+  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onSelectGreeting, onMutateMessages, onApiProxy, onHelperControl, onExportFile]);
 
   // Push live stat updates into the mounted iframe without rebuilding srcDoc
   useEffect(() => {
@@ -306,6 +313,7 @@ function InlineRegexWidget({
 function SandboxedProseBlock({
   cardContext,
   onApiProxy,
+  onHelperControl,
   onExportFile,
   proseText,
   scripts,
@@ -326,6 +334,7 @@ function SandboxedProseBlock({
 }: {
   cardContext?: FloorRendererProps['cardContext'];
   onApiProxy?: SandboxApiProxy;
+  onHelperControl?: SandboxHelperControlHandler;
   onExportFile?: SandboxExportHandler;
   proseText: string;
   scripts: Array<{ name: string; content: string }>;
@@ -355,6 +364,8 @@ function SandboxedProseBlock({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
+      } else if (msg.type === 'tavern:helperControl') {
+        replyToHelperControl(evt.source as Window, msg, onHelperControl);
       } else if (msg.type === 'tavern:exportFile' && typeof msg.filename === 'string' && typeof msg.content === 'string') {
         void onExportFile?.({
           filename: msg.filename,
@@ -383,7 +394,7 @@ function SandboxedProseBlock({
     };
     window.addEventListener('message', onMessage);
     return () => window.removeEventListener('message', onMessage);
-  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onExportFile]);
+  }, [widgetId, onSendMessage, onSetInput, onUpdateStatData, onSelectGreeting, onApiProxy, onHelperControl, onExportFile]);
 
   useEffect(() => {
     try {
@@ -436,6 +447,7 @@ function SandboxedProseBlock({
 export function FloorRenderer({
   cardContext,
   onApiProxy,
+  onHelperControl,
   onExportFile,
   narrative,
   displayNarrative,
@@ -538,6 +550,7 @@ export function FloorRenderer({
               <SandboxedProseBlock
                 cardContext={cardContext}
                 onApiProxy={onApiProxy}
+                onHelperControl={onHelperControl}
                 onExportFile={onExportFile}
                 key={`prose-${idx}`}
                 proseText={seg.content}
@@ -581,6 +594,7 @@ export function FloorRenderer({
           <InlineRegexWidget
             cardContext={cardContext}
             onApiProxy={onApiProxy}
+            onHelperControl={onHelperControl}
             onExportFile={onExportFile}
             key={`wid-${idx}`}
             html={seg.html}

@@ -1,6 +1,6 @@
 import crypto from 'node:crypto';
 import * as lark from '@larksuiteoapi/node-sdk';
-import { validateExternalProxyTargetUrl } from './external-api-proxy.js';
+import { validateExternalProxyTargetUrl } from './external-api-client.js';
 import { splitImMessageChunks } from '../core/im-formatter.js';
 import type { DiscordEmbed, DiscordOutboundPayload } from '../core/discord-formatter.js';
 import type {

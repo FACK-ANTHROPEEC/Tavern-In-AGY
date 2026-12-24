@@ -296,6 +296,10 @@ export interface AgentLease {
   spawnedAt: number;
   /** Epoch (ms) of the latest dispatch to this lease. */
   lastUsedAt: number;
+  /** Turn id of the latest reuse wake-up (`send_message`), cleared once that turn commits. */
+  pendingReuseTurnId?: string;
+  /** Writer lease only: committed floor count when `pendingReuseTurnId` was dispatched. */
+  pendingReuseFloorCount?: number;
 }
 
 export interface SessionRuntime {
