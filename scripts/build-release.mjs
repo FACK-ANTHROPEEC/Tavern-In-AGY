@@ -197,7 +197,7 @@ export async function buildReleaseBundle({ projectRoot, buildUi = true, outDir }
     const projectJsonPath = path.join(root, 'project.json');
     const projectJson = fs.existsSync(projectJsonPath)
       ? JSON.parse(fs.readFileSync(projectJsonPath, 'utf8'))
-      : { name: 'TavernInAGY', githubUrl: 'https://github.com/Steven-DD/Tavern-In-AGY' };
+      : { name: 'TavernInAGY', githubUrl: 'https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY' };
     fs.writeFileSync(path.join(prebuiltDir, 'project.json'), `${JSON.stringify(projectJson, null, 2)}\n`, 'utf8');
 
     return collectPackage(prebuiltDir);

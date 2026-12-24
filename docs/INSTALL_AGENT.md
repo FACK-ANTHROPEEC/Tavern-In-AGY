@@ -2,9 +2,6 @@
 
 本文面向 **Antigravity 用户** 和 **Antigravity 内的 AI 助手（Agent）**，说明如何安装、覆盖更新、卸载 TavernInAGY，无需源码编译，也无需在插件目录里运行 `npm install`。
 
-> 当前自测阶段发行包与 Release 均发布在 fork 仓库：`https://github.com/Steven-DD/Tavern-In-AGY/releases`。
-> （后续合并进上游后，将替换为上游仓库的 Releases 地址。）
-
 ## 1. 核心事实（执行前必读）
 
 - **程序目录**：`~/.gemini/config/plugins/tavern-in-agy`（即 `${PLUGIN_ROOT}`）。
@@ -25,7 +22,7 @@
 
 ```text
 请帮我安装（或更新）Antigravity 插件 TavernInAGY：
-1. 打开 https://github.com/Steven-DD/Tavern-In-AGY/releases ，找到最新版本，下载名为 tavern-in-agy-v*.zip 的发行压缩包（不要下载 GitHub 自动生成的 "Source code (zip)"，它不含编译产物）。
+1. 打开 https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/releases ，找到最新版本，下载名为 tavern-in-agy-v*.zip 的发行压缩包（不要下载 GitHub 自动生成的 "Source code (zip)"，它不含编译产物）。
 2. 把该 ZIP 完整解压到一个新的临时目录（例如系统临时目录下的 tavern-in-agy-install-<版本号>/）。解压后根目录应当能看到 plugin.json、install.ps1、install.sh 和 dist/ 目录。
 3. 安装：
    - Windows：在该解压目录执行
