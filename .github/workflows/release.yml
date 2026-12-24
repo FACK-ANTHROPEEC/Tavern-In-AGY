@@ -19,6 +19,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - uses: actions/setup-node@v4
         with:
@@ -58,19 +60,14 @@ jobs:
             PRERELEASE_FLAG="--prerelease"
           fi
 
-          # 1. Generate update summary from commits/PRs since the previous release.
-          SUMMARY=$(gh api "repos/${GH_REPO}/releases/generate-notes" -X POST \
-            -f tag_name="${RELEASE_TAG}" \
-            -f target_commitish="${GITHUB_SHA}" \
-            --jq '.body' 2>/dev/null || true)
-          if [ -z "${SUMMARY}" ] || [ "${SUMMARY}" = "null" ]; then
-            PREV_TAG=$(git tag --merged HEAD --sort=-version:refname | grep -v -x "${RELEASE_TAG}" | head -n 1 || true)
-            if [ -n "${PREV_TAG}" ]; then
-              SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 30 "${PREV_TAG}..HEAD" || true)
-            fi
-            if [ -z "${SUMMARY}" ]; then
-              SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 15 HEAD)
-            fi
+          # 1. Build update summary from commits since the previous tag.
+          # (GitHub's generate-notes API skips direct non-PR commits, so use git log directly.)
+          PREV_TAG=$(git tag --merged HEAD --sort=-version:refname | grep -v -x "${RELEASE_TAG}" | head -n 1 || true)
+          if [ -n "${PREV_TAG}" ]; then
+            SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 30 "${PREV_TAG}..HEAD" || true)
+          else
+            PREV_TAG=""
+            SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 20 HEAD)
           fi
 
           NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
@@ -78,6 +75,10 @@ jobs:
             echo "## 本次更新摘要"
             echo ""
             echo "${SUMMARY}"
+            if [ -n "${PREV_TAG}" ]; then
+              echo ""
+              echo "完整变更对比：https://github.com/${GH_REPO}/compare/${PREV_TAG}...${RELEASE_TAG}"
+            fi
             echo ""
             echo "---"
             echo ""
