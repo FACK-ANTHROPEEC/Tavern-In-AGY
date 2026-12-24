@@ -236,6 +236,12 @@ describe('Built-in story-writer & story-director Custom Agent manifests', () => 
     expect(director).toContain('Progress notes');
     expect(director).toContain('喵～');
     expect(director).toContain('jobId');
+    // Emitted once right alongside the tool call; post-tool turn stays silent.
+    expect(director).toContain('ONLY once right alongside the `invoke_subagent` / `send_message` tool call');
+    expect(director).toContain('end the turn silently with no visible text');
+    const rpSkill = fs.readFileSync(path.resolve(process.cwd(), 'plugin', 'skills', 'rp', 'SKILL.md'), 'utf8');
+    expect(rpSkill).toContain('ONLY once right alongside the `invoke_subagent` / `send_message` call');
+    expect(rpSkill).toContain('end the post-tool turn silently with no visible text');
   });
 
   it('splits oversized system messages into UTF-8 byte-bounded injectSteps chunks without data loss', () => {
