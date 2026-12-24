@@ -167,6 +167,8 @@ TavernInAGY's core engine is an independent clean-room implementation compatible
 - **MagVarUpdate (MVU)**
 - **ST-Prompt-Template (EJS)**
 - **JS-Slash-Runner**
+- **[Xuanhuang Database (shujuku)](https://github.com/AlbusKen/shujuku)** — Structured table memory design reference
+- **[RUBY](https://github.com/xm212617-code/RUBY)** — Periodic dossier analysis & plot director design reference
 - **Model Context Protocol (MCP / MCP Apps)**
 
 ---

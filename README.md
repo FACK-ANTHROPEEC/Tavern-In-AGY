@@ -165,6 +165,8 @@ npm run install:plugin
 - **MagVarUpdate (MVU)**
 - **ST-Prompt-Template (EJS)**
 - **JS-Slash-Runner**
+- **[玄黄数据 (shujuku)](https://github.com/AlbusKen/shujuku)** — 结构化表格记忆设计参考
+- **[RUBY](https://github.com/xm212617-code/RUBY)** — 周期档案分析与剧情导演设计参考
 - **Model Context Protocol (MCP / MCP Apps)**
 
 ---
