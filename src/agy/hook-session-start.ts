@@ -4,8 +4,9 @@ import { formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-hand
 import { TavernStorage } from '../core/storage.js';
 import { assembleSessionStart, splitIntoInjectChunks } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
-import { resolveRegexScripts } from '../core/regex-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { resolveRegexScripts, stripPromptOptionBlocks } from '../core/regex-engine.js';
+import { stripMemorySummaryTags } from '../core/memory-engine.js';
+import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
   getFreshAnalyzerQueueInfo,
@@ -156,7 +157,7 @@ export function handleSessionStart(
           leaseSession.plannerLease = {
             role: 'planner',
             conversationId: convId,
-            rootConversationId: payload.rootConversationId,
+            rootConversationId: payload.rootConversationId || shared.directorOriginConversationId,
             turnsServed: 0,
             contextTokens: 0,
             storyKey: leaseStoryKey,
@@ -304,6 +305,8 @@ export function handleSessionStart(
   const recentTurnTexts: string[] = [];
   const storyLog = new StoryLogStore(storage.rootDir);
   const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
+  const resumeDepthOffset = pendingDirectorInput ? 1 : 0;
+  let greetingDepth = resumeDepthOffset;
   // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
   // to that card can still resume it. Consuming unconditionally silently destroyed the payload.
   const pendingForkNow = storage.peekPendingFork();
@@ -317,9 +320,13 @@ export function handleSessionStart(
     // The session's counter tracks the floors committed so far, so the bundle's turn-scoped
     // bookkeeping (scan turn, post-history / cooldown marks) uses the real turn number.
     session.turnCount = pendingFork.turns.length;
+    greetingDepth = countHistoryMessages(pendingFork.turns) + resumeDepthOffset;
     for (const t of pendingFork.turns.slice(-LORE_SCAN_RECENT_TURNS)) {
       if (t.userMessage) recentTurnTexts.push(t.userMessage);
-      if (t.narrative) recentTurnTexts.push(t.narrative);
+      if (t.narrative) {
+        const cleanNarrative = stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative));
+        if (cleanNarrative) recentTurnTexts.push(cleanNarrative);
+      }
     }
     resumedStoryBlock = storyLog.formatForForkResume(
       pendingFork.turns,
@@ -328,16 +335,21 @@ export function handleSessionStart(
       {
         maxContextTokens: 150_000,
         memoryPlugin: config.memoryPlugin,
+        depthOffset: resumeDepthOffset,
       },
       activeRegexScripts,
     );
   } else {
     const existingTurns = storyLog.readTurns(storyKeyForAnalysis);
     session.turnCount = existingTurns.length;
+    greetingDepth = countHistoryMessages(existingTurns) + resumeDepthOffset;
     if (existingTurns.length > 0) {
       for (const t of existingTurns.slice(-LORE_SCAN_RECENT_TURNS)) {
         if (t.userMessage) recentTurnTexts.push(t.userMessage);
-        if (t.narrative) recentTurnTexts.push(t.narrative);
+        if (t.narrative) {
+          const cleanNarrative = stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative));
+          if (cleanNarrative) recentTurnTexts.push(cleanNarrative);
+        }
       }
       resumedStoryBlock = storyLog.formatForForkResume(
         existingTurns,
@@ -346,6 +358,7 @@ export function handleSessionStart(
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
+          depthOffset: resumeDepthOffset,
         },
         activeRegexScripts,
       );
@@ -393,6 +406,8 @@ export function handleSessionStart(
     scriptInjectedPrompts,
     plotPlanText: pendingPlotPlan?.planText,
     directorLedgerText: formatDirectorLedgerText(storage.getStoryDirectorState(storyKeyForAnalysis)),
+    regexScripts: activeRegexScripts,
+    greetingDepth,
   });
 
   session.variables = bundle.variables;

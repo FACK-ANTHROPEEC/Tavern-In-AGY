@@ -117,6 +117,28 @@ describe('lease policy core', () => {
     expect(
       evaluateLease({ ...base, lease: leaseFixture(), conversationAlive: false }).reason,
     ).toBe('conversation-gone');
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture({ rootConversationId: 'win-a' }), rootConversationId: 'win-b' }).reason,
+    ).toBe('different-root-window');
+    expect(
+      evaluateLease({ ...base, lease: leaseFixture({ rootConversationId: undefined }), rootConversationId: 'win-b' }).reason,
+    ).toBe('different-root-window');
+    expect(
+      evaluateLease({
+        ...base,
+        lease: leaseFixture({ pendingReuseTurnId: 't-prev', pendingReuseFloorCount: 3 }),
+        rootConversationId: 'rp-window',
+        currentFloorCount: 3,
+      }).reason,
+    ).toBe('previous-reuse-uncommitted');
+    expect(
+      evaluateLease({
+        ...base,
+        lease: leaseFixture({ pendingReuseTurnId: 't-prev', pendingReuseFloorCount: 3 }),
+        rootConversationId: 'rp-window',
+        currentFloorCount: 4,
+      }).usable,
+    ).toBe(true);
   });
 
   it('changes the signature when the model tier changes', () => {
@@ -1146,5 +1168,115 @@ describe('writer and planner leases across turns', () => {
     expect(second).toContain('[Story Director · Turn Router · Replace]');
     expect(second).toContain('manage_subagents(Action="kill", ConversationIds=["writer-once-1"])');
     expect(second).toContain('invoke_subagent(TypeName="story-writer"');
+  });
+
+  it('clears foreign-window leases on /rp bind while keeping same-window leases intact', async () => {
+    const first = markerOf('窗口A第一句');
+    const firstId = turnIdOf(first);
+    bootWriter(firstId);
+    await call('story_commit_turn', { turnId: firstId, narrative: '窗口A正文。' });
+    expect(storage.getSession('default').writerLease?.rootConversationId).toBe(mainWindow);
+
+    // Re-running /rp in the SAME window must NOT drop its active lease.
+    handlePreInvocation({ conversationId: mainWindow, lastUserInput: '/rp' }, storage);
+    expect(storage.getSession('default').writerLease?.conversationId).toBe(writerConv);
+
+    // Binding /rp in a DIFFERENT window must clear the old window's leases immediately.
+    handlePreInvocation({ conversationId: 'rp-window-2', lastUserInput: '/rp' }, storage);
+    expect(storage.getSession('default').writerLease).toBeUndefined();
+    expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('never reuses or kills another root window\'s writer/planner leases when dispatching from a new window', async () => {
+    storage.saveConfig({
+      plotPlanner: {
+        enabled: true,
+        contextTurns: 6,
+        includeTableDbContext: false,
+        enableChronicleRecall: false,
+        customPrompt: '',
+        interval: 1,
+      },
+    });
+    const plannerConv = 'sub-plot-win1';
+    const plannerDir = path.join(homeDir, '.gemini', 'antigravity', 'brain', plannerConv, '.system_generated', 'logs');
+    fs.mkdirSync(plannerDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(plannerDir, 'transcript.jsonl'),
+      JSON.stringify({ type: 'GENERIC', input_tokens: 1200, cache_read_tokens: 300 }) + '\n',
+    );
+
+    // Window 1 spawns and commits both planner and writer leases.
+    const first = markerOf('窗口1第一句');
+    const plotBoot = handleSessionStart(
+      {
+        conversationId: plannerConv,
+        rootConversationId: mainWindow,
+        lastUserInput: '[STORY_PLOT_JOB] 执行前置剧情规划并通过 story_update_state 提交结果。',
+      },
+      storage,
+    );
+    const plotJobId = (plotBoot.injectSteps?.[0]?.systemMessage.systemMessage ?? '').match(/- jobId:\s*(\S+)/)?.[1] ?? '';
+    await call('story_update_state', {
+      analysisCommit: { jobId: plotJobId, content: '<plot>窗口1规划</plot>' },
+    });
+    bootWriter(turnIdOf(first));
+    await call('story_commit_turn', { turnId: turnIdOf(first), narrative: '窗口1第一楼正文。' });
+    expect(storage.getSession('default').writerLease?.rootConversationId).toBe(mainWindow);
+    expect(storage.getSession('default').plannerLease?.rootConversationId).toBe(mainWindow);
+
+    // Simulate a second window already RP-bound while the old leases remain in default.json.
+    const secondWindow = 'rp-window-2';
+    const secondSession = storage.getSession(secondWindow);
+    secondSession.rpModeActive = true;
+    storage.saveSession(secondSession);
+
+    const win2Marker =
+      handlePreInvocation({ conversationId: secondWindow, lastUserInput: '新窗口继续第2楼', invocationNum: 1 }, storage)
+        .injectSteps?.[0]?.systemMessage.systemMessage ?? '';
+
+    // Must spawn fresh subagents directly: no cross-window send_message AND no cross-window kill!
+    expect(win2Marker).not.toContain(`send_message(Recipient="${writerConv}"`);
+    expect(win2Marker).not.toContain(`send_message(Recipient="${plannerConv}"`);
+    expect(win2Marker).not.toContain(`ConversationIds=["${writerConv}"]`);
+    expect(win2Marker).not.toContain(`ConversationIds=["${plannerConv}"]`);
+    expect(win2Marker).toContain('invoke_subagent(TypeName="story-writer"');
+    expect(win2Marker).toContain('Role="Story Plot Planner"');
+    expect(storage.getSession('default').writerLease).toBeUndefined();
+    expect(storage.getSession('default').plannerLease).toBeUndefined();
+  });
+
+  it('keeps reusing a healthy same-window writer across committed turns, and self-heals when a reuse turn never commits', async () => {
+    // Turn 1: spawn + commit
+    const t1Marker = markerOf('第一轮');
+    const t1Id = turnIdOf(t1Marker);
+    bootWriter(t1Id);
+    await call('story_commit_turn', { turnId: t1Id, narrative: '第一楼正文。' });
+
+    // Turn 2: reuse + commit -> healthy
+    const t2Marker = markerOf('第二轮');
+    const t2Id = turnIdOf(t2Marker);
+    expect(t2Marker).toContain('[Story Director · Turn Router · Reuse]');
+    expect(storage.getSession('default').writerLease?.pendingReuseTurnId).toBe(t2Id);
+    await call('story_commit_turn', { turnId: t2Id, narrative: '第二楼正文。' });
+    expect(storage.getSession('default').writerLease?.pendingReuseTurnId).toBeUndefined();
+
+    // Turn 3: reuse + commit -> healthy (proves normal consecutive reuses are never falsely retired)
+    const t3Marker = markerOf('第三轮');
+    const t3Id = turnIdOf(t3Marker);
+    expect(t3Marker).toContain('[Story Director · Turn Router · Reuse]');
+    await call('story_commit_turn', { turnId: t3Id, narrative: '第三楼正文。' });
+
+    // Turn 4: reuse dispatched, but simulate zombie subagent (undelivered, never commits!)
+    const t4Marker = markerOf('第四轮被卡住');
+    expect(t4Marker).toContain('[Story Director · Turn Router · Reuse]');
+    expect(storage.getSession('default').writerLease?.pendingReuseTurnId).toBe(turnIdOf(t4Marker));
+
+    // Turn 5: user retries -> plugin detects uncommitted reuse and replaces the zombie writer instead of looping
+    const t5Marker = markerOf('第五轮重试');
+    expect(t5Marker).toContain('[Story Director · Turn Router · Replace]');
+    expect(t5Marker).not.toContain(`send_message(Recipient="${writerConv}"`);
+    expect(t5Marker).toContain('invoke_subagent(TypeName="story-writer"');
+    expect(storage.getSession('default').writerLease).toBeUndefined();
   });
 });

@@ -2,11 +2,12 @@ import type { CharacterCard, Lorebook, Preset, SessionRuntime, TavernConfig } fr
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore } from '../core/story-log.js';
 import { scanLorebooks, LORE_SCAN_RECENT_TURNS } from '../core/lorebook-engine.js';
-import { formatCompactState } from '../core/prompt-assembler.js';
+import { CURRENT_USER_INPUT_NOTICE, formatCompactState } from '../core/prompt-assembler.js';
 import { evaluateMacros, type MacroContext } from '../core/macro-engine.js';
 import { renderEjsTemplate } from '../core/ejs-engine.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
-import { buildMemoryPromptInstruction } from '../core/memory-engine.js';
+import { buildMemoryPromptInstruction, stripMemorySummaryTags } from '../core/memory-engine.js';
+import { stripPromptOptionBlocks } from '../core/regex-engine.js';
 import { resolvePeriodicAnalyzerConfig } from '../core/types.js';
 import {
   computeStaticPromptDigest,
@@ -77,7 +78,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
 
   const parts: string[] = [];
   parts.push(`[Current Story Turn · Delta]\nturnId: ${turnId}`);
-  if (userInput) parts.push(`[User Input]\n${userInput}`);
+  if (userInput) parts.push(`${CURRENT_USER_INPUT_NOTICE}\n[User Input]\n${userInput}`);
 
   const plan = shared.pendingPlotPlan;
   const activePlan = plan && (!plan.storyKey || plan.storyKey === storyKey) ? plan : undefined;
@@ -107,7 +108,10 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     const recentTurns = new StoryLogStore(storage.rootDir).readTurns(storyKey).slice(-LORE_SCAN_RECENT_TURNS);
     for (const t of recentTurns) {
       if (t.userMessage) scanMessages.push(t.userMessage);
-      if (t.narrative) scanMessages.push(t.narrative);
+      if (t.narrative) {
+        const cleanNarrative = stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative));
+        if (cleanNarrative) scanMessages.push(cleanNarrative);
+      }
     }
   } catch {
     // Story log unreadable: fall back to this turn's user input only.

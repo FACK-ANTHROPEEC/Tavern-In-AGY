@@ -187,6 +187,7 @@ export function findNestedTagSpans(text: string, tagName: string): TextSpan[] {
   while ((m = tokenRe.exec(text)) !== null) {
     const isClose = Boolean(m[1]);
     if (!isClose) {
+      if (/\/>\s*$/.test(m[0])) continue;
       if (depth === 0) outerStart = m.index;
       depth += 1;
     } else if (depth > 0) {

@@ -1096,6 +1096,7 @@ server.registerTool(
         if (leaseSession.plannerLease) {
           leaseSession.plannerLease.turnsServed = (leaseSession.plannerLease.turnsServed ?? 0) + 1;
           leaseSession.plannerLease.lastUsedAt = Date.now();
+          leaseSession.plannerLease.pendingReuseTurnId = undefined;
           const ctx = activeJobBeforeCommit?.plannerContext;
           if (ctx) {
             // So the next task for this planner only carries what changed since this one.

@@ -191,6 +191,8 @@ export async function commitStoryTurn(
       turn.index,
     );
     session.writerLease.lastUsedAt = Date.now();
+    session.writerLease.pendingReuseTurnId = undefined;
+    session.writerLease.pendingReuseFloorCount = undefined;
   }
   // Story director receipt: the writer's one-line report of what this floor advanced.
   const plotAdvanceNote = typeof args.plotAdvance === 'string' ? args.plotAdvance.trim() : '';

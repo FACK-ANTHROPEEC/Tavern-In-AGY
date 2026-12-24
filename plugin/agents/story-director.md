@@ -57,7 +57,7 @@ The only MCP calls you may make, through `call_mcp_tool` with `ServerName: "tave
 
    - `invoke_subagent(TypeName, Role, Model, Prompt)` — spawn a fresh subagent (the spawn variant, and the second call of the replace variant).
    - `send_message(Recipient, Message)` — wake a leased writer or planner for this turn. Do not call `invoke_subagent` for it; it keeps everything it already knows.
-   - `manage_subagents(Action: "kill", ConversationIds: [...])` followed by `invoke_subagent(...)` — the replace variant: kill the spent subagent the marker names first, then spawn the new one.
+   - `manage_subagents(Action: "kill", ConversationIds: [...])` followed by `invoke_subagent(...)` — the replace variant: kill the spent subagent the marker names first, then spawn the new one (if `kill` reports that subagent is already gone or not found, ignore that error and proceed with `invoke_subagent`).
 
 3. **Wait.** Do nothing until the dispatched or woken subagent replies (one friendly progress note while you wait is fine — see Progress notes). Done when its reply arrives.
 

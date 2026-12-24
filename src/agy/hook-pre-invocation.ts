@@ -10,8 +10,9 @@ import {
 } from '../core/prompt-assembler.js';
 import { hasEjsInAssets, initEjsSandbox } from '../core/ejs-engine.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
-import { resolveRegexScripts } from '../core/regex-engine.js';
-import { StoryLogStore, resolveStoryKey } from '../core/story-log.js';
+import { resolveRegexScripts, stripPromptOptionBlocks } from '../core/regex-engine.js';
+import { stripMemorySummaryTags } from '../core/memory-engine.js';
+import { StoryLogStore, countHistoryMessages, resolveStoryKey } from '../core/story-log.js';
 import { mergeChatAnalysisLorebooks } from '../core/analyzer-engine.js';
 import {
   resolveDirectorSubagentTypes,
@@ -48,6 +49,7 @@ import {
   evaluateLease,
   formatLeaseRetire,
   formatLeaseWakeUp,
+  isLeaseOwnedByWindow,
   resolveLeasePolicy,
 } from '../core/writer-lease.js';
 import type { HookOutput } from './hook-session-start.js';
@@ -131,9 +133,20 @@ export function handlePreInvocation(
       // and publish activeRpConversationId so the external IM sidecar can target this RP window.
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
       let dirtyShared = false;
-      if (convId !== 'default' && sharedOnBind.activeRpConversationId !== convId) {
-        sharedOnBind.activeRpConversationId = convId;
-        dirtyShared = true;
+      if (convId !== 'default') {
+        if (sharedOnBind.activeRpConversationId !== convId) {
+          sharedOnBind.activeRpConversationId = convId;
+          dirtyShared = true;
+        }
+        // Drop leases owned by a different root window so this window never wakes or kills them.
+        if (sharedOnBind.writerLease && !isLeaseOwnedByWindow(sharedOnBind.writerLease, convId)) {
+          sharedOnBind.writerLease = undefined;
+          dirtyShared = true;
+        }
+        if (sharedOnBind.plannerLease && !isLeaseOwnedByWindow(sharedOnBind.plannerLease, convId)) {
+          sharedOnBind.plannerLease = undefined;
+          dirtyShared = true;
+        }
       }
       if (
         sharedOnBind.stagedSidePaneInput ||
@@ -535,7 +548,15 @@ export function handlePreInvocation(
       .map((id) => storage.getLorebook(id))
       .filter((b): b is Lorebook => b !== null);
     const leaseContentKey = computeLeaseContentKey({ card, preset: leasePreset, lorebooks: leaseLorebooks });
+    const existingStoryTurns = (() => {
+      try {
+        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey);
+      } catch {
+        return [];
+      }
+    })();
     const existingLease = shared.writerLease;
+    const writerOwnedByThisWindow = isLeaseOwnedByWindow(existingLease, convId);
     const measuredContextTokens = existingLease
       ? measureConversationContextTokens(existingLease.conversationId)
       : 0;
@@ -561,13 +582,18 @@ export function handlePreInvocation(
         contentKey: leaseContentKey,
       }),
       servedFloorsHash: computeServedFloorsHash(
-        new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey),
+        existingStoryTurns,
         existingLease?.servedFloor ?? 0,
       ),
       measuredContextTokens,
+      rootConversationId: convId,
+      currentFloorCount: existingStoryTurns.length,
       conversationAlive: existingLease ? isConversationAlive(existingLease) : true,
     });
     const reuseWriter = leaseVerdict.usable && Boolean(existingLease);
+    // Only leases owned by THIS root window can be killed via manage_subagents; a stale lease from
+    // another window is discarded silently so the new window spawns a fresh subagent directly.
+    const retiredWriterLease = !reuseWriter && existingLease && writerOwnedByThisWindow ? existingLease : undefined;
     if (reuseWriter && existingLease) {
       // Rebind the leased writer to THIS turn. The reused writer must pull the per-turn delta
       // before it writes, so the binding remembers that requirement.
@@ -585,6 +611,8 @@ export function handlePreInvocation(
         ...existingLease,
         contextTokens: Math.max(existingLease.contextTokens ?? 0, measuredContextTokens),
         lastUsedAt: Date.now(),
+        pendingReuseTurnId: turnId,
+        pendingReuseFloorCount: existingStoryTurns.length,
       };
       storage.saveSession(shared);
     } else if (existingLease) {
@@ -596,13 +624,7 @@ export function handlePreInvocation(
     // ---- Story director schedule -----------------------------------------------------------
     // The director runs on a cycle (fixed interval in committed floors, or an adaptive interval it
     // chooses itself), not every turn like the old QRF planner.
-    const directorFloors = (() => {
-      try {
-        return new StoryLogStore(storage.rootDir).readTurns(leaseStoryKey).length;
-      } catch {
-        return 0;
-      }
-    })();
+    const directorFloors = existingStoryTurns.length;
     const directorState = ensureDirectorState(storage.getStoryDirectorState(leaseStoryKey), directorFloors);
     const directorDue = plotPlannerActive && isDirectorDue(directorState, directorFloors);
 
@@ -610,6 +632,7 @@ export function handlePreInvocation(
     // The story director subagent is leased the same way as the writer; the background analyzer stays disposable.
     const plannerSubagentActive = plotPlannerActive && analyzerCfg.executor !== 'external_api';
     const existingPlannerLease = shared.plannerLease;
+    const plannerOwnedByThisWindow = isLeaseOwnedByWindow(existingPlannerLease, convId);
     const plannerMeasured = existingPlannerLease
       ? measureConversationContextTokens(existingPlannerLease.conversationId)
       : 0;
@@ -628,9 +651,12 @@ export function handlePreInvocation(
       }),
       servedFloorsHash: computeServedFloorsHash([], 0),
       measuredContextTokens: plannerMeasured,
+      rootConversationId: convId,
       conversationAlive: existingPlannerLease ? isConversationAlive(existingPlannerLease) : true,
     });
     const reusePlanner = plannerSubagentActive && plannerVerdict.usable && Boolean(existingPlannerLease);
+    const retiredPlannerLease =
+      !reusePlanner && existingPlannerLease && plannerOwnedByThisWindow ? existingPlannerLease : undefined;
     // Set only when the retired planner is not named by a two-stage subagent marker below: the
     // director still has to kill it (planner switched off, external_api executor, or no run this turn).
     let plannerRetireNote = '';
@@ -638,19 +664,19 @@ export function handlePreInvocation(
       // Forget it, so the next turn does not try to kill it twice.
       shared.plannerLease = undefined;
       storage.saveSession(shared);
-      if (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue) {
-        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}.`;
+      if (retiredPlannerLease && (!plannerSubagentActive || !shared.pendingDirectorInput || !directorDue)) {
+        plannerRetireNote = ` First retire the spent story-plot-planner subagent: ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}.`;
       }
     }
 
     const writerStep = reuseWriter && existingLease
       ? `Reuse the running story-writer subagent for this turn: send_message(Recipient="${existingLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('writer', turnId))}), wait for its reply, and reply with only the 1-line floor index. Do NOT kill it — the plugin retires it once it served too many turns or grew past its context budget.`
-      : existingLease
-        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', existingLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index.`
+      : retiredWriterLease
+        ? `The previous story-writer subagent is spent: first ${formatLeaseRetire('writer', retiredWriterLease.conversationId)}, then delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index.`
         : `Delegate this story turn to \`${writerType}\` via invoke_subagent(TypeName="${writerType}", Role="Story Turn Writer"${writerModelArg}, Prompt=${JSON.stringify(writerDispatchPrompt)}), wait for completion, and reply with only the 1-line floor index. Keep this writer alive for the following turns; the plugin retires it automatically.`;
     const routerHeader = reuseWriter
       ? '[Story Director · Turn Router · Reuse]'
-      : existingLease
+      : retiredWriterLease
         ? '[Story Director · Turn Router · Replace]'
         : '[Story Director · Turn Router]';
 
@@ -682,10 +708,22 @@ export function handlePreInvocation(
         inputHash: hashText(shared.pendingDirectorInput),
         runFloor: directorFloors,
       });
+      if (reusePlanner && existingPlannerLease) {
+        const latestShared = storage.getSession('default');
+        if (latestShared.plannerLease?.conversationId === existingPlannerLease.conversationId) {
+          latestShared.plannerLease = {
+            ...latestShared.plannerLease,
+            contextTokens: Math.max(latestShared.plannerLease.contextTokens ?? 0, plannerMeasured),
+            lastUsedAt: Date.now(),
+            pendingReuseTurnId: turnId,
+          };
+          storage.saveSession(latestShared);
+        }
+      }
       const plannerStep = reusePlanner && existingPlannerLease
         ? `Reuse the running story-plot-planner subagent: send_message(Recipient="${existingPlannerLease.conversationId}", Message=${JSON.stringify(formatLeaseWakeUp('planner', turnId))}), wait for its reply, and do NOT kill it — the plugin retires it automatically.`
-        : existingPlannerLease
-          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', existingPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
+        : retiredPlannerLease
+          ? `The previous story-plot-planner subagent is spent: first ${formatLeaseRetire('planner', retiredPlannerLease.conversationId)}, then dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), and wait for completion.`
           : `Dispatch \`${plannerType}\` via invoke_subagent(TypeName="${plannerType}", Role="Story Plot Planner", Model="${plotModel}", Prompt="${PLOT_PROMPT_MARKER} 执行前置剧情规划并通过 story_update_state 提交结果。"), wait for completion, and keep it alive for the following turns; the plugin retires it automatically.`;
       return {
         injectSteps: [
@@ -754,7 +792,14 @@ export function handlePreInvocation(
   // On a save change ignore its tail and rebuild from the selected JSONL instead.
   const loadedTurns = scopeSwitched ? new StoryLogStore(storage.rootDir).readTurns(storyKey) : undefined;
   if (loadedTurns) {
-    session.recentMessages = loadedTurns.slice(-10).flatMap(t => [t.userMessage, t.narrative].filter((x): x is string => Boolean(x)));
+    session.recentMessages = loadedTurns
+      .slice(-10)
+      .flatMap((t) =>
+        [
+          t.userMessage,
+          t.narrative ? stripPromptOptionBlocks(stripMemorySummaryTags(t.narrative)) : undefined,
+        ].filter((x): x is string => Boolean(x)),
+      );
     session.injectedLorebookTurns = {};
     session.lastStateInjectedHash = '';
     session.lastFallbackMvuSignature = undefined;
@@ -828,6 +873,7 @@ export function handlePreInvocation(
     session.sessionStartPersonaSignature !== personaSignature
   ) {
     let resumedStoryBlock = '';
+    let greetingDepth = 1;
     const storyLog = new StoryLogStore(storage.rootDir);
     const activeRegexScripts = resolveRegexScripts(storage.getGlobalRegexScripts(), preset, card);
     // Peek before consuming: a fork staged for a DIFFERENT card must stay on disk so switching back
@@ -840,6 +886,7 @@ export function handlePreInvocation(
       if (pendingFork.statData) {
         session.statData = { ...pendingFork.statData };
       }
+      greetingDepth = countHistoryMessages(pendingFork.turns) + 1;
       resumedStoryBlock = storyLog.formatForForkResume(
         pendingFork.turns,
         card.name,
@@ -847,11 +894,13 @@ export function handlePreInvocation(
         {
           maxContextTokens: 150_000,
           memoryPlugin: config.memoryPlugin,
+          depthOffset: 1,
         },
         activeRegexScripts,
       );
     } else {
       const existingTurns = loadedTurns ?? storyLog.readTurns(storyKey);
+      greetingDepth = countHistoryMessages(existingTurns) + 1;
       if (existingTurns.length > 0) {
         resumedStoryBlock = storyLog.formatForForkResume(
           existingTurns,
@@ -860,6 +909,7 @@ export function handlePreInvocation(
           {
             maxContextTokens: 150_000,
             memoryPlugin: config.memoryPlugin,
+            depthOffset: 1,
           },
           activeRegexScripts,
         );
@@ -876,6 +926,8 @@ export function handlePreInvocation(
       // Scan with the same buffer PreInvocation is about to use, so this fallback bundle honors
       // keyword-triggered entries and their SillyTavern slots instead of injecting constants only.
       recentTurnTexts: scanMessages,
+      regexScripts: activeRegexScripts,
+      greetingDepth,
     });
     session.variables = startBundle.variables;
     session.statData = startBundle.statData;
