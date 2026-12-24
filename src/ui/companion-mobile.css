@@ -1,0 +1,432 @@
+/* Dedicated mobile/PWA Companion styles.
+ * Strictly scoped to `.app-shell.is-companion-web`, `.companion-pair-*`, and `.cm-*`
+ * so desktop Antigravity sidebar layout is 100% untouched.
+ */
+
+.companion-pair-screen {
+  justify-content: center;
+  align-items: center;
+  padding: 20px;
+}
+
+.companion-pair-box {
+  width: 100%;
+  max-width: 400px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 20px 18px;
+}
+
+.companion-pair-input {
+  text-align: center;
+  font-size: 16px !important;
+  letter-spacing: 0.14em;
+  padding: 10px 12px;
+}
+
+/* Full-bleed native-like reading shell on mobile */
+.app-shell.is-companion-web {
+  position: relative;
+  height: 100dvh;
+  min-height: 100dvh;
+  max-height: 100dvh;
+  padding: 0;
+  gap: 0;
+  overflow: hidden;
+  border: none;
+  border-radius: 0;
+}
+
+/* Compact single-row mobile top bar (~44px) */
+.cm-header {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 44px;
+  padding: max(6px, env(safe-area-inset-top)) 10px 6px 12px;
+  background: var(--ink-header);
+  border-bottom: 1px solid var(--ink-border);
+  z-index: 30;
+}
+
+.cm-header-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cm-avatar {
+  width: 26px;
+  height: 26px;
+  border-radius: 6px;
+  object-fit: cover;
+  flex-shrink: 0;
+  border: 1px solid var(--ink-border);
+}
+
+.cm-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1;
+}
+
+.cm-title {
+  font-size: 14.5px;
+  font-weight: 600;
+  color: var(--ink-text-bright);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.cm-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.cm-status-dot.is-online {
+  background: #5d9b67;
+  box-shadow: 0 0 0 2px rgba(93, 155, 103, 0.25);
+}
+
+.cm-status-dot.is-offline {
+  background: #d0873c;
+  box-shadow: 0 0 0 2px rgba(208, 135, 60, 0.25);
+}
+
+.cm-status-dot.is-paused {
+  background: var(--ink-text-muted);
+}
+
+.cm-back-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px 4px 4px;
+  border: 1px solid var(--ink-border);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--ink-accent);
+  font-size: 13px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.cm-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cm-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 34px;
+  height: 34px;
+  padding: 0;
+  border-radius: 8px;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+  font-size: 15px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.cm-icon-btn.is-active {
+  border-color: var(--ink-accent);
+  color: var(--ink-accent);
+  background: var(--ink-accent-soft);
+}
+
+/* Navigation drawer sheet */
+.cm-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.48);
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-start;
+  padding-top: calc(46px + env(safe-area-inset-top));
+}
+
+.cm-menu-sheet {
+  background: var(--ink-header);
+  border-bottom: 1px solid var(--ink-border-strong);
+  padding: 12px 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.45);
+  max-height: 80dvh;
+  overflow-y: auto;
+}
+
+.cm-menu-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-text-muted);
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--ink-border);
+}
+
+.cm-menu-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cm-menu-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+  font-size: 13.5px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cm-menu-item.is-active {
+  border-color: var(--ink-accent);
+  background: var(--ink-accent-soft);
+  color: var(--ink-accent);
+  font-weight: 600;
+}
+
+.cm-menu-item-meta {
+  font-size: 11px;
+  color: var(--ink-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 68px;
+}
+
+.cm-menu-footer {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--ink-border);
+}
+
+.cm-menu-footer .btn {
+  flex: 1;
+  min-height: 36px;
+  justify-content: center;
+}
+
+/* Compact horizontal MVU strip on mobile */
+.app-shell.is-companion-web .mvu-strip {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  white-space: nowrap;
+  padding: 4px 12px;
+  gap: 10px;
+  font-size: 11.5px;
+  border-radius: 0;
+  border-left: none;
+  border-right: none;
+  scrollbar-width: none;
+}
+
+.app-shell.is-companion-web .mvu-strip::-webkit-scrollbar {
+  display: none;
+}
+
+/* Immersive edge-to-edge story stream */
+.app-shell.is-companion-web .chat-stream {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 10px 14px;
+  border: none;
+  border-radius: 0;
+}
+
+.app-shell.is-companion-web .main-scroll {
+  flex: 1;
+  min-height: 0;
+  padding: 10px 10px max(16px, env(safe-area-inset-bottom));
+}
+
+.app-shell.is-companion-web .story-paper {
+  padding: 12px 13px;
+  border-radius: 8px;
+}
+
+.app-shell.is-companion-web .story-prose {
+  font-size: 15px;
+  line-height: 1.78;
+}
+
+/* Slim single-line mobile composer + collapsible toolbar tray */
+.app-shell.is-companion-web .composer-dock {
+  position: relative;
+  padding: 6px 8px max(8px, env(safe-area-inset-bottom));
+  gap: 6px;
+  border-top: 1px solid var(--ink-border);
+  border-left: none;
+  border-right: none;
+  border-bottom: none;
+  border-radius: 0;
+  background: var(--ink-header);
+}
+
+.app-shell.is-companion-web .composer-row {
+  align-items: flex-end;
+  gap: 6px;
+}
+
+.cm-tools-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 38px;
+  height: 38px;
+  padding: 0;
+  flex-shrink: 0;
+  border-radius: 8px;
+  border: 1px solid var(--ink-border-strong);
+  background: var(--ink-surface-2);
+  color: var(--ink-text-bright);
+  font-size: 16px;
+  cursor: pointer;
+}
+
+.cm-tools-toggle.is-open {
+  border-color: var(--ink-accent);
+  color: var(--ink-accent);
+  background: var(--ink-accent-soft);
+}
+
+.app-shell.is-companion-web .composer-input {
+  min-height: 38px;
+  max-height: 112px;
+  height: 38px;
+  field-sizing: content;
+  padding: 7px 10px;
+  font-size: 16px;
+  line-height: 1.45;
+  border-radius: 8px;
+  background: var(--ink-bg);
+}
+
+.app-shell.is-companion-web .composer-send {
+  min-height: 38px;
+  height: 38px;
+  padding: 0 14px;
+  border-radius: 8px;
+  font-size: 14px;
+  flex-shrink: 0;
+}
+
+/* Hide bulky 4-row toolbar by default on mobile; pop it up cleanly above input when toggled */
+.app-shell.is-companion-web .composer-toolbar {
+  display: none;
+}
+
+.app-shell.is-companion-web .composer-dock.cm-tools-open .composer-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  order: -1;
+  padding: 8px;
+  margin-bottom: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--ink-border);
+  background: var(--ink-bg);
+  max-height: 40dvh;
+  overflow-y: auto;
+}
+
+.app-shell.is-companion-web .composer-dock.cm-tools-open .composer-toolbar-group {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.app-shell.is-companion-web .composer-tool-select,
+.app-shell.is-companion-web .composer-tool-btn {
+  font-size: 13px;
+  min-height: 32px;
+  padding: 4px 9px;
+}
+
+.app-shell.is-companion-web .script-shortcuts {
+  flex-wrap: nowrap;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding-bottom: 2px;
+}
+
+.app-shell.is-companion-web .script-shortcuts::-webkit-scrollbar {
+  display: none;
+}
+
+.app-shell.is-companion-web .script-shortcuts .btn {
+  flex-shrink: 0;
+}
+
+/* Floating auto-dismissing status toast (takes 0 layout height) */
+.cm-toast {
+  position: fixed;
+  left: 50%;
+  bottom: calc(62px + env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  max-width: calc(100vw - 28px);
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--ink-border-strong);
+  background: rgba(24, 21, 18, 0.92);
+  color: var(--ink-text-bright);
+  font-size: 12px;
+  line-height: 1.4;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  z-index: 35;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.38);
+  cursor: pointer;
+}
+
+.cm-toast.is-error {
+  border-color: rgba(201, 79, 79, 0.65);
+  color: #f3b2b2;
+}
+
+/* Prevent iOS Safari auto-zoom on form fields & keep iframes within viewport */
+.app-shell.is-companion-web textarea,
+.app-shell.is-companion-web input[type="text"],
+.app-shell.is-companion-web input[type="number"],
+.app-shell.is-companion-web select {
+  font-size: 16px;
+}
+
+.app-shell.is-companion-web .composer-tool-select {
+  font-size: 14px;
+}
+
+.app-shell.is-companion-web iframe {
+  max-width: 100% !important;
+}

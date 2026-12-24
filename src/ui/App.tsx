@@ -19,6 +19,15 @@ import type {
 import { UserPersonas, type PersonaSnapshot } from './UserPersonas';
 import { CharacterCardLibrary } from './CharacterCardLibrary';
 import { ImBridgeSettings, type ImBridgeStatusSummary } from './ImBridgeSettings';
+import { CompanionWebSettings } from './CompanionWebSettings';
+import { CompanionMobileHeader, CompanionMobileToast } from './CompanionMobileChrome';
+import {
+  CompanionAppClient,
+  consumeHashPairCode,
+  getCompanionBootMeta,
+  isCompanionWebMode,
+} from './companion-client';
+import type { CompanionWebConfig, CompanionWebStatusSummary } from '../core/types';
 import {
   PeriodicAnalyzerSettings,
   SharedExecutorSettings,
@@ -255,6 +264,7 @@ interface TavernConfig {
   sensitiveWordFilter?: SensitiveWordFilterConfig;
   promptPadding?: PromptPaddingConfig;
   imBridge?: ImBridgeConfig;
+  companionWeb?: CompanionWebConfig;
 }
 
 interface BootstrapData {
@@ -280,6 +290,7 @@ interface BootstrapData {
   globalHelperScripts?: Array<HelperScriptSummary & { id: string; contentHash: string }>;
   activeDisplayRegexScripts?: RegexScript[];
   imBridgeStatus?: ImBridgeStatusSummary;
+  companionWebStatus?: CompanionWebStatusSummary;
   analyzerStatus?: AnalyzerStatusSummary;
   tableDbStatus?: TableDatabaseStatusSummary;
   dataDir: string;
@@ -289,7 +300,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.11.3';
+const UI_VERSION = '0.12.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -316,7 +327,17 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 const scopedOversizeWarned = new Set<string>();
 
 export function AppView() {
-  const appRef = useRef<App | null>(null);
+  const companionMode = isCompanionWebMode();
+  const appRef = useRef<App | CompanionAppClient | null>(null);
+  const [companionDesktopOnline, setCompanionDesktopOnline] = useState<boolean>(
+    () => getCompanionBootMeta()?.desktopRelayOnline ?? true,
+  );
+  const [companionNeedsPair, setCompanionNeedsPair] = useState<boolean>(false);
+  const [companionPairError, setCompanionPairError] = useState<string>('');
+  const [companionPairDraft, setCompanionPairDraft] = useState<string>('');
+  const [companionPairingBusy, setCompanionPairingBusy] = useState<boolean>(false);
+  const [mobileToolsOpen, setMobileToolsOpen] = useState<boolean>(false);
+  const companionPendingIdRef = useRef<string | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
   const scopedVarsRef = useRef<SandboxScopedVariables>({
     chat: {},
@@ -655,6 +676,116 @@ export function AppView() {
   const [dismissedVersionWarning, setDismissedVersionWarning] = useState<boolean>(false);
 
   useEffect(() => {
+    if (companionMode) {
+      const client = new CompanionAppClient();
+      appRef.current = client;
+      setHostCanMessage(true);
+      client.onAuthLost = (reason) => {
+        if (appRef.current !== client) return;
+        setData(null);
+        setPendingSend(null);
+        companionPendingIdRef.current = null;
+        setCompanionPairError(reason ?? '');
+        setCompanionNeedsPair(true);
+      };
+      client.onRemoteEvent = (ev) => {
+        if (appRef.current !== client) return;
+        if (typeof ev.desktopRelayOnline === 'boolean') {
+          setCompanionDesktopOnline(ev.desktopRelayOnline);
+        }
+        if (ev.type === 'send_failed') {
+          const prevText = imPendingRef.current;
+          companionPendingIdRef.current = null;
+          setPendingSend(null);
+          if (prevText && !composerTextRef.current.trim()) {
+            composerTextRef.current = prevText;
+            setComposerText(prevText);
+          }
+          setStatusMsg(ev.error || '电脑端未能发起本轮演绎，原内容已放回输入框。');
+          return;
+        }
+        if (ev.type === 'revision') {
+          void callAppTool(client, 'story_app_bootstrap', {})
+            .then((res) => {
+              if (appRef.current !== client) return;
+              const sc = res?.structuredContent as BootstrapData | undefined;
+              if (sc && sc.config) {
+                setData((prev) => ({
+                  ...sc,
+                  activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
+                  cards: sc.cards.map((c) => {
+                    const old = prev?.cards.find((x) => x.id === c.id);
+                    return {
+                      ...c,
+                      avatarDataUrl: c.avatarDataUrl ?? (c.id === sc.config.activeCardId ? old?.avatarDataUrl : undefined),
+                      embeddedLorebookEntries: c.embeddedLorebookEntries ?? old?.embeddedLorebookEntries,
+                    };
+                  }),
+                }));
+                const latestTurn = sc.storyTurns?.[sc.storyTurns.length - 1];
+                const latestId = latestTurn?.turnId ?? null;
+                if (imPendingRef.current) {
+                  if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
+                    companionPendingIdRef.current = null;
+                    setPendingSend(null);
+                    setStatusMsg(`已同步第 #${latestTurn.index} 楼与最新状态`);
+                  } else if (!latestId && pendingBaseLastTurnIdRef.current) {
+                    // Switched to an empty slot or cleared history on desktop
+                    companionPendingIdRef.current = null;
+                    setPendingSend(null);
+                  }
+                }
+              }
+            })
+            .catch(() => undefined);
+        }
+      };
+
+      const startAuthenticated = async () => {
+        if (appRef.current !== client) return;
+        setCompanionNeedsPair(false);
+        setCompanionPairError('');
+        await client.connect();
+        if (appRef.current !== client) return;
+        await callTool('story_app_bootstrap', {});
+        if (appRef.current === client) setStatusMsg('已连接电脑 · 端到端加密');
+      };
+
+      const hashCode = consumeHashPairCode();
+      if (hashCode) {
+        setStatusMsg('正在通过加密通道完成配对...');
+        void client
+          .pairWithCode(hashCode)
+          .then(async (res) => {
+            if (appRef.current !== client) return;
+            if (!res.ok) {
+              setCompanionPairError(res.error ?? '扫码配对失败，请核对配对密钥');
+              setCompanionNeedsPair(true);
+              return;
+            }
+            if (typeof res.desktopRelayOnline === 'boolean') {
+              setCompanionDesktopOnline(res.desktopRelayOnline);
+            }
+            await startAuthenticated();
+          })
+          .catch((err) => {
+            if (appRef.current !== client) return;
+            setCompanionPairError(`配对失败: ${String(err)}`);
+            setCompanionNeedsPair(true);
+          });
+      } else if (client.hasReadyCredentials()) {
+        void startAuthenticated().catch((err) => {
+          if (appRef.current === client) setStatusMsg(`连接失败: ${String(err)}`);
+        });
+      } else {
+        setCompanionNeedsPair(true);
+      }
+      return () => {
+        if (appRef.current === client) appRef.current = null;
+        void client.close().catch(() => {});
+      };
+    }
+
     const app = new App({ name: 'TavernInAGY', version: UI_VERSION }, {}, { autoResize: false });
     appRef.current = app;
     let lastRequestedHeight: number | undefined;
@@ -885,7 +1016,7 @@ export function AppView() {
       canMessage,
   );
   const sendTextToChatRef = useRef<
-    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef }) => Promise<void>) | null
+    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string }) => Promise<void>) | null
   >(null);
 
   const imPendingRef = useRef(pendingSend);
@@ -937,6 +1068,62 @@ export function AppView() {
       window.clearTimeout(timer);
     };
   }, [imRelayActive]);
+
+  // Companion Web relay loop (desktop sidebar only): keeps desktop relay heartbeat alive,
+  // refreshes tunnel startup status, and forwards turns submitted from the paired mobile PWA.
+  const companionTunnelPending =
+    data?.companionWebStatus?.tunnelState === 'downloading' ||
+    data?.companionWebStatus?.tunnelState === 'starting';
+  const companionRelayActive = Boolean(
+    !companionMode && data?.config.companionWeb?.enabled && (canMessage || companionTunnelPending),
+  );
+  useEffect(() => {
+    if (!companionRelayActive) return;
+    let cancelled = false;
+    let timer = 0;
+
+    const pollCompanion = async () => {
+      if (cancelled) return;
+      const app = appRef.current;
+      if (app && !sendingRef.current) {
+        try {
+          const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
+            takeMessage: canMessage && !imPendingRef.current,
+            heartbeat: canMessage,
+          });
+          const sc = res?.structuredContent as
+            | {
+                message?: { id: string; text: string; createdAt: number } | null;
+                companionWebStatus?: CompanionWebStatusSummary;
+              }
+            | undefined;
+          if (!cancelled && sc) {
+            if (sc.companionWebStatus) {
+              setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
+            }
+            if (sc.message && !imPendingRef.current && !sendingRef.current && sendTextToChatRef.current) {
+              setStatusMsg('收到手机伴侣消息，正在触发演绎...');
+              void sendTextToChatRef.current(sc.message.text, {
+                source: 'ui',
+                companionId: sc.message.id,
+              });
+            }
+          }
+        } catch {
+          // ignore transient poll errors
+        }
+      }
+      if (!cancelled) {
+        timer = window.setTimeout(pollCompanion, imPendingRef.current ? 4000 : 2000);
+      }
+    };
+
+    timer = window.setTimeout(pollCompanion, 800);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [companionRelayActive]);
 
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
@@ -1076,13 +1263,21 @@ export function AppView() {
 
   async function sendTextToChat(
     rawText: string,
-    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef },
+    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string },
   ) {
     const text = rawText.trim();
     if (!text || sendingRef.current || pendingSend) return;
     const app = appRef.current;
     if (!app || !canMessage) {
-      setStatusMsg('左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。');
+      const msg = '左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。';
+      setStatusMsg(msg);
+      if (origin?.companionId && app) {
+        void callAppTool(app, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: msg,
+        }).catch(() => undefined);
+      }
       return;
     }
     sendingRef.current = true;
@@ -1099,6 +1294,15 @@ export function AppView() {
     let submissionId: string | null = null;
     setPendingSend(text);
     try {
+      if (app instanceof CompanionAppClient) {
+        setStatusMsg('已通过加密通道发送至电脑端 Antigravity，等待落笔并自动同步...');
+        const delivery = await app.sendCompanionInput(text);
+        if (!delivery.ok) {
+          throw new Error(delivery.error ?? '电脑端未能接收消息，原指令已放回输入框');
+        }
+        companionPendingIdRef.current = delivery.id ?? null;
+        return;
+      }
       if (useDirector) {
         // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
         const bytes = window.crypto.getRandomValues(new Uint8Array(16));
@@ -1173,7 +1377,15 @@ export function AppView() {
       setPendingSend(null);
       composerTextRef.current = text;
       setComposerText(text);
-      setStatusMsg(`发送失败: ${String(err)}`);
+      const errText = err instanceof Error ? err.message : String(err);
+      setStatusMsg(`发送失败: ${errText}`);
+      if (origin?.companionId) {
+        void callAppTool(app, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: `电脑端发送失败：${errText}`,
+        }).catch(() => undefined);
+      }
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
     } finally {
       pendingUserTextRef.current = null;
@@ -2395,6 +2607,72 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
+  if (companionMode && companionNeedsPair) {
+    const submitPair = async (e: React.FormEvent) => {
+      e.preventDefault();
+      const client = appRef.current;
+      if (!(client instanceof CompanionAppClient) || companionPairingBusy) return;
+      setCompanionPairingBusy(true);
+      setCompanionPairError('');
+      try {
+        const res = await client.pairWithCode(companionPairDraft);
+        if (!res.ok) {
+          setCompanionPairError(res.error ?? '配对失败，请核对电脑端密钥');
+          return;
+        }
+        if (typeof res.desktopRelayOnline === 'boolean') {
+          setCompanionDesktopOnline(res.desktopRelayOnline);
+        }
+        setCompanionPairDraft('');
+        setCompanionNeedsPair(false);
+        await client.connect();
+        await callTool('story_app_bootstrap', {});
+      } catch (err) {
+        setCompanionPairError(`配对失败: ${String(err)}`);
+      } finally {
+        setCompanionPairingBusy(false);
+      }
+    };
+    return (
+      <div className="app-shell is-companion-web companion-pair-screen">
+        <form className="card-box companion-pair-box" onSubmit={(e) => void submitPair(e)}>
+          <div className="row" style={{ justifyContent: 'flex-start', gap: 10 }}>
+            <img src="/icon.svg" alt="TavernInAGY" style={{ width: 38, height: 38, borderRadius: 8 }} />
+            <div>
+              <strong style={{ fontSize: 17 }}>TavernInAGY · 手机伴侣</strong>
+              <div className="muted" style={{ fontSize: 12 }}>ChaCha20-Poly1305 端到端加密通道</div>
+            </div>
+          </div>
+          {companionPairError && (
+            <div className="companion-alert-error" role="alert">
+              {companionPairError}
+            </div>
+          )}
+          <div className="muted" style={{ fontSize: 13, lineHeight: 1.6 }}>
+            请用手机扫描电脑端「状态与设置 → 外部连接 → 手机伴侣」的二维码一键连接，或手动输入 8 位数字配对码（仅首次需要，配对后自动记住 30 天）：
+          </div>
+          <input
+            className="input companion-pair-input"
+            type="text"
+            inputMode="numeric"
+            autoComplete="one-time-code"
+            placeholder="例如 4829-1736"
+            value={companionPairDraft}
+            disabled={companionPairingBusy}
+            onChange={(e) => setCompanionPairDraft(e.currentTarget.value)}
+            required
+          />
+          <button type="submit" className="btn btn-primary" disabled={companionPairingBusy}>
+            {companionPairingBusy ? '正在加密握手...' : '建立加密连接'}
+          </button>
+          <div className="muted" style={{ fontSize: 11, lineHeight: 1.5 }}>
+            密钥仅在本地用于加密与 HMAC 握手，不会以明文发送到网络。
+          </div>
+        </form>
+      </div>
+    );
+  }
+
   if (!data || data.panelPreview) {
     return (
       <div className="app-shell">
@@ -2510,7 +2788,7 @@ export function AppView() {
       : (data.scopedVariables ?? scopedVarsRef.current);
 
   return (
-    <div className="app-shell" style={shellStyle}>
+    <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} style={shellStyle}>
       {helperNotice && (
         <dialog ref={noticeDialog} aria-label="卡片提示" className="card-box helper-notice" onClose={() => setHelperNotice('')}>
           <p>{helperNotice}</p>
@@ -2599,6 +2877,42 @@ export function AppView() {
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
       />
+      {companionMode ? (
+        <CompanionMobileHeader
+          tab={tab}
+          onSelectTab={setTab}
+          cardName={activeCard ? activeCard.name : 'TavernInAGY'}
+          avatarDataUrl={activeCard?.avatarDataUrl}
+          rpEnabled={data.config.enabled}
+          desktopOnline={companionDesktopOnline}
+          turnCount={data.storyTurns?.length ?? 0}
+          cardCount={data.cards.length}
+          userName={data.config.userName || 'User'}
+          presetCount={data.presets.length}
+          lorebookCount={data.lorebooks.length + (activeCard?.hasEmbeddedLorebook ? 1 : 0)}
+          memoryActive={Boolean(
+            data.config.memoryPlugin?.enabled ||
+              data.tableDbStatus?.config.enabled ||
+              data.tableDbStatus?.plotPlannerEffectivelyActive,
+          )}
+          onRefresh={() => {
+            if (tab === 'personas') setPersonaRefresh((n) => n + 1);
+            void callTool('story_app_bootstrap', {});
+          }}
+          onToggleRp={() => {
+            void callTool('story_app_update_config', { enabled: !data.config.enabled });
+          }}
+          onLogout={
+            appRef.current instanceof CompanionAppClient
+              ? () => {
+                  if (appRef.current instanceof CompanionAppClient) {
+                    void appRef.current.logout();
+                  }
+                }
+              : undefined
+          }
+        />
+      ) : (
       <div className="header">
         <div className="header-title">
           {activeCard?.avatarDataUrl ? (
@@ -2641,6 +2955,7 @@ export function AppView() {
           </button>
         </div>
       </div>
+      )}
 
       {(() => {
         if (dismissedVersionWarning) return null;
@@ -2688,6 +3003,7 @@ export function AppView() {
           <button className="btn btn-xs" onClick={() => setNewOrigins([])} aria-label="关闭资源域名提示">关闭</button>
         </aside>
       )}
+      {!companionMode && (
       <div className="tabs">
         <button className={`tab-btn ${tab === 'chat' ? 'active' : ''}`} onClick={() => setTab('chat')}>
           正文<span className="tab-extra"> ({data.storyTurns?.length ?? 0})</span>
@@ -2712,6 +3028,7 @@ export function AppView() {
           <span className="tab-extra">状态与</span>设置
         </button>
       </div>
+      )}
 
       {tab === 'chat' && (
         <>
@@ -3118,7 +3435,7 @@ export function AppView() {
       </div>}
       {tab === 'chat' && (
         <>
-          <div className="composer-dock">
+          <div className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
             <div className="script-shortcuts">
               {frontend?.helperScripts.flatMap(script => {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
@@ -3142,13 +3459,28 @@ export function AppView() {
               </details>
             )}
             <div className="composer-row">
+              {companionMode && (
+                <button
+                  type="button"
+                  className={`cm-tools-toggle ${mobileToolsOpen ? 'is-open' : ''}`}
+                  onClick={() => setMobileToolsOpen((v) => !v)}
+                  title={mobileToolsOpen ? '收起工具栏' : '展开存档 / 重Roll / 模式工具栏'}
+                  aria-label={mobileToolsOpen ? '收起工具栏' : '展开工具栏'}
+                  aria-expanded={mobileToolsOpen}
+                >
+                  {mobileToolsOpen ? '✕' : '⚙'}
+                </button>
+              )}
               <textarea
                 id="send_textarea"
                 ref={composerRef}
                 className="composer-input"
+                rows={companionMode ? 1 : undefined}
                 placeholder={
                   canMessage
-                    ? '请在本框内直接输入发送'
+                    ? companionMode
+                      ? '输入对话或行动...'
+                      : '请在本框内直接输入发送'
                     : readOnly
                       ? '只读预览中，重开面板并点「载入酒馆」即可编辑'
                       : '请从已有对话打开酒馆侧栏以发送消息'
@@ -3162,6 +3494,7 @@ export function AppView() {
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
                     e.preventDefault();
+                    setMobileToolsOpen(false);
                     sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
                   }
                 }}
@@ -3171,7 +3504,10 @@ export function AppView() {
                 className="btn btn-primary composer-send"
                 disabled={!canMessage || Boolean(pendingSend)}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
-                onClick={() => sendTextToChat(composerRef.current?.value ?? composerTextRef.current)}
+                onClick={() => {
+                  setMobileToolsOpen(false);
+                  sendTextToChat(composerRef.current?.value ?? composerTextRef.current);
+                }}
               >
                 发送
               </button>
@@ -3302,12 +3638,15 @@ export function AppView() {
               </div>
             </div>
 
-            <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-              {statusMsg}
-            </div>
+            {!companionMode && (
+              <div className="muted" style={{ fontSize: 11, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                {statusMsg}
+              </div>
+            )}
           </div>
         </>
       )}
+      {companionMode && <CompanionMobileToast message={statusMsg} />}
 
       <UserPersonas open={tab === 'personas'} request={requestPersonas} onSnapshot={onPersonaSnapshot}
         refresh={personaRefresh} pending={Boolean(pendingSend)} />
@@ -4656,28 +4995,67 @@ export function AppView() {
                 </div>
               </div>
 
-              <ImBridgeSettings
-                config={data.config.imBridge}
-                status={data.imBridgeStatus}
-                onSave={async (payload) => {
-                  const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
-                  if (ok) {
-                    setStatusMsg('外部 IM 双向通道配置已保存');
-                  }
-                }}
-                onTestSend={async () => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  const res = await callAppTool(app, 'story_app_im_test_send', {});
-                  const sc = res?.structuredContent as
-                    | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
-                    | undefined;
-                  if (sc?.imBridgeStatus) {
-                    setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
-                  }
-                  setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
-                }}
-              />
+              {!companionMode ? (
+                <>
+                  <CompanionWebSettings
+                    config={data.config.companionWeb}
+                    status={data.companionWebStatus}
+                    onSave={async (patch) => {
+                      const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
+                      if (ok) {
+                        setStatusMsg(
+                          patch.enabled === false
+                            ? '手机伴侣（PWA）服务已关闭'
+                            : '手机伴侣（PWA）配置已更新',
+                        );
+                      }
+                    }}
+                    onRotateSecret={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_rotate_companion_secret', {});
+                      const sc = res?.structuredContent as
+                        | { companionWebStatus?: CompanionWebStatusSummary }
+                        | undefined;
+                      if (sc?.companionWebStatus) {
+                        setData((prev) =>
+                          prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev,
+                        );
+                      }
+                      setStatusMsg('配对码已重置，旧设备登录会话已全部失效');
+                    }}
+                  />
+
+                  <ImBridgeSettings
+                    config={data.config.imBridge}
+                    status={data.imBridgeStatus}
+                    onSave={async (payload) => {
+                      const ok = await callTool('story_app_update_im_bridge', payload as Record<string, unknown>);
+                      if (ok) {
+                        setStatusMsg('外部 IM 双向通道配置已保存');
+                      }
+                    }}
+                    onTestSend={async () => {
+                      const app = appRef.current;
+                      if (!app) return;
+                      const res = await callAppTool(app, 'story_app_im_test_send', {});
+                      const sc = res?.structuredContent as
+                        | { ok?: boolean; detail?: string; imBridgeStatus?: ImBridgeStatusSummary }
+                        | undefined;
+                      if (sc?.imBridgeStatus) {
+                        setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
+                      }
+                      setStatusMsg(sc?.detail ? `IM 测试：${sc.detail}` : res?.isError ? 'IM 测试发送失败' : 'IM 测试发送成功');
+                    }}
+                  />
+                </>
+              ) : (
+                <div className="card-box">
+                  <div className="muted">
+                    手机伴侣连接、配对码与外部 IM 密钥配置仅支持在电脑端 Antigravity 侧边栏中修改。
+                  </div>
+                </div>
+              )}
                 </>
               )}
 

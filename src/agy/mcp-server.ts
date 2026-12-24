@@ -33,6 +33,7 @@ import {
 } from './table-db-runner.js';
 import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
 import { commitStoryTurn } from './commit-turn.js';
+import { CompanionWebManager } from './companion-web.js';
 import { proxyChatApi } from './external-api-client.js';
 import {
   buildSanitizedImBridgeStatus,
@@ -97,6 +98,7 @@ import {
 } from '../core/prompt-padding.js';
 import {
   createDefaultState,
+  resolveCompanionWebConfig,
   resolveDirectorSubagentTypes,
   resolveDirectorWriterModel,
   resolveImBridgeConfig,
@@ -128,6 +130,35 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 const storage = new TavernStorage();
 const storyLog = new StoryLogStore(storage.rootDir);
 const imRelayManager = new ImRelayManager(storage);
+
+function loadAppIconSvg(): string {
+  const candidates = [
+    path.resolve(__dirname, '../../plugin/assets/logo.svg'),
+    path.resolve(__dirname, '../assets/logo.svg'),
+  ];
+  for (const p of candidates) {
+    if (fs.existsSync(p)) {
+      return fs.readFileSync(p, 'utf8');
+    }
+  }
+  return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#8b5e3c"/><text x="32" y="42" text-anchor="middle" font-size="30" fill="#fffdf8" font-family="Georgia,serif">T</text></svg>';
+}
+
+const companionWebManager = new CompanionWebManager({
+  storage,
+  getRuntimeVersion: () => RUNTIME_VERSION,
+  loadAppHtml,
+  loadIconSvg: loadAppIconSvg,
+  dispatchAppAction: async (action, params, signal) => {
+    const entry = appActions.get(action);
+    if (!entry) {
+      throw new Error(`Unknown app action: ${action}`);
+    }
+    const parsed = entry.schema.parse(params ?? {});
+    return entry.handler(parsed, { signal });
+  },
+  getStoryRevision: () => getActiveStoryRevision(storage.getConfig()).revision ?? '',
+});
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -617,6 +648,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+    companionWebStatus: companionWebManager.getStatus(),
     analyzerStatus: buildAnalyzerStatusSnapshot(storage),
     ...(opts?.slimForPanelOpen
       ? {}
@@ -626,7 +658,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.11.3';
+export const RUNTIME_VERSION = '0.12.0';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -868,6 +900,7 @@ server.registerTool(
         content: [{ type: 'text', text: committed.errorMessage }],
       };
     }
+    companionWebManager.notifyStateChanged();
 
     // Return a slim delta payload (~1 KB instead of full bootstrap) to keep conversation trajectory lean;
     // omit per-turn statData snapshot from wire payload (already persisted to JSONL for rollback and returned once at top-level).
@@ -4940,13 +4973,115 @@ registerAppAction(
   },
 );
 
+registerAppAction(
+  'story_app_update_companion_web',
+  {
+    title: 'Update Companion Web PWA Server Settings',
+    description: 'Enable/disable or reconfigure the optional Companion PWA web server and public HTTPS tunnel.',
+    inputSchema: {
+      enabled: z.boolean().optional(),
+      bindMode: z.enum(['lan', 'loopback']).optional(),
+      port: z.number().int().min(1024).max(65535).optional(),
+      publicTunnel: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ enabled, bindMode, port, publicTunnel }) => {
+    const current = resolveCompanionWebConfig(storage.getConfig().companionWeb);
+    const next = resolveCompanionWebConfig({
+      ...current,
+      ...(enabled !== undefined ? { enabled } : {}),
+      ...(bindMode !== undefined ? { bindMode } : {}),
+      ...(port !== undefined ? { port } : {}),
+      ...(publicTunnel !== undefined ? { publicTunnel } : {}),
+    });
+    storage.saveConfig({ companionWeb: next });
+    await companionWebManager.syncFromConfig(next);
+    return {
+      content: [{ type: 'text', text: next.enabled ? 'Companion web enabled' : 'Companion web disabled' }],
+      structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rotate_companion_secret',
+  {
+    title: 'Rotate Companion Web Pairing Code',
+    description: 'Generate a new pairing code and invalidate all existing paired phone sessions.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const companionWebStatus = companionWebManager.rotateSecret();
+    return {
+      content: [{ type: 'text', text: 'rotated' }],
+      structuredContent: { companionWebStatus },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_companion_poll_inbox',
+  {
+    title: 'Poll Companion Web Inbound Queue',
+    description: 'Refreshes desktop sidebar heartbeat for Companion Web and pops the next queued phone turn when ready.',
+    inputSchema: {
+      takeMessage: z.boolean().default(false),
+      heartbeat: z.boolean().default(true),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ takeMessage, heartbeat }) => {
+    if (heartbeat) {
+      companionWebManager.recordDesktopRelayHeartbeat();
+    }
+    const message = takeMessage && heartbeat ? companionWebManager.popNextPendingInput() : null;
+    return {
+      content: [{ type: 'text', text: message ? 'message' : 'empty' }],
+      structuredContent: {
+        message,
+        companionWebStatus: companionWebManager.getStatus(),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_companion_report_result',
+  {
+    title: 'Report Companion Turn Relay Outcome',
+    description: 'Reports desktop delivery failure back to the paired mobile PWA so it can unblock its composer.',
+    inputSchema: {
+      id: z.string(),
+      ok: z.boolean(),
+      error: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ id, ok, error }) => {
+    companionWebManager.reportDesktopSendOutcome(id, ok, error);
+    return {
+      content: [{ type: 'text', text: ok ? 'ok' : 'reported_error' }],
+      structuredContent: { ok: true },
+    };
+  },
+);
+
 async function main() {
   publishRuntimeDataDirPointer(storage.rootDir);
   imRelayManager.startWatchLoop();
+  await companionWebManager.syncFromConfig();
   const transport = new StdioServerTransport();
   await server.connect(transport);
-  process.once('SIGINT', () => imRelayManager.stop());
-  process.once('SIGTERM', () => imRelayManager.stop());
+  process.once('SIGINT', () => {
+    imRelayManager.stop();
+    void companionWebManager.stop();
+  });
+  process.once('SIGTERM', () => {
+    imRelayManager.stop();
+    void companionWebManager.stop();
+  });
 }
 
 if (isDirectMain(import.meta.url)) {
