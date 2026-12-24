@@ -9,7 +9,12 @@ import {
   parseCharacterCardJson,
 } from '../src/core/card-parser';
 import { TavernStorage } from '../src/core/storage';
-import { buildSandboxedSrcDoc, installPanelBridge } from '../src/ui/sandbox-shim';
+import {
+  buildHelperScriptsStageHtml,
+  buildSandboxedSrcDoc,
+  installPanelBridge,
+  sanitizeHelperScriptForInlineStage,
+} from '../src/ui/sandbox-shim';
 
 function extractMainShimScript(doc: string): string {
   const start = doc.indexOf('<script>');
@@ -367,5 +372,93 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     expect(host.$).toBe(fakeHostJQ);
     expect(host.jQuery).toBe(fakeHostJQ);
     vi.unstubAllGlobals();
+  });
+});
+
+describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts handle', () => {
+  it('strips markdown code fences, minified namespace imports, and export type declarations', () => {
+    const fenced = "```javascript\nimport { registerMvuSchema } from 'mvu_zod';\nexport const S = 1;\nexport type S = typeof S;\n```";
+    const out1 = sanitizeHelperScriptForInlineStage(fenced, '__imp');
+    expect(out1).not.toContain('```');
+    expect(out1).not.toContain('export type');
+    expect(out1).toContain('const registerMvuSchema = __imp("mvu_zod", "registerMvuSchema");');
+    expect(() => new Function(`async function t(){ ${out1} }`)).not.toThrow();
+
+    const minified = "import*as e from'https://testingcf.jsdelivr.net/npm/pinia/+esm';console.log(e);";
+    const out2 = sanitizeHelperScriptForInlineStage(minified, '__imp');
+    expect(out2).not.toMatch(/\bimport\s*\*/);
+    expect(out2).toContain('await window.__tavernImportModule("https://testingcf.jsdelivr.net/npm/pinia/+esm")');
+    expect(() => new Function(`async function t(){ ${out2} }`)).not.toThrow();
+  });
+
+  it('substitutes {{user}} and {{char}} macros in helper script stage', () => {
+    const html = buildHelperScriptsStageHtml(
+      [{ id: 's1', name: 'Schema', content: 'const S = { {{user}}: 1, name: "{{char}}" };' }],
+      { userName: 'Alice', charName: 'Bob' },
+    );
+    expect(html).toContain('const S = { Alice: 1, name: "Bob" };');
+    expect(html).not.toContain('{{user}}');
+    expect(html).not.toContain('{{char}}');
+  });
+
+  it('exposes getCurrentCharPrimaryLorebook, registerMacroLike, injectPrompts().uninject, and fallback jQuery helpers', () => {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-compat',
+      charName: 'CharA',
+      userName: 'UserA',
+      charWorldbookName: 'MainBook',
+      worldbookNames: ['MainBook', 'ExtraBook'],
+    });
+    const script = extractMainShimScript(srcDoc);
+    const sandboxWindow: Record<string, unknown> = {
+      parent: { postMessage() {} },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      Event: class MockEvent {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    const ctx = vm.createContext({
+      ...sandboxWindow,
+      globalThis: sandboxWindow,
+      self: sandboxWindow,
+      parent: sandboxWindow.parent,
+      document: sandboxWindow.document,
+    });
+    vm.runInContext(script, ctx);
+
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    expect(th.getCurrentCharPrimaryLorebook()).toBe('MainBook');
+    expect((sandboxWindow.getCurrentCharPrimaryLorebook as () => string | null)()).toBe('MainBook');
+
+    const macroHandle = th.registerMacroLike(/\{\{ERA:(.+?)\}\}/g, () => 'ok');
+    expect(typeof macroHandle?.unregister).toBe('function');
+    expect(() => macroHandle.unregister()).not.toThrow();
+
+    const injectHandle = th.injectPrompts([{ id: 'p1', content: 'hello' }]);
+    expect(typeof injectHandle?.uninject).toBe('function');
+    expect(() => injectHandle.uninject()).not.toThrow();
+
+    const jq = sandboxWindow.$ as (sel: unknown) => Record<string, any>;
+    const wrapped = jq([]);
+    expect(typeof wrapped.appendTo).toBe('function');
+    expect(typeof wrapped.prependTo).toBe('function');
+    expect(typeof wrapped.filter).toBe('function');
   });
 });

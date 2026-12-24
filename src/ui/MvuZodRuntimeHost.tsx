@@ -293,7 +293,10 @@ export function MvuZodRuntimeHost({
   const srcDoc = useMemo(() => {
     if (!frontend || enabledScripts.length === 0) return '';
     bakedStatJsonRef.current = stableStringify(statData ?? {});
-    const html = buildHelperScriptsStageHtml(enabledScripts);
+    const html = buildHelperScriptsStageHtml(enabledScripts, {
+      userName,
+      charName: frontend.cardName,
+    });
     return buildSandboxedSrcDoc(html, {
       helperRuntime: true,
       previewSettlement: Boolean(onSettlementPreview),
