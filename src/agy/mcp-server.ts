@@ -23,6 +23,7 @@ import type {
   ImBridgeConfig,
   Lorebook,
   LorebookEntry,
+  ManagedExtensionInfo,
   MvuCommand,
   Preset,
   RegexScript,
@@ -6319,9 +6320,21 @@ registerAppAction(
   'story_app_managed_extension',
   {
     title: 'Manage Native ST Third-Party Extensions',
-    description: 'Lists, installs (.zip or raw files), toggles, deletes, or loads paged JS/CSS bundles for managed native ST third-party extensions.',
+    description: 'Lists, installs (.zip, raw files, or remote HTTPS Git/ZIP/JS URLs), checks/applies updates, toggles, deletes, or loads multi-file module graphs and static assets for managed native ST third-party extensions.',
     inputSchema: {
-      action: z.enum(['list', 'toggle', 'readAsset', 'installZip', 'installFiles', 'delete']),
+      action: z.enum([
+        'list',
+        'toggle',
+        'readAsset',
+        'installZip',
+        'installFiles',
+        'delete',
+        'installUrl',
+        'checkUpdate',
+        'update',
+        'readModules',
+        'readFile',
+      ]),
       id: z.string().optional(),
       enabled: z.boolean().optional(),
       assetKind: z.enum(['js', 'css']).optional(),
@@ -6330,6 +6343,10 @@ registerAppAction(
       filename: z.string().optional(),
       zipBase64: z.string().optional(),
       uploadId: z.string().optional(),
+      url: z.string().optional(),
+      branch: z.string().optional(),
+      all: z.boolean().optional(),
+      relPath: z.string().optional(),
       files: z
         .array(
           z.object({
@@ -6342,7 +6359,22 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ action, id, enabled, assetKind, offset, chunkSize, filename, zipBase64, uploadId, files }) => {
+  async ({
+    action,
+    id,
+    enabled,
+    assetKind,
+    offset,
+    chunkSize,
+    filename,
+    zipBase64,
+    uploadId,
+    url,
+    branch,
+    all,
+    relPath,
+    files,
+  }) => {
     if (action === 'list') {
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -6376,6 +6408,118 @@ registerAppAction(
           extensions: storage.listManagedExtensions(),
         },
       };
+    }
+    if (action === 'installUrl') {
+      if (!url || !url.trim()) {
+        throw new Error('请输入扩展仓库地址或直链 URL');
+      }
+      const { info, warning } = await storage.installManagedExtensionFromUrl(url.trim(), {
+        branch: branch?.trim() || undefined,
+      });
+      return {
+        content: [{ type: 'text', text: `installed ${info.id}` }],
+        structuredContent: {
+          ok: true,
+          installed: info,
+          warning,
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'checkUpdate') {
+      const checks = await storage.checkManagedExtensionUpdates(id?.trim() || undefined);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ok: true, checks },
+      };
+    }
+    if (action === 'update') {
+      const updated: ManagedExtensionInfo[] = [];
+      const errors: string[] = [];
+      if (all) {
+        const checks = await storage.checkManagedExtensionUpdates();
+        const targets = checks.filter((c) => c.hasUpdate).map((c) => c.id);
+        for (const targetId of targets) {
+          try {
+            updated.push(await storage.updateManagedExtension(targetId));
+          } catch (err) {
+            errors.push(`${targetId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (targets.length > 0 && updated.length === 0 && errors.length > 0) {
+          throw new Error(`批量更新失败: ${errors.join('；')}`);
+        }
+      } else {
+        if (!id || !id.trim()) throw new Error('缺少扩展 ID');
+        updated.push(await storage.updateManagedExtension(id.trim()));
+      }
+      return {
+        content: [{ type: 'text', text: `updated ${updated.length}` }],
+        structuredContent: {
+          ok: true,
+          updated,
+          ...(errors.length > 0 ? { errors } : {}),
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'readModules') {
+      if (!id || !id.trim()) throw new Error('缺少扩展 ID');
+      const bundle = storage.getManagedExtensionModuleBundle(id.trim());
+      if (!bundle) {
+        return { isError: true, content: [{ type: 'text', text: `找不到托管扩展: ${id}` }] };
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          ok: true,
+          id: bundle.info.id,
+          entryJsFile: bundle.entryJsFile,
+          modules: bundle.modules,
+          css: bundle.css,
+        },
+      };
+    }
+    if (action === 'readFile') {
+      if (!id || relPath === undefined) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '缺少扩展 ID 或文件路径' }],
+          structuredContent: { ok: false, badRequest: true, status: 400, error: '缺少扩展 ID 或文件路径' },
+        };
+      }
+      try {
+        const file = storage.readManagedExtensionStaticFile(id, relPath);
+        if (!file) {
+          return {
+            content: [{ type: 'text', text: 'not found' }],
+            structuredContent: { ok: false, notFound: true, status: 404 },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: {
+            ok: true,
+            mimeType: file.mimeType,
+            encoding: file.encoding,
+            content: file.content,
+          },
+        };
+      } catch (err) {
+        const isTraversal =
+          Boolean(err && typeof err === 'object') &&
+          ((err as { statusCode?: unknown }).statusCode === 400 ||
+            (err as { name?: unknown }).name === 'ManagedExtensionPathTraversalError');
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isTraversal) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: msg }],
+            structuredContent: { ok: false, badRequest: true, status: 400, error: msg },
+          };
+        }
+        throw err;
+      }
     }
     if (action === 'delete') {
       if (!id) throw new Error('缺少扩展 ID');
