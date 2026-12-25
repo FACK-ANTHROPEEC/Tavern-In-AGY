@@ -17,7 +17,7 @@ function parseArgs(argv) {
     else if (arg === '--bundle' && i + 1 < argv.length) opts.bundlePath = path.resolve(argv[++i]);
     else if (arg.startsWith('--bundle=')) opts.bundlePath = path.resolve(arg.slice(9));
     else if (arg === '--source' && i + 1 < argv.length) opts.sourceDir = path.resolve(argv[++i]);
-    else if (arg === '--skip-ui-build') opts.buildUi = false;
+    else if (arg === '--skip-ui-build' || arg === '--skip-build') opts.buildUi = false;
   }
   return opts;
 }

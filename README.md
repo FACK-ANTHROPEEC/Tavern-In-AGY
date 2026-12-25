@@ -105,7 +105,7 @@
 - **Google Antigravity**（最新版）
 - **Node.js 20+**（安装与卸载脚本优先使用系统 `node`，未安装时自动尝试 Antigravity 内置的 `agy-node`）
 
-### 方式一：Antigravity Agent 自动安装（推荐）
+### 方式一：Antigravity Agent 自动安装
 
 在 Antigravity 任意对话窗口发送以下提示词，即可自动完成下载、安装与校验（首次安装与覆盖更新通用）：
 
@@ -172,7 +172,7 @@ npm run install:plugin
 
 ### 更新
 
-- **Agent 自动更新（推荐）**：向 Antigravity 重新发送上方「方式一」的提示词即可自动覆盖升级。
+- **Agent 自动更新**：向 Antigravity 重新发送上方「方式一」的提示词即可自动覆盖升级。
 - **发行包用户**：下载新版 `tavern-in-agy-v*.zip`，解压后重新运行 `install.ps1` / `install.sh`。
 - **源码用户**：在仓库目录执行 `npm run update`（`git pull && npm install && npm run install:plugin`）。
 

@@ -237,4 +237,39 @@ describe('lifecycle install / update / rollback / uninstall', () => {
     expect(purgeRes.purged).toBe(true);
     expect(fs.existsSync(p.data)).toBe(false);
   });
+
+  it('writes updated receipt and data-dir pointer during in-place upgrade and rolls back cleanly', async () => {
+    const home = makeTempDir('tavern-inplace-');
+    const p = installationPaths(home);
+    await installPlugin({ source: makePrebuiltSource('1.0.0', { 'agents/legacy.md': 'old' }), home });
+
+    const r2 = await installPlugin({
+      source: makePrebuiltSource('1.2.0', { 'agents/fresh.md': 'new' }),
+      home,
+      forceInPlace: true,
+    });
+    expect(r2.replacement).toBe('in-place');
+    expect(r2.version).toBe('1.2.0');
+    const receipt = JSON.parse(fs.readFileSync(path.join(p.installed, RECEIPT_NAME), 'utf8'));
+    expect(receipt.version).toBe('1.2.0');
+    expect(fs.readFileSync(path.join(p.installed, '.runtime-data-dir'), 'utf8').trim()).toBe(path.resolve(p.data));
+    expect(fs.existsSync(path.join(p.installed, 'agents', 'legacy.md'))).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'agents', 'fresh.md'))).toBe(true);
+
+    // Rollback on post-promote failure during in-place upgrade restores receipt and old files.
+    await expect(
+      installPlugin({
+        source: makePrebuiltSource('2.0.0', { 'agents/v2.md': 'v2' }),
+        home,
+        forceInPlace: true,
+        afterPromote: () => {
+          throw new Error('simulated in-place failure');
+        },
+      }),
+    ).rejects.toThrow('simulated in-place failure');
+    const restoredReceipt = JSON.parse(fs.readFileSync(path.join(p.installed, RECEIPT_NAME), 'utf8'));
+    expect(restoredReceipt.version).toBe('1.2.0');
+    expect(fs.existsSync(path.join(p.installed, 'agents', 'fresh.md'))).toBe(true);
+    expect(fs.existsSync(path.join(p.installed, 'agents', 'v2.md'))).toBe(false);
+  });
 });

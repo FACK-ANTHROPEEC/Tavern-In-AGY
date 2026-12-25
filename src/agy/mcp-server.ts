@@ -134,6 +134,7 @@ const imRelayManager = new ImRelayManager(storage);
 
 function loadAppIconSvg(): string {
   const candidates = [
+    path.resolve(__dirname, '../../assets/logo.svg'),
     path.resolve(__dirname, '../../plugin/assets/logo.svg'),
     path.resolve(__dirname, '../assets/logo.svg'),
   ];
@@ -674,7 +675,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   };
 }
 
-export const RUNTIME_VERSION = '0.12.0';
+export const RUNTIME_VERSION = '0.13.0';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;

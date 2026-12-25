@@ -107,7 +107,7 @@ Before using, modifying, or distributing this project, please read and follow th
 - **Google Antigravity** (latest)
 - **Node.js 20+** (the installer/uninstaller uses system `node` first and automatically falls back to Antigravity's bundled `agy-node`)
 
-### Option 1: Antigravity Agent Auto-Install (Recommended)
+### Option 1: Antigravity Agent Auto-Install
 
 Paste the following prompt into any Antigravity chat window to download, install, and verify automatically (works for both fresh installs and updates):
 
@@ -174,7 +174,7 @@ npm run install:plugin
 
 ### Update
 
-- **Agent auto-update (Recommended)**: Re-send the Option 1 prompt in Antigravity to upgrade in place.
+- **Agent auto-update**: Re-send the Option 1 prompt in Antigravity to upgrade in place.
 - **Release users**: Download the newer `tavern-in-agy-v*.zip`, extract it, and run `install.ps1` / `install.sh` again.
 - **Source users**: Run `npm run update` (`git pull && npm install && npm run install:plugin`).
 

@@ -311,7 +311,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.12.0';
+const UI_VERSION = '0.13.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -2067,6 +2067,7 @@ export function AppView() {
     worldbookCacheRef.current.clear();
   }, [cardKey]);
   useEffect(() => { setButtonOverrides(new Map()); }, [enabledHelperSig, data?.config.userName]);
+  useEffect(() => { setScriptWorldInfoSort(null); }, [cardKey, enabledHelperSig]);
 
   // Extract enabled SillyTavern `#chat .mes .mes_text` prose-beautifier scripts for FloorRenderer
   const activeProseBeautifierScripts = useMemo(() => {
