@@ -577,6 +577,8 @@ const companionWebManager = {
   stop: () => (heavySubsystems ? heavySubsystems.companionWebManager.stop() : Promise.resolve()),
 };
 
+let cachedAppHtml: { filePath: string; mtimeMs: number; size: number; html: string } | null = null;
+
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
   const candidates = [
@@ -586,8 +588,22 @@ function loadAppHtml(): string {
   ].filter((p): p is string => Boolean(p));
 
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return fs.readFileSync(p, 'utf8');
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) continue;
+      if (
+        cachedAppHtml &&
+        cachedAppHtml.filePath === p &&
+        cachedAppHtml.mtimeMs === st.mtimeMs &&
+        cachedAppHtml.size === st.size
+      ) {
+        return cachedAppHtml.html;
+      }
+      const html = fs.readFileSync(p, 'utf8');
+      cachedAppHtml = { filePath: p, mtimeMs: st.mtimeMs, size: st.size, html };
+      return html;
+    } catch {
+      continue;
     }
   }
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
@@ -706,6 +722,7 @@ export function collectDynamicResourceDomains(
       Pick<
         TavernStorageType,
         | 'rootDir'
+        | 'listCardSummaries'
         | 'listLorebooks'
         | 'getGlobalRegexScripts'
         | 'getGlobalHelperScripts'
@@ -726,7 +743,9 @@ export function collectDynamicResourceDomains(
   }
 
   const origins = new Set<string>(STATIC_RESOURCE_DOMAINS);
-  const cards = store.listCards();
+  const useCardSummaries = typeof store.listCardSummaries === 'function';
+  const cardSummaries = useCardSummaries ? store.listCardSummaries!() : null;
+  const cards = useCardSummaries ? [] : store.listCards();
   const presets = store.listPresets();
   regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
   for (const helper of store.getGlobalHelperScripts?.() ?? []) {
@@ -782,15 +801,23 @@ export function collectDynamicResourceDomains(
     }
   }
 
-  for (const card of cards) {
-    if (Array.isArray(card.resourceOrigins)) {
-      // Reuse persisted card.resourceOrigins (which already indexes embeddedLorebook);
-      // still scan lightweight customExtensions for pre-index legacy cards.
-      if (card.customExtensions) {
-        addCardMediaOrigins(undefined, card.customExtensions, origins);
+  if (cardSummaries) {
+    for (const summary of cardSummaries) {
+      for (const o of summary.allResourceOrigins) {
+        addValidatedResourceOrigin(o, origins);
       }
-    } else {
-      addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+    }
+  } else {
+    for (const card of cards) {
+      if (Array.isArray(card.resourceOrigins)) {
+        // Reuse persisted card.resourceOrigins (which already indexes embeddedLorebook);
+        // still scan lightweight customExtensions for pre-index legacy cards.
+        if (card.customExtensions) {
+          addCardMediaOrigins(undefined, card.customExtensions, origins);
+        }
+      } else {
+        addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+      }
     }
   }
   for (const asset of [...cards, ...presets]) {
@@ -1021,7 +1048,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
   // Stamp before reading so a concurrent append cannot give old text a new revision.
   const observedStory = opts?.slimForPanelOpen ? undefined : getActiveStoryRevision(config);
-  const cards = storage.listCards();
+  const cardSummaries = storage.listCardSummaries();
   const presets = storage.listPresets();
   const globalScripts = storage.getGlobalRegexScripts();
   const lorebooks = storage.listLorebooks();
@@ -1041,7 +1068,10 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const { keptTurns: bootstrapStoryTurns, earlierTurns: bootstrapEarlierTurns } =
     sliceBootstrapStoryTurns(storyTurns);
 
-  const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
+  let activeCardObj = config.activeCardId ? storage.getCard(config.activeCardId) ?? undefined : undefined;
+  if (!activeCardObj && config.activeCardId && cardSummaries.some((s) => s.id === config.activeCardId)) {
+    activeCardObj = storage.listCards().find((c) => c.id === config.activeCardId);
+  }
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
   const globalHelpers = storage.getGlobalHelperScripts();
   const presetHelpers = activePresetObj?.tavernHelperScripts ?? [];
@@ -1055,26 +1085,54 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     : resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
         .filter((r) => !r.disabled && !isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
 
+  const resolvedActiveCard = activeCardObj;
+
   return {
     config,
-    cards: cards.map((c) => {
-      const isActiveCard = c.id === config.activeCardId;
+    cards: cardSummaries.map((summary) => {
+      if (!resolvedActiveCard || summary.id !== resolvedActiveCard.id) {
+        return {
+          id: summary.id,
+          name: summary.name,
+          description: '',
+          personality: '',
+          scenario: summary.scenarioPreview,
+          firstMessage: '',
+          allGreetings: undefined,
+          activeGreetingIndex: 0,
+          tags: summary.tags,
+          avatar: summary.avatar,
+          charData: undefined,
+          avatarDataUrl: undefined,
+          avatarSize: summary.avatarSize,
+          hasEmbeddedLorebook: summary.hasEmbeddedLorebook,
+          embeddedLorebookName: summary.embeddedLorebookName,
+          charWorldbookName: summary.charWorldbookName,
+          embeddedLorebookCount: summary.embeddedLorebookCount,
+          embeddedLorebookEntries: undefined,
+          hasFrontendHtml: summary.hasFrontendHtml,
+          hasHelperScripts: summary.hasHelperScripts,
+          regexScripts: undefined,
+          regexRevision: undefined,
+          helperScripts: undefined,
+          importedAt: summary.importedAt,
+        };
+      }
+      const c = resolvedActiveCard;
       const avatarSize = c.avatarDataUrl?.length ?? 0;
-      const avatarDataUrl = !opts?.omitAvatars && isActiveCard && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
+      const avatarDataUrl = !opts?.omitAvatars && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
         ? c.avatarDataUrl
         : undefined;
-      const allGreetings = isActiveCard ? [c.firstMessage, ...(c.alternateGreetings ?? [])] : undefined;
-      const rawGreetingIdx = isActiveCard ? (config.activeGreetingIndices?.[storyKey] ?? 0) : 0;
-      const activeGreetingIndex = allGreetings
-        ? Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx))
-        : 0;
+      const allGreetings = [c.firstMessage, ...(c.alternateGreetings ?? [])];
+      const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+      const activeGreetingIndex = Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx));
       return {
         id: c.id,
         name: c.name,
         description: '',
         personality: '',
         scenario: c.scenario.slice(0, 120),
-        firstMessage: isActiveCard ? c.firstMessage : '',
+        firstMessage: c.firstMessage,
         allGreetings,
         activeGreetingIndex,
         tags: c.tags,
@@ -1083,46 +1141,40 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         // `getCharData()`, which previously returned a bare name because FloorRenderer never
         // received it. `customExtensions` intentionally stays out of bootstrap (it can embed
         // base64 portraits) and is delivered through `story_app_get_card_frontend` instead.
-        charData: isActiveCard
-          ? {
-              name: c.name,
-              description: c.description,
-              personality: c.personality,
-              scenario: c.scenario,
-              first_mes: c.firstMessage,
-              tags: c.tags,
-            }
-          : undefined,
+        charData: {
+          name: c.name,
+          description: c.description,
+          personality: c.personality,
+          scenario: c.scenario,
+          first_mes: c.firstMessage,
+          tags: c.tags,
+        },
         avatarDataUrl,
         avatarSize,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
         charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
-        embeddedLorebookEntries: isActiveCard
-          ? (c.embeddedLorebook?.entries ?? []).map((e) => {
-              const displayIndex = getEntryDisplayIndex(e);
-              return {
-                uid: e.uid,
-                entryKey: worldInfoEntryKey(e),
-                comment: e.comment,
-                keys: e.keys,
-                constant: e.constant,
-                enabled: e.enabled,
-                order: e.order,
-                ...(displayIndex !== undefined ? { displayIndex } : {}),
-              };
-            })
-          : undefined,
+        embeddedLorebookEntries: (c.embeddedLorebook?.entries ?? []).map((e) => {
+          const displayIndex = getEntryDisplayIndex(e);
+          return {
+            uid: e.uid,
+            entryKey: worldInfoEntryKey(e),
+            comment: e.comment,
+            keys: e.keys,
+            constant: e.constant,
+            enabled: e.enabled,
+            order: e.order,
+            ...(displayIndex !== undefined ? { displayIndex } : {}),
+          };
+        }),
         hasFrontendHtml: Boolean(
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
         ),
         hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
-        regexScripts: isActiveCard ? (c.regexScripts ?? []).map(summarizeRegexScript) : undefined,
-        regexRevision: isActiveCard ? regexRevision(c.regexScripts ?? []) : undefined,
-        helperScripts: isActiveCard
-          ? activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript)
-          : undefined,
+        regexScripts: (c.regexScripts ?? []).map(summarizeRegexScript),
+        regexRevision: regexRevision(c.regexScripts ?? []),
+        helperScripts: activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript),
         importedAt: c.importedAt,
       };
     }),
@@ -1189,8 +1241,10 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
     imBridgeStatus: buildSanitizedImBridgeStatus(storage),
-    companionWebStatus: companionWebManager.getStatus(),
-    analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+    companionWebStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : companionWebManager.getStatus(),
+    analyzerStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : buildAnalyzerStatusSnapshot(storage),
     ...(opts?.slimForPanelOpen
       ? {}
       : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
@@ -1393,7 +1447,11 @@ server.registerTool(
     },
   },
   async () => {
-    await ensureHeavySubsystems();
+    // Warm up heavy subsystems in the background without blocking panel open; the mounted UI
+    // immediately fetches full live state via `story_app_bootstrap` right after first paint.
+    void ensureHeavySubsystems().catch((err) => {
+      recordDaemonCrashShield('panel.prewarm', err);
+    });
     const payload = buildBootstrapPayload({ omitAvatars: true, slimForPanelOpen: true });
     const activeCard = payload.cards.find((c) => c.id === payload.config.activeCardId);
     const activePreset = payload.presets.find((p) => p.id === payload.config.activePresetId);

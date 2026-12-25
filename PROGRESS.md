@@ -4,6 +4,10 @@
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
 - **当前阶段**：**v0.14.2**（已完成 PR #22 合并加固，并将 ST 扩展与宿主挂载收拢到独立「🧩 扩展与插件」标签页且默认开启总开关）。
 - **最近完成**：
+  - **秒开性能优化（`dev` 待测）**：
+    1. `FloorRenderer.tsx`：`useLazyIframeMount` 仅立即渲染最新 2 楼（`depth < 2`），更早楼层的 `InlineRegexWidget` 与 `SandboxedProseBlock` 用 `IntersectionObserver`（`rootMargin: '400px 0px'`）滚动近屏再挂载且未挂载时不构建 `srcDoc`；
+    2. `mcp-server.ts`：`story_open_panel` 改为后台异步预热 `ensureHeavySubsystems()` 不再阻塞开屏；`loadAppHtml()` 增加 `mtimeMs + size` 内存缓存；
+    3. `storage.ts`：新增带 `mtimeMs + size` 校验的 `.card-index.json` 卡片摘要磁盘索引（`listCardSummaries()`），冷启动 `buildBootstrapPayload()` 与 `collectDynamicResourceDomains()` 免全量解析未激活大卡 JSON，索引损坏或外部改动自动回退重建。
   - **扩展与插件设置收拢 (`v0.14.2`)**：在「状态与设置」拆分独立桌面端标签 **`🧩 扩展与插件`**（内含一键总开关、功能/性能说明、托管扩展导入槽与 `#extensions_settings*`），`🔌 外部连接` 恢复纯粹网络配置；`allowHostDomHelperMount` 默认改为 `true`（新导入的单个托管扩展仍默认关闭），且通过 `MutationObserver` 在 `#extensionsMenu` 为空时自动隐藏输入栏上方的 `🧩 扩展菜单` 按钮。
   - **PR #22 完整收官 (`v0.14.0` → `v0.14.1`)**：`story_app_call` 双向透明分片（>256 KiB 自动切片重组，单帧 ≤350 KiB）；MCP 冷启动按需懒加载 + 预握手 + `StoryLogStore` LRU 缓存；QuickJS WASM 中断防断言崩溃 + EJS `getwi`/`*var`；Veridis-Rewrite v3.6.3 兼容词汇映射（杀八股）引擎；原生 ST 路由/托管扩展槽（支持 UI 直接导入 `.zip / .js` 与二次确认移除）、`placement=1` 用户气泡美化正则、内联美化 HTML 及 ST 宿主锚点。
   - **全套安全与运行时加固**：
@@ -11,7 +15,7 @@
     2. `companion-web.ts`：封禁手机端远程调用托管扩展/本地媒体/扩展配置/卡片属性合并动作，排除分片传输动作出 SSE 刷新广播；
     3. `App.tsx`：内联 module DOM 劫持与宿主扩展锚点严格限定 `!companionMode && allowHostDomHelperMount`；修复 `extensionSettings` 异步拉取未就绪前触发保存清空磁盘配置的竞态；预筛 `userDisplayRegexScripts` 消除打字热路径无效正则开销；
     4. `rewrite-engine.ts` / `commit-turn.ts` / `mcp-server.ts` / `regex-engine.ts`：确定性 `createDeterministicRewriteRng(seed)` 保证双文本随机替换一致；正则边界保护 `<update>` 与 `<UpdateVariable>`；修复导入规则前后端状态同步；兼容含引号分号的 CSS `@import` 剥离。
-- **验证状态**：`npm run typecheck`、严格 UI `tsc`、`npx vitest run --maxWorkers=4`（54/54 套件、531/531 测试）、`npm run build:release` 与零 `node_modules` 独立包真机烟测全绿。
+- **验证状态**：`npm run typecheck`、严格 UI `tsc`、`npx vitest run --maxWorkers=4`（55/55 套件、534/534 测试）、`npm run build:release` 与本地安装实测全绿。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定，移动端专属 UI/CSS 独立放在 `CompanionMobileChrome.tsx` + `companion-mobile.css`。
@@ -25,7 +29,7 @@
 - **环境约束**：Windows PowerShell 5.1 不支持 `&&` / `||`（用 `;` 并检查 `$LASTEXITCODE`）；远端 git/gh 操作配置 `$env:HTTPS_PROXY` / `$env:HTTP_PROXY`（`http://127.0.0.1:7897`）。
 
 ## 3. 下一步计划（按优先级）
-1. 视日常使用反馈微调杀八股词汇映射（Veridis-Rewrite）、冷启动卡片摘要索引缓存（降低首屏 `story_open_panel` 耗时）与移动端伴侣 PWA 体验。
+1. 待主人实测 `dev` 分支秒开优化体感确认无问题后，合并 `main` 并发布 `v0.14.3`；视日常反馈继续微调杀八股词汇映射（Veridis-Rewrite）与移动端伴侣 PWA 体验。
 2. 视维护节奏按业务域拆分 `mcp-server.ts`（6,400+ 行）与 `App.tsx`（6,760+ 行）瘦身，降低单文件维护复杂度。
 3. 视需求评估外置 API 流式写手、脚本绑定提示词或 ERA 变量框架。
 
