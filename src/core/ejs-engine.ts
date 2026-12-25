@@ -13,15 +13,22 @@ import type { CharacterCard, Lorebook, Preset } from './types.js';
 export interface EjsTemplateContext {
   statData: Record<string, unknown>;
   vars: Record<string, string>;
+  /** Structured non-string scoped variables (chat/character/preset/global) for getvar(..., { scope }) */
+  scopedVariables?: {
+    chat?: Record<string, unknown>;
+    character?: Record<string, unknown>;
+    preset?: Record<string, unknown>;
+    global?: Record<string, unknown>;
+  };
   card?: CharacterCard | null;
   lorebooks?: Lorebook[];
   userName?: string;
 }
 
 const UNSAFE_VAR_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
-const EJS_TIMEOUT_MS = 200;
-const EJS_MEMORY_LIMIT_BYTES = 16 * 1024 * 1024;
-const EJS_MAX_STACK_BYTES = 128 * 1024;
+const EJS_TIMEOUT_MS = 800;
+const EJS_MEMORY_LIMIT_BYTES = 64 * 1024 * 1024;
+const EJS_MAX_STACK_BYTES = 512 * 1024;
 const EJS_VM_MAX_REUSE = 50;
 
 let cachedQuickJS: QuickJSWASMModule | null = null;
@@ -35,6 +42,8 @@ interface PooledSandboxVm {
 }
 
 let pooledVm: PooledSandboxVm | null = null;
+const EJS_MAX_QUARANTINED_RUNTIMES = 4;
+const quarantinedRuntimes: QuickJSRuntime[] = [];
 let warnedNotInitialized = false;
 
 export function hasEjsTemplate(text?: string | null): boolean {
@@ -237,7 +246,14 @@ ${ejsSrc}
     var payload = JSON.parse(payloadJson);
     var statData = payload.statData && typeof payload.statData === 'object' ? payload.statData : {};
     var vars = payload.vars && typeof payload.vars === 'object' ? payload.vars : {};
+    var scoped = payload.scoped && typeof payload.scoped === 'object' ? payload.scoped : {};
+    var chatVars = scoped.chat && typeof scoped.chat === 'object' ? scoped.chat : {};
+    var charVars = scoped.character && typeof scoped.character === 'object' ? scoped.character : {};
+    var presetVars = scoped.preset && typeof scoped.preset === 'object' ? scoped.preset : {};
+    var globalVars = scoped.global && typeof scoped.global === 'object' ? scoped.global : {};
     var wiMap = payload.wiMap && typeof payload.wiMap === 'object' ? payload.wiMap : {};
+    var wiByBook = payload.wiByBook && typeof payload.wiByBook === 'object' ? payload.wiByBook : {};
+    var primaryBookName = typeof payload.primaryBookName === 'string' ? payload.primaryBookName : '';
     var charObj = payload.charObj && typeof payload.charObj === 'object' ? payload.charObj : {
       name: '',
       description: '',
@@ -246,6 +262,19 @@ ${ejsSrc}
     };
 
     var variables = {};
+    var copySafe = function (src) {
+      var ks = Object.keys(src);
+      for (var k = 0; k < ks.length; k++) {
+        var key = ks[k];
+        if (!UNSAFE_KEYS[key] && !RESERVED_VIEW_KEYS[key]) {
+          variables[key] = src[key];
+        }
+      }
+    };
+    copySafe(globalVars);
+    copySafe(presetVars);
+    copySafe(charVars);
+    copySafe(chatVars);
     var varKeys = Object.keys(vars);
     for (var i = 0; i < varKeys.length; i++) {
       var vk = varKeys[i];
@@ -257,9 +286,35 @@ ${ejsSrc}
     variables.display_data = statData;
     variables.delta_data = {};
 
+    function readFromBuckets(pathStr, scopeHint) {
+      var buckets;
+      if (scopeHint === 'global') {
+        buckets = [globalVars];
+      } else if (scopeHint === 'character') {
+        buckets = [charVars, chatVars];
+      } else if (scopeHint === 'preset') {
+        buckets = [presetVars];
+      } else if (scopeHint === 'local' || scopeHint === 'chat') {
+        buckets = [chatVars, charVars, vars, globalVars];
+      } else {
+        buckets = [chatVars, vars, charVars, presetVars, globalVars];
+      }
+      for (var b = 0; b < buckets.length; b++) {
+        var bucket = buckets[b];
+        if (!bucket || typeof bucket !== 'object') continue;
+        if (Object.prototype.hasOwnProperty.call(bucket, pathStr)) {
+          return bucket[pathStr];
+        }
+        var nested = getByDotPath(bucket, pathStr);
+        if (nested !== undefined) return nested;
+      }
+      return undefined;
+    }
+
     function getvar(key, opts) {
       var trimmed = String(key || '').trim();
       var fallback = opts && typeof opts === 'object' ? opts.defaults : undefined;
+      var scopeHint = opts && typeof opts === 'object' && typeof opts.scope === 'string' ? opts.scope.toLowerCase() : '';
       if (!trimmed || UNSAFE_KEYS[trimmed]) return fallback;
 
       if (trimmed === 'stat_data' || trimmed === 'display_data') {
@@ -276,15 +331,14 @@ ${ejsSrc}
         var dispVal = getByDotPath(statData, trimmed.slice(13));
         return dispVal !== undefined ? dispVal : fallback;
       }
-      if (Object.prototype.hasOwnProperty.call(vars, trimmed)) {
-        return vars[trimmed];
-      }
+      var fromBucket = readFromBuckets(trimmed, scopeHint);
+      if (fromBucket !== undefined) return fromBucket;
       var direct = getByDotPath(statData, trimmed);
       if (direct !== undefined) return direct;
       return fallback;
     }
 
-    function setvar(key, value) {
+    function setvar(key, value, opts) {
       var trimmed = String(key || '').trim();
       if (!trimmed || UNSAFE_KEYS[trimmed]) return;
       if (trimmed === 'stat_data' && value && typeof value === 'object' && !Array.isArray(value)) {
@@ -301,17 +355,92 @@ ${ejsSrc}
         setByDotPath(statData, trimmed.slice(10), value);
         return;
       }
-      var strVal = String(value === null || value === undefined ? '' : value);
-      vars[trimmed] = strVal;
-      if (!RESERVED_VIEW_KEYS[trimmed]) {
-        variables[trimmed] = strVal;
+      var scopeHint = opts && typeof opts === 'object' && typeof opts.scope === 'string' ? opts.scope.toLowerCase() : '';
+      if (scopeHint === 'global') {
+        setByDotPath(globalVars, trimmed, value);
+      } else if (value !== null && typeof value === 'object') {
+        setByDotPath(chatVars, trimmed, value);
+      } else {
+        var strVal = String(value === null || value === undefined ? '' : value);
+        vars[trimmed] = strVal;
+        if (!RESERVED_VIEW_KEYS[trimmed]) {
+          variables[trimmed] = strVal;
+        }
       }
     }
 
-    function getwi(title) {
-      var needle = String(title || '').trim().toLowerCase();
-      if (!needle) return '';
-      return Object.prototype.hasOwnProperty.call(wiMap, needle) ? wiMap[needle] : '';
+    function hasvar(key, opts) {
+      return getvar(key, opts) !== undefined;
+    }
+
+    function delvar(key) {
+      var trimmed = String(key || '').trim();
+      if (!trimmed || UNSAFE_KEYS[trimmed]) return;
+      delete vars[trimmed];
+      delete chatVars[trimmed];
+      if (!RESERVED_VIEW_KEYS[trimmed]) delete variables[trimmed];
+    }
+
+    function addvar(key, delta, opts) {
+      var cur = Number(getvar(key, opts));
+      var inc = Number(delta);
+      var next = (Number.isFinite(cur) ? cur : 0) + (Number.isFinite(inc) ? inc : 0);
+      setvar(key, next, opts);
+      return next;
+    }
+
+    function incvar(key, opts) { return addvar(key, 1, opts); }
+    function decvar(key, opts) { return addvar(key, -1, opts); }
+    function getglobalvar(key, opts) {
+      var o = Object.assign({}, opts && typeof opts === 'object' ? opts : {}, { scope: 'global' });
+      return getvar(key, o);
+    }
+    function setglobalvar(key, value) { return setvar(key, value, { scope: 'global' }); }
+    function getchatbook() { return primaryBookName; }
+
+    var getwiDepth = 0;
+    var renderScope = null;
+    function lookupWiRaw(bookArg, titleArg) {
+      var bookNeedle = String(bookArg || '').trim().toLowerCase();
+      var titleNeedle = String(titleArg || '').trim().toLowerCase();
+      if (!titleNeedle) return '';
+      if (bookNeedle && Object.prototype.hasOwnProperty.call(wiByBook, bookNeedle)) {
+        var bMap = wiByBook[bookNeedle];
+        if (bMap && Object.prototype.hasOwnProperty.call(bMap, titleNeedle)) {
+          return bMap[titleNeedle];
+        }
+      }
+      return Object.prototype.hasOwnProperty.call(wiMap, titleNeedle) ? wiMap[titleNeedle] : '';
+    }
+
+    function getwi(arg1, arg2, arg3) {
+      var raw = '';
+      var opts = null;
+      if (arguments.length >= 2 && (typeof arg2 === 'string' || typeof arg2 === 'number')) {
+        raw = lookupWiRaw(arg1, arg2);
+        if (arg3 && typeof arg3 === 'object') opts = arg3;
+      } else {
+        raw = lookupWiRaw('', arg1);
+        if (arg2 && typeof arg2 === 'object') opts = arg2;
+      }
+      if (!raw) return '';
+      if (opts && opts.raw === true) return raw;
+      if (raw.indexOf('<%') !== -1 && getwiDepth < 8 && renderScope) {
+        getwiDepth += 1;
+        try {
+          var sub = globalThis.ejs.render(
+            raw.replace(/^\\s*@@preprocessing\\s*\\r?\\n?/i, ''),
+            renderScope,
+            { outputFunctionName: 'print' }
+          );
+          return sub === null || sub === undefined ? '' : String(sub);
+        } catch (e) {
+          return raw;
+        } finally {
+          getwiDepth -= 1;
+        }
+      }
+      return raw;
     }
 
     function getchar() {
@@ -323,21 +452,31 @@ ${ejsSrc}
       };
     }
 
+    renderScope = {
+      getvar: getvar,
+      setvar: setvar,
+      hasvar: hasvar,
+      delvar: delvar,
+      addvar: addvar,
+      incvar: incvar,
+      decvar: decvar,
+      getglobalvar: getglobalvar,
+      setglobalvar: setglobalvar,
+      getchatbook: getchatbook,
+      getwi: getwi,
+      getchar: getchar,
+      variables: variables,
+      stat_data: statData,
+      display_data: statData,
+      delta_data: {},
+      user: payload.user,
+      char: payload.char,
+      _: globalThis._,
+    };
+
     var rendered = globalThis.ejs.render(
       payload.template,
-      {
-        getvar: getvar,
-        setvar: setvar,
-        getwi: getwi,
-        getchar: getchar,
-        variables: variables,
-        stat_data: statData,
-        display_data: statData,
-        delta_data: {},
-        user: payload.user,
-        char: payload.char,
-        _: globalThis._,
-      },
+      renderScope,
       {
         outputFunctionName: 'print',
       }
@@ -353,12 +492,60 @@ ${ejsSrc}
 `;
 }
 
-export function disposeEjsSandbox(): void {
+function quarantineInterruptedRuntime(runtime: QuickJSRuntime): void {
+  quarantinedRuntimes.push(runtime);
+  while (quarantinedRuntimes.length > EJS_MAX_QUARANTINED_RUNTIMES) {
+    quarantinedRuntimes.shift();
+  }
+}
+
+export function disposeEjsSandbox(interrupted = false): void {
   if (!pooledVm) return;
   const vm = pooledVm;
   pooledVm = null;
   try {
     vm.runtime.removeInterruptHandler();
+  } catch {
+    // ignore
+  }
+  if (interrupted) {
+    // When execution was aborted by deadline interrupt or stack overflow, QuickJS stack
+    // unwinding can leave unreachable GC entries on rt->gc_obj_list; calling JS_FreeRuntime
+    // in that state triggers a C assert/WASM abort that poisons the Emscripten module.
+    // Dispose the JSContext to reclaim global heap objects and quarantine the empty runtime shell.
+    try {
+      vm.runtime.setMaxStackSize(0);
+      vm.runtime.setMemoryLimit(-1);
+    } catch {
+      // ignore
+    }
+    try {
+      vm.context.dispose();
+    } catch {
+      // ignore cleanup errors
+    }
+    quarantineInterruptedRuntime(vm.runtime);
+    return;
+  }
+  try {
+    const clearRes = vm.context.evalCode('delete globalThis.__tavernPayload;', 'ejs-dispose-cleanup.js');
+    if (clearRes.error) clearRes.error.dispose();
+    else clearRes.value.dispose();
+  } catch {
+    // ignore
+  }
+  try {
+    while (vm.runtime.hasPendingJob()) {
+      const pending = vm.runtime.executePendingJobs();
+      if (pending.error) {
+        pending.error.dispose();
+        break;
+      }
+    }
+  } catch {
+    // ignore
+  }
+  try {
     vm.runtime.setMaxStackSize(0);
     vm.runtime.setMemoryLimit(-1);
   } catch {
@@ -380,7 +567,7 @@ function getOrCreateSandboxVm(): PooledSandboxVm {
   if (pooledVm && pooledVm.uses < EJS_VM_MAX_REUSE) {
     return pooledVm;
   }
-  disposeEjsSandbox();
+  disposeEjsSandbox(false);
   if (!cachedQuickJS || !cachedBootstrapScript) {
     throw new Error('EJS sandbox not initialized');
   }
@@ -392,8 +579,12 @@ function getOrCreateSandboxVm(): PooledSandboxVm {
   if (bootResult.error) {
     const errText = context.dump(bootResult.error);
     bootResult.error.dispose();
-    context.dispose();
-    runtime.dispose();
+    try {
+      context.dispose();
+    } catch {
+      // ignore
+    }
+    quarantineInterruptedRuntime(runtime);
     throw new Error(`Failed to bootstrap EJS sandbox: ${String(errText)}`);
   }
   bootResult.value.dispose();
@@ -452,17 +643,31 @@ function syncRecordInPlace(target: Record<string, unknown>, source: Record<strin
   }
 }
 
-function buildLorebookLookup(lorebooks?: Lorebook[]): Record<string, string> {
+function buildLorebookLookup(lorebooks?: Lorebook[]): {
+  wiMap: Record<string, string>;
+  wiByBook: Record<string, Record<string, string>>;
+} {
   const wiMap: Record<string, string> = {};
+  const wiByBook: Record<string, Record<string, string>> = {};
   for (const book of lorebooks ?? []) {
+    const bookKey = (book.name || '').trim().toLowerCase();
+    const bookMap = bookKey && !UNSAFE_VAR_KEYS.has(bookKey)
+      ? (wiByBook[bookKey] ?? (wiByBook[bookKey] = {}))
+      : null;
     for (const entry of book.entries) {
-      const needle = (entry.comment || '').trim().toLowerCase();
-      if (needle && !UNSAFE_VAR_KEYS.has(needle) && !Object.hasOwn(wiMap, needle)) {
-        wiMap[needle] = entry.content;
+      const commentNeedle = (entry.comment || '').trim().toLowerCase();
+      const uidNeedle = String(entry.uid ?? '').trim().toLowerCase();
+      if (commentNeedle && !UNSAFE_VAR_KEYS.has(commentNeedle)) {
+        if (!Object.hasOwn(wiMap, commentNeedle)) wiMap[commentNeedle] = entry.content;
+        if (bookMap && !Object.hasOwn(bookMap, commentNeedle)) bookMap[commentNeedle] = entry.content;
+      }
+      if (uidNeedle && !UNSAFE_VAR_KEYS.has(uidNeedle)) {
+        if (!Object.hasOwn(wiMap, uidNeedle)) wiMap[uidNeedle] = entry.content;
+        if (bookMap && !Object.hasOwn(bookMap, uidNeedle)) bookMap[uidNeedle] = entry.content;
       }
     }
   }
-  return wiMap;
+  return { wiMap, wiByBook };
 }
 
 /**
@@ -498,11 +703,16 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
     return cleaned;
   }
 
+  const needsWi = cleaned.includes('getwi');
+  const wiLookup = needsWi ? buildLorebookLookup(ctx.lorebooks) : { wiMap: {}, wiByBook: {} };
   const payloadJson = JSON.stringify({
     template: cleaned,
     statData: ctx.statData ?? {},
     vars: ctx.vars ?? {},
-    wiMap: cleaned.includes('getwi') ? buildLorebookLookup(ctx.lorebooks) : {},
+    scoped: ctx.scopedVariables ?? {},
+    wiMap: wiLookup.wiMap,
+    wiByBook: wiLookup.wiByBook,
+    primaryBookName: ctx.card?.embeddedLorebook?.name ?? ctx.lorebooks?.[0]?.name ?? '',
     charObj: {
       name: ctx.card?.name ?? '',
       description: ctx.card?.description ?? '',
@@ -591,15 +801,19 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
       // ignore
     }
     if (failed) {
-      // Discard potentially polluted/interrupted VM immediately
-      disposeEjsSandbox();
+      // Discard potentially polluted/interrupted VM immediately without triggering JS_FreeRuntime C assert
+      disposeEjsSandbox(true);
     } else {
       try {
         const clearRes = vm.context.evalCode('globalThis.__tavernPayload = "";', 'ejs-cleanup.js');
-        if (clearRes.error) clearRes.error.dispose();
-        else clearRes.value.dispose();
+        if (clearRes.error) {
+          clearRes.error.dispose();
+          disposeEjsSandbox(true);
+        } else {
+          clearRes.value.dispose();
+        }
       } catch {
-        disposeEjsSandbox();
+        disposeEjsSandbox(true);
       }
     }
   }

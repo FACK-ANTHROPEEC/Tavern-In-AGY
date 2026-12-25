@@ -18,6 +18,8 @@ export interface ImportedStChatResult {
   statDataTurnCount: number;
   characterName?: string;
   userName?: string;
+  /** Optional chat-level variables recovered from the SillyTavern chat_metadata header */
+  chatVariables?: Record<string, unknown>;
 }
 
 interface RawStMessage {
@@ -41,7 +43,7 @@ function readUserName(value: unknown): string | undefined {
   return name || undefined;
 }
 
-const DEFAULT_MAX_BYTES = 20 * 1024 * 1024;
+const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function sanitizePlainObject(value: unknown): unknown {
@@ -199,6 +201,7 @@ export function parseSillyTavernChatJsonl(
   let cursor = 0;
   let characterName: string | undefined;
   let userName: string | undefined;
+  let chatVariables: Record<string, unknown> | undefined;
 
   if (isMetadataHeaderLine(parsedObjects[0])) {
     const meta = parsedObjects[0];
@@ -207,6 +210,13 @@ export function parseSillyTavernChatJsonl(
     }
     const headerName = readUserName(meta.user_name);
     userName = headerName === 'unused' ? undefined : headerName;
+    if (meta.chat_metadata && typeof meta.chat_metadata === 'object' && !Array.isArray(meta.chat_metadata)) {
+      const rawVars = (meta.chat_metadata as Record<string, unknown>).variables;
+      if (rawVars && typeof rawVars === 'object' && !Array.isArray(rawVars)) {
+        const clean = sanitizePlainObject(rawVars) as Record<string, unknown>;
+        if (Object.keys(clean).length > 0) chatVariables = clean;
+      }
+    }
     cursor = 1;
   }
 
@@ -320,5 +330,6 @@ export function parseSillyTavernChatJsonl(
     statDataTurnCount,
     characterName,
     userName,
+    ...(chatVariables ? { chatVariables } : {}),
   };
 }

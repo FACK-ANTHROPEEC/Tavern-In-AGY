@@ -13,6 +13,7 @@ import {
   type ImBridgeRuntimeState,
   type ImBridgeSecrets,
   type Lorebook,
+  type ManagedExtensionInfo,
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
   type Preset,
@@ -24,6 +25,7 @@ import {
   type TavernHelperScript,
 } from './types.js';
 import type { StoryAnalyzerState } from './analyzer-engine.js';
+import type { RewriteDocument } from './rewrite-engine.js';
 import type { StoryTableDatabaseState } from './table-db-types.js';
 
 export const DEFAULT_PLUGIN_DATA_DIR = path.join(
@@ -790,6 +792,275 @@ export class TavernStorage {
     } finally {
       this.invalidateCache(p);
     }
+  }
+
+  // --- Persistent SillyTavern-compatible Extension Settings (`extension-settings.json`) ---
+  getExtensionSettings(): Record<string, unknown> {
+    const saved = this.readJsonCached<Record<string, unknown>>(this.subPath('extension-settings.json'));
+    return saved && typeof saved === 'object' && !Array.isArray(saved) ? { ...saved } : {};
+  }
+
+  saveExtensionSettings(patch: Record<string, unknown>, replace = false): Record<string, unknown> {
+    const filePath = this.subPath('extension-settings.json');
+    const base = replace ? {} : this.getExtensionSettings();
+    const next: Record<string, unknown> = { ...base };
+    for (const [k, v] of Object.entries(patch)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (v === undefined) delete next[k];
+      else next[k] = v;
+    }
+    try {
+      writeJsonAtomic(filePath, next);
+    } finally {
+      this.invalidateCache(filePath);
+    }
+    return next;
+  }
+
+  // --- Veridis-Rewrite Rules Document (`rewrite-rules.json`) ---
+  getRewriteDocument(): RewriteDocument | null {
+    const doc = this.readJsonCached<RewriteDocument>(this.subPath('rewrite-rules.json'));
+    return doc && typeof doc === 'object' && !Array.isArray(doc) ? doc : null;
+  }
+
+  saveRewriteDocument(doc: RewriteDocument): RewriteDocument {
+    const filePath = this.subPath('rewrite-rules.json');
+    try {
+      writeJsonAtomic(filePath, doc);
+    } finally {
+      this.invalidateCache(filePath);
+    }
+    return doc;
+  }
+
+  // --- Sandboxed User Media Storage (`user-media/<subdir>/<file>`) for ST /api/files & /api/images ---
+  private resolveMediaPath(subdir: string, filename: string, ensure = true): string {
+    const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
+    const baseName = path
+      .basename(String(filename || '').replace(/\\/g, '/'))
+      .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+      .trim();
+    if (!baseName || baseName === '.' || baseName === '..') {
+      throw new Error('无效的文件名');
+    }
+    const dir = this.subPath('user-media', safeSub);
+    if (ensure) {
+      ensureDir(dir);
+    }
+    return path.join(dir, baseName.slice(0, 140));
+  }
+
+  saveUserMedia(subdir: string, filename: string, content: Buffer): { relativePath: string; fullPath: string; bytes: number } {
+    const fullPath = this.resolveMediaPath(subdir, filename, true);
+    const tmpPath = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmpPath, content);
+    renameWithRetry(tmpPath, fullPath);
+    const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
+    return {
+      relativePath: `user/media/${safeSub}/${path.basename(fullPath)}`,
+      fullPath,
+      bytes: content.byteLength,
+    };
+  }
+
+  deleteUserMedia(subdir: string, filename: string): boolean {
+    const fullPath = this.resolveMediaPath(subdir, filename, false);
+    if (!fs.existsSync(fullPath)) return false;
+    fs.unlinkSync(fullPath);
+    return true;
+  }
+
+  listUserMedia(subdir: string): Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> {
+    const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
+    const dir = this.subPath('user-media', safeSub);
+    if (!fs.existsSync(dir)) return [];
+    let entries: string[];
+    try {
+      entries = fs.readdirSync(dir).sort();
+    } catch {
+      return [];
+    }
+    const resolvedDir = path.resolve(dir);
+    const out: Array<{ name: string; relativePath: string; sizeBytes: number; updatedAt: string }> = [];
+    for (const entry of entries) {
+      if (!entry || entry === '.' || entry === '..' || entry.endsWith('.tmp')) continue;
+      let fullPath: string;
+      try {
+        fullPath = this.resolveMediaPath(safeSub, entry, false);
+      } catch {
+        continue;
+      }
+      if (path.basename(fullPath) !== entry) continue;
+      if (!path.resolve(fullPath).startsWith(resolvedDir + path.sep)) continue;
+      try {
+        const st = fs.statSync(fullPath);
+        if (!st.isFile()) continue;
+        out.push({
+          name: entry,
+          relativePath: `user/media/${safeSub}/${entry}`,
+          sizeBytes: st.size,
+          updatedAt: st.mtime.toISOString(),
+        });
+      } catch {
+        // skip concurrently removed or unreadable entry
+      }
+    }
+    return out;
+  }
+
+  readUserMedia(subdir: string, filename: string): { buffer: Buffer; filename: string } | null {
+    const raw = String(filename ?? '').trim();
+    if (
+      !raw ||
+      raw === '.' ||
+      raw === '..' ||
+      raw.includes('/') ||
+      raw.includes('\\') ||
+      /[\x00-\x1f]/.test(raw)
+    ) {
+      throw new Error('无效的文件名');
+    }
+    const safeSub = String(subdir || '').replace(/[^a-zA-Z0-9_\-]/g, '_') || 'files';
+    const resolvedDir = path.resolve(this.subPath('user-media', safeSub));
+    const fullPath = this.resolveMediaPath(safeSub, raw, false);
+    if (!path.resolve(fullPath).startsWith(resolvedDir + path.sep)) {
+      throw new Error('无效的文件名');
+    }
+    if (!fs.existsSync(fullPath)) return null;
+    try {
+      const st = fs.statSync(fullPath);
+      if (!st.isFile()) return null;
+      return {
+        buffer: fs.readFileSync(fullPath),
+        filename: path.basename(fullPath),
+      };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw err;
+    }
+  }
+
+  /**
+   * Computes a fast, deterministic stat-only fingerprint across root JSON configs,
+   * `cards/`, `presets/`, `lorebooks/`, and `managed-extensions/` (including nested files)
+   * using strictly `existsSync` + `readdirSync` + `statSync` (zero `readFileSync`, zero `JSON.parse`).
+   */
+  getAssetsFingerprint(): string {
+    const parts: string[] = [];
+
+    if (fs.existsSync(this.rootDir)) {
+      try {
+        for (const file of fs.readdirSync(this.rootDir).sort()) {
+          if (!file.endsWith('.json') || file === 'im-runtime.json') continue;
+          try {
+            const st = fs.statSync(path.join(this.rootDir, file));
+            if (st.isFile()) {
+              parts.push(`root/${file}:${st.size}:${st.mtimeMs}`);
+            }
+          } catch {
+            // ignore transient stat race
+          }
+        }
+      } catch {
+        // ignore unreadable rootDir
+      }
+    }
+
+    for (const folder of ['cards', 'presets', 'lorebooks'] as const) {
+      const dir = this.subPath(folder);
+      if (!fs.existsSync(dir)) continue;
+      let files: string[];
+      try {
+        files = fs.readdirSync(dir).sort();
+      } catch {
+        continue;
+      }
+      for (const file of files) {
+        if (!file.endsWith('.json')) continue;
+        try {
+          const st = fs.statSync(path.join(dir, file));
+          if (st.isFile()) {
+            parts.push(`${folder}/${file}:${st.size}:${st.mtimeMs}`);
+          }
+        } catch {
+          // ignore transient stat race
+        }
+      }
+    }
+
+    const walkManagedExtDir = (absDir: string, relPrefix: string, depth: number): void => {
+      if (depth > 6 || !fs.existsSync(absDir)) return;
+      let names: string[];
+      try {
+        names = fs.readdirSync(absDir).sort();
+      } catch {
+        return;
+      }
+      for (const name of names) {
+        if (!name || name === '.' || name === '..' || name === '.git' || name === 'node_modules' || name.endsWith('.tmp')) {
+          continue;
+        }
+        const childAbs = path.join(absDir, name);
+        const childRel = `${relPrefix}/${name}`;
+        try {
+          const st = fs.statSync(childAbs);
+          if (st.isDirectory()) {
+            walkManagedExtDir(childAbs, childRel, depth + 1);
+          } else if (st.isFile()) {
+            parts.push(`${childRel}:${st.size}:${st.mtimeMs}`);
+          }
+        } catch {
+          // ignore transient stat race
+        }
+      }
+    };
+    walkManagedExtDir(this.subPath('managed-extensions'), 'managed-extensions', 0);
+
+    return parts.join('|');
+  }
+
+  // --- Managed Native SillyTavern Third-Party Extensions (`managed-extensions/<id>/`) ---
+  listManagedExtensions(): ManagedExtensionInfo[] {
+    const baseDir = this.subPath('managed-extensions');
+    if (!fs.existsSync(baseDir)) return [];
+    const cfgMap = this.getConfig().managedExtensions ?? {};
+    const out: ManagedExtensionInfo[] = [];
+    for (const entry of fs.readdirSync(baseDir).sort()) {
+      const dir = path.join(baseDir, entry);
+      if (!fs.statSync(dir).isDirectory()) continue;
+      const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
+      if (!manifest || typeof manifest.js !== 'string') continue;
+      const jsClean = manifest.js.split('?')[0];
+      const jsPath = path.resolve(dir, jsClean);
+      if (!jsPath.startsWith(path.resolve(dir)) || !fs.existsSync(jsPath)) continue;
+      const cssClean = typeof manifest.css === 'string' ? manifest.css.split('?')[0] : undefined;
+      const cssPath = cssClean ? path.resolve(dir, cssClean) : undefined;
+      const validCss = cssPath && cssPath.startsWith(path.resolve(dir)) && fs.existsSync(cssPath) ? cssClean : undefined;
+      const sizeBytes = fs.statSync(jsPath).size + (validCss && cssPath ? fs.statSync(cssPath).size : 0);
+      out.push({
+        id: entry,
+        displayName: String(manifest.display_name || entry),
+        version: String(manifest.version || '1.0.0'),
+        author: typeof manifest.author === 'string' ? manifest.author : undefined,
+        description: typeof manifest.description === 'string' ? manifest.description : undefined,
+        jsFile: jsClean,
+        cssFile: validCss,
+        enabled: Boolean(cfgMap[entry]?.enabled),
+        sizeBytes,
+      });
+    }
+    return out;
+  }
+
+  getManagedExtensionAssets(id: string): { info: ManagedExtensionInfo; js: string; css: string } | null {
+    const safeExtId = id.replace(/[^a-zA-Z0-9_\-\.]/g, '');
+    if (!safeExtId || safeExtId.includes('..')) return null;
+    const info = this.listManagedExtensions().find((item) => item.id === safeExtId);
+    if (!info) return null;
+    const dir = this.subPath('managed-extensions', safeExtId);
+    const js = fs.readFileSync(path.resolve(dir, info.jsFile), 'utf8');
+    const css = info.cssFile ? fs.readFileSync(path.resolve(dir, info.cssFile), 'utf8') : '';
+    return { info, js, css };
   }
 
   private listCollection<T>(folder: string): T[] {

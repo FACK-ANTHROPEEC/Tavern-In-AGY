@@ -111,10 +111,13 @@ function sanitizeAiTurnForPrompt(
 // Keep at most one recently-read archive's snapshots; large archives use the uncached path.
 const SNAPSHOT_CACHE_MAX_FILE_BYTES = 32 * 1024 * 1024;
 const SNAPSHOT_CACHE_TTL_MS = 10_000;
+const TURNS_LRU_CACHE_CAPACITY = 3;
 
 export class StoryLogStore {
   private readonly storiesDir: string;
+  private readonly turnsCache = new Map<string, { revision: string; turns: StoryTurn[] }>();
   private snapshotCache?: {
+    storyKey: string;
     revision: string;
     snapshots: Map<string, StoryTurn['statData']>;
     timer: ReturnType<typeof setTimeout>;
@@ -129,6 +132,14 @@ export class StoryLogStore {
 
   private filePath(storyKey: string): string {
     return path.join(this.storiesDir, `${safeKey(storyKey)}.jsonl`);
+  }
+
+  private invalidateStoryCache(storyKey: string): void {
+    this.turnsCache.delete(storyKey);
+    if (this.snapshotCache && this.snapshotCache.storyKey === storyKey) {
+      clearTimeout(this.snapshotCache.timer);
+      this.snapshotCache = undefined;
+    }
   }
 
   getFileRevision(storyKey: string): { revision: string; exists: boolean; size: number } | null {
@@ -207,21 +218,49 @@ export class StoryLogStore {
     const p = this.filePath(storyKey);
     if (!fs.existsSync(p)) {
       fs.writeFileSync(p, '', 'utf8');
+      this.invalidateStoryCache(storyKey);
     }
     return { slotId, storyKey };
   }
 
   deleteSlot(storyKey: string): void {
     const p = this.filePath(storyKey);
-    if (fs.existsSync(p)) {
-      fs.unlinkSync(p);
+    try {
+      if (fs.existsSync(p)) {
+        fs.unlinkSync(p);
+      }
+    } finally {
+      this.invalidateStoryCache(storyKey);
     }
   }
 
   readTurns(storyKey: string): StoryTurn[] {
+    const stamp = this.getFileRevision(storyKey);
+    if (!stamp || !stamp.exists) {
+      this.invalidateStoryCache(storyKey);
+      return [];
+    }
+
+    const cached = this.turnsCache.get(storyKey);
+    if (cached && cached.revision === stamp.revision) {
+      // Promote to MRU and return a shallow array copy so caller mutations do not pollute cache.
+      this.turnsCache.delete(storyKey);
+      this.turnsCache.set(storyKey, cached);
+      return cached.turns.slice();
+    }
+
+    this.turnsCache.delete(storyKey);
     const p = this.filePath(storyKey);
-    if (!fs.existsSync(p)) return [];
-    const lines = fs.readFileSync(p, 'utf8').split(/\r?\n/).filter(Boolean);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(p, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return [];
+      }
+      throw err;
+    }
+    const lines = raw.split(/\r?\n/).filter(Boolean);
     const turns: StoryTurn[] = [];
     for (const line of lines) {
       try {
@@ -230,7 +269,19 @@ export class StoryLogStore {
         // Skip corrupted line defensively
       }
     }
-    return turns;
+
+    // Only publish to LRU cache when the file did not change mid-read.
+    const afterStamp = this.getFileRevision(storyKey);
+    if (afterStamp?.exists && afterStamp.revision === stamp.revision) {
+      while (this.turnsCache.size >= TURNS_LRU_CACHE_CAPACITY) {
+        const oldestKey = this.turnsCache.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.turnsCache.delete(oldestKey);
+      }
+      this.turnsCache.set(storyKey, { revision: stamp.revision, turns });
+    }
+
+    return turns.slice();
   }
 
   readSnapshots(storyKey: string, turnIds: string[]): Map<string, StoryTurn['statData']> {
@@ -250,7 +301,7 @@ export class StoryLogStore {
       if (cacheable && this.getFileRevision(storyKey)?.revision === stamp.revision) {
         const timer = setTimeout(() => { this.snapshotCache = undefined; }, SNAPSHOT_CACHE_TTL_MS);
         timer.unref();
-        this.snapshotCache = { revision: stamp.revision, snapshots, timer };
+        this.snapshotCache = { storyKey, revision: stamp.revision, snapshots, timer };
       } else {
         return new Map(turnIds.map(id => [id, snapshots.get(id)]));
       }
@@ -285,7 +336,11 @@ export class StoryLogStore {
         }
       }
     }
-    fs.appendFileSync(p, prefix + JSON.stringify(turn) + '\n', 'utf8');
+    try {
+      fs.appendFileSync(p, prefix + JSON.stringify(turn) + '\n', 'utf8');
+    } finally {
+      this.invalidateStoryCache(storyKey);
+    }
     return turn;
   }
 
@@ -309,20 +364,28 @@ export class StoryLogStore {
     if (typeof latest?.turnId !== 'string' || latest.turnId !== expectedTurnId) return false;
     if (next !== undefined && (!isDeepStrictEqual(latest.statData, next) || !latest.statDataReplaced)) {
       const updated = Buffer.from(JSON.stringify({ ...latest, statData: next, statDataReplaced: true }));
-      this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+      try {
+        this.replaceLogFile(file, Buffer.concat([bytes.subarray(0, start), updated, bytes.subarray(end)]));
+      } finally {
+        this.invalidateStoryCache(storyKey);
+      }
     }
     return true;
   }
 
   editTurn(storyKey: string, turnId: string, narrative: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
       const { cleanedText, displayText } = splitMvuNarrative(narrative);
       const text = storyTurnText(displayText === undefined ? narrative : cleanedText, displayText);
-      target.narrative = text.narrative;
-      target.displayNarrative = text.displayNarrative;
+      const target: StoryTurn = {
+        ...turns[idx],
+        narrative: text.narrative,
+        displayNarrative: text.displayNarrative,
+      };
       if (text.memorySummary) target.memorySummary = text.memorySummary;
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -330,14 +393,16 @@ export class StoryLogStore {
 
   editTurnUserMessage(storyKey: string, turnId: string, userMessage: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
+      const target: StoryTurn = { ...turns[idx] };
       const cleaned = userMessage.trim();
       if (cleaned) {
         target.userMessage = cleaned;
       } else {
         delete target.userMessage;
       }
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -345,14 +410,16 @@ export class StoryLogStore {
 
   editTurnSummary(storyKey: string, turnId: string, memorySummary: string): StoryTurn[] {
     const turns = this.readTurns(storyKey);
-    const target = turns.find((t) => t.turnId === turnId);
-    if (target) {
+    const idx = turns.findIndex((t) => t.turnId === turnId);
+    if (idx !== -1) {
+      const target: StoryTurn = { ...turns[idx] };
       const cleaned = memorySummary.trim();
       if (cleaned) {
         target.memorySummary = cleaned;
       } else {
         delete target.memorySummary;
       }
+      turns[idx] = target;
       this.rewrite(storyKey, turns);
     }
     return turns;
@@ -595,7 +662,11 @@ export class StoryLogStore {
 
   private rewrite(storyKey: string, turns: StoryTurn[]): void {
     const body = turns.map((t) => JSON.stringify(t)).join('\n') + (turns.length ? '\n' : '');
-    this.replaceLogFile(this.filePath(storyKey), body);
+    try {
+      this.replaceLogFile(this.filePath(storyKey), body);
+    } finally {
+      this.invalidateStoryCache(storyKey);
+    }
   }
 
   private replaceLogFile(p: string, body: string | Buffer): void {

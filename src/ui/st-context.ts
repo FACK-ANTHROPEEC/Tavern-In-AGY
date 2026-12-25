@@ -98,36 +98,61 @@ export const ST_EVENT_TYPES = {
 type Listener = (...args: unknown[]) => unknown;
 
 export function createContextEventSource() {
-  const events = new Map<string, Map<Listener, boolean>>();
+  const events: Record<string, Listener[]> = {};
+  for (const ev of Object.values(ST_EVENT_TYPES)) {
+    events[ev] = [];
+  }
+  const onceMap = new Map<string, Set<Listener>>();
+
+  function clearOnce(event: string, listener: Listener) {
+    const set = onceMap.get(event);
+    if (!set) return;
+    set.delete(listener);
+    if (set.size === 0) onceMap.delete(event);
+  }
+
   function add(event: string, listener: Listener, once: boolean, position: 'append' | 'first' | 'last' = 'append') {
-    const existing = events.get(event) ?? new Map<Listener, boolean>();
-    if (position === 'first') {
-      existing.delete(listener);
-      const reordered = new Map<Listener, boolean>([[listener, once]]);
-      for (const [k, v] of existing) reordered.set(k, v);
-      events.set(event, reordered);
-    } else if (position === 'last') {
-      existing.delete(listener);
-      existing.set(listener, once);
-      events.set(event, existing);
+    if (typeof listener !== 'function') return { stop: () => {} };
+    if (once) {
+      let set = onceMap.get(event);
+      if (!set) {
+        set = new Set<Listener>();
+        onceMap.set(event, set);
+      }
+      set.add(listener);
     } else {
-      if (!existing.has(listener)) existing.set(listener, once);
-      events.set(event, existing);
+      clearOnce(event, listener);
+    }
+    const list = Array.isArray(events[event]) ? events[event] : (events[event] = []);
+    const idx = list.indexOf(listener);
+    if (position === 'first') {
+      if (idx >= 0) list.splice(idx, 1);
+      list.unshift(listener);
+    } else if (position === 'last') {
+      if (idx >= 0) list.splice(idx, 1);
+      list.push(listener);
+    } else if (idx < 0) {
+      list.push(listener);
     }
     return { stop: () => off(event, listener) };
   }
   function off(event: string, listener: Listener) {
-    events.get(event)?.delete(listener);
-    if (!events.get(event)?.size) events.delete(event);
+    clearOnce(event, listener);
+    const list = events[event];
+    if (!Array.isArray(list)) return;
+    const idx = list.indexOf(listener);
+    if (idx >= 0) list.splice(idx, 1);
   }
   async function emit(event: string, ...args: unknown[]) {
-    const listeners = [...(events.get(event) ?? [])];
-    await Promise.all(listeners.map(async ([listener, once]) => {
-      if (once) off(event, listener);
+    const list = Array.isArray(events[event]) ? [...events[event]] : [];
+    await Promise.all(list.map(async (listener) => {
+      if (typeof listener !== 'function') return;
+      if (onceMap.get(event)?.has(listener)) off(event, listener);
       return listener(...args);
     }));
   }
   return {
+    events,
     on: (event: string, listener: Listener) => add(event, listener, false, 'append'),
     once: (event: string, listener: Listener) => add(event, listener, true, 'append'),
     makeFirst: (event: string, listener: Listener) => add(event, listener, false, 'first'),

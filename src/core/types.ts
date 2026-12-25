@@ -86,6 +86,8 @@ export interface CharacterCard {
   embeddedLorebook?: Lorebook;
   regexScripts?: RegexScript[];
   tavernHelperScripts?: TavernHelperScript[];
+  /** Preserved character-scoped variables from extensions.tavern_helper.variables */
+  tavernHelperVariables?: Record<string, unknown>;
   customExtensions?: Record<string, unknown>;
   resourceOrigins?: string[];
   importedAt: string;
@@ -829,6 +831,34 @@ export interface TavernConfig {
   tableDatabase?: TableDatabaseConfig;
   /** Pre-generation QRF plot planner configuration (requires directorMode) */
   plotPlanner?: PlotPlannerConfig;
+  /** Native Veridis-Rewrite programmatic vocabulary purification configuration */
+  rewriteEngine?: RewriteEngineSettings;
+  /** Per-story chat-bound worldbook ID (`storyKey -> lorebookId`) for getChatWorldbookName / rebindChatWorldbook */
+  chatLorebookIdsByStoryKey?: Record<string, string>;
+  /** Persisted SillyTavern-compatible world info settings for getLorebookSettings / setLorebookSettings */
+  lorebookSettings?: Record<string, unknown>;
+  /** Enabled toggle map for managed native SillyTavern third-party extensions (e.g. st-yuzi-phone) */
+  managedExtensions?: Record<string, { enabled: boolean }>;
+}
+
+export interface RewriteEngineSettings {
+  enabled: boolean;
+  activePreset?: string;
+  applyOnCommit?: boolean;
+  applyOnDisplay?: boolean;
+  skipUserMessages?: boolean;
+}
+
+export interface ManagedExtensionInfo {
+  id: string;
+  displayName: string;
+  version: string;
+  author?: string;
+  description?: string;
+  jsFile: string;
+  cssFile?: string;
+  enabled: boolean;
+  sizeBytes: number;
 }
 
 export type CompanionBindMode = 'lan' | 'loopback';

@@ -161,6 +161,28 @@ export function mergeTavernHelperScripts(
   return merged;
 }
 
+export function extractTavernHelperVariables(
+  rawHelper: unknown,
+): Record<string, unknown> | undefined {
+  let rawVars: unknown;
+  if (Array.isArray(rawHelper)) {
+    const varsTuple = rawHelper.find(
+      (entry) => Array.isArray(entry) && entry[0] === 'variables' && entry[1] && typeof entry[1] === 'object' && !Array.isArray(entry[1]),
+    ) as [string, Record<string, unknown>] | undefined;
+    if (varsTuple) rawVars = varsTuple[1];
+  } else if (rawHelper && typeof rawHelper === 'object') {
+    const obj = rawHelper as Record<string, unknown>;
+    if (obj.variables && typeof obj.variables === 'object' && !Array.isArray(obj.variables)) {
+      rawVars = obj.variables;
+    }
+  }
+  if (!rawVars || typeof rawVars !== 'object' || Array.isArray(rawVars)) return undefined;
+  const entries = Object.entries(rawVars as Record<string, unknown>).filter(
+    ([k]) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype',
+  );
+  return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+}
+
 export function extractExtensionTavernHelperScripts(
   ext: Record<string, unknown> | undefined,
   origins?: Set<string>,
@@ -291,6 +313,9 @@ export function parseCharacterCardJson(
   }
 
   const tavernHelperScripts = extractExtensionTavernHelperScripts(ext, origins);
+  const tavernHelperVariables =
+    extractTavernHelperVariables(ext.tavern_helper) ??
+    extractTavernHelperVariables(ext.TavernHelper);
 
   // Preserve arbitrary non-standard extension payloads (e.g. dch_portraits, dch_maps) generically
   const customExtensions = Object.fromEntries(
@@ -336,6 +361,7 @@ export function parseCharacterCardJson(
     embeddedLorebook,
     regexScripts: regexScripts.length > 0 ? regexScripts : undefined,
     tavernHelperScripts: tavernHelperScripts.length > 0 ? tavernHelperScripts : undefined,
+    tavernHelperVariables,
     customExtensions: Object.keys(customExtensions).length > 0 ? customExtensions : undefined,
     resourceOrigins: origins.size > 0 ? Array.from(origins) : undefined,
     importedAt: new Date().toISOString(),
