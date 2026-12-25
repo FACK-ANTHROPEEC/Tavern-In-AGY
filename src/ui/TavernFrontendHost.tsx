@@ -34,6 +34,9 @@ export interface CardFrontendPayload {
   customExtensions: Record<string, unknown>;
   worldbooks?: SandboxWorldbookSnapshot[];
   worldbookNames?: string[];
+  globalWorldbookNames?: string[];
+  chatWorldbookName?: string | null;
+  lorebookSettings?: Record<string, unknown>;
   charWorldbookName?: string | null;
   charData?: SandboxCharData;
 }
@@ -232,6 +235,9 @@ export function TavernFrontendHost({
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,
       worldbookNames: frontend.worldbookNames,
+      globalWorldbookNames: frontend.globalWorldbookNames,
+      chatWorldbookName: frontend.chatWorldbookName,
+      lorebookSettings: frontend.lorebookSettings,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       presetNames,

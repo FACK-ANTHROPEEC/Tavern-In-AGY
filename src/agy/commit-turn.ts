@@ -3,6 +3,7 @@ import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
+import { applyRewriteText, compileRewritePlan } from '../core/rewrite-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
@@ -166,7 +167,21 @@ export async function commitStoryTurn(
     undefined;
   const turnSource = session.lastTurnSource ?? 'chat';
   const turnImTarget = session.lastTurnImTarget;
-  const text = storyTurnText(mvuRes.cleanedText, mvuRes.displayText);
+  let finalCleanedText = mvuRes.cleanedText;
+  let finalDisplayText = mvuRes.displayText;
+  if (config.rewriteEngine?.enabled && config.rewriteEngine.applyOnCommit !== false) {
+    const rewriteDoc = storage.getRewriteDocument();
+    if (rewriteDoc) {
+      const plan = compileRewritePlan(rewriteDoc, { presetName: config.rewriteEngine.activePreset });
+      if (plan.processors.length > 0) {
+        finalCleanedText = applyRewriteText(finalCleanedText, plan).text;
+        if (finalDisplayText !== undefined) {
+          finalDisplayText = applyRewriteText(finalDisplayText, plan).text;
+        }
+      }
+    }
+  }
+  const text = storyTurnText(finalCleanedText, finalDisplayText);
   const turn = storyLog.appendTurn(storyKey, {
     userMessage: resolvedUserMessage,
     userName,

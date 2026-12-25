@@ -53,6 +53,7 @@ interface MvuZodRuntimeHostProps {
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string, detail?: string) => void;
   onNotice?: (text: string) => void;
+  onRestartRequested?: () => void;
 }
 
 /**
@@ -88,6 +89,7 @@ export function MvuZodRuntimeHost({
   onSchemaCountChange,
   onScriptError,
   onNotice,
+  onRestartRequested,
 }: MvuZodRuntimeHostProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const iframeLoadedRef = useRef<boolean>(false);
@@ -164,6 +166,8 @@ export function MvuZodRuntimeHost({
       if (!msg || typeof msg !== 'object' || msg.widgetId !== widgetId) return;
       if (msg.type === 'tavern:alert' && typeof msg.text === 'string') {
         onNotice?.(msg.text);
+      } else if (msg.type === 'tavern:restartHelperRuntime') {
+        onRestartRequested?.();
       } else if (msg.type === 'tavern:apiProxy') {
         void replyToApiProxy(evt.source as Window, msg, onApiProxy);
       } else if (msg.type === 'tavern:helperControl') {
@@ -334,6 +338,9 @@ export function MvuZodRuntimeHost({
       customExtensions: frontend.customExtensions,
       worldbooks: frontend.worldbooks,
       worldbookNames: frontend.worldbookNames,
+      globalWorldbookNames: frontend.globalWorldbookNames,
+      chatWorldbookName: frontend.chatWorldbookName,
+      lorebookSettings: frontend.lorebookSettings,
       charWorldbookName: frontend.charWorldbookName,
       charData: frontend.charData,
       regexScripts,

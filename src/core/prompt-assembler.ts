@@ -221,10 +221,21 @@ export function assembleSessionStart(params: {
     lastMessage: trimmedCurrentUserInput || undefined,
   };
 
+  const scopedForEjs = {
+    chat: session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {},
+    character: {
+      ...(card.tavernHelperVariables ?? {}),
+      ...(session.scopedVariables?.characterByCardId?.[card.id] ?? {}),
+    },
+    preset: preset ? (session.scopedVariables?.presetById?.[preset.id] ?? {}) : {},
+    global: session.scopedVariables?.global ?? {},
+  };
+
   const ejsRender = (raw: string): string =>
     renderEjsTemplate(raw, {
       statData,
       vars: ctx.vars,
+      scopedVariables: scopedForEjs,
       card,
       lorebooks: allBooks,
       userName,
@@ -525,10 +536,23 @@ export function assemblePreInvocation(params: {
     original: card.postHistoryInstructions,
   };
 
+  const activeSlotPre = config.activeChatSlots?.[card.id] || 'default';
+  const storyKeyPre = resolveStoryKey(card.id, activeSlotPre);
+  const scopedForEjsPre = {
+    chat: session.scopedVariables?.chatByStoryKey?.[storyKeyPre] ?? {},
+    character: {
+      ...(card.tavernHelperVariables ?? {}),
+      ...(session.scopedVariables?.characterByCardId?.[card.id] ?? {}),
+    },
+    preset: preset ? (session.scopedVariables?.presetById?.[preset.id] ?? {}) : {},
+    global: session.scopedVariables?.global ?? {},
+  };
+
   const ejsRender = (raw: string): string =>
     renderEjsTemplate(raw, {
       statData,
       vars: ctx.vars,
+      scopedVariables: scopedForEjsPre,
       card,
       lorebooks: allBooks,
       userName,

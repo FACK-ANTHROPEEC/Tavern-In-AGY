@@ -123,6 +123,10 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     'registerMacroLike', 'unregisterMacroLike',
     'getWorldbook', 'replaceWorldbook', 'updateWorldbookWith', 'createWorldbookEntries', 'deleteWorldbookEntries',
     'createWorldbook', 'deleteWorldbook', 'rebindCharWorldbooks', 'createLorebook', 'deleteLorebook', 'setCurrentCharLorebooks',
+    'getGlobalWorldbookNames', 'rebindGlobalWorldbooks', 'getChatWorldbookName', 'rebindChatWorldbook', 'getOrCreateChatWorldbook',
+    'setLorebookSettings', 'stopGenerationById', 'stopAllGeneration', 'saveChat', 'saveChatConditional',
+    'executeSlashCommandsWithOptions', 'getScriptId', 'getScriptName', 'getScriptInfo', 'replaceScriptInfo',
+    'getButtonEvent', 'getScriptButtons', 'replaceScriptButtons', 'appendInexistentScriptButtons', 'getIframeName',
     'isCharacterTavernRegexesEnabled', 'getTavernRegexes', 'replaceTavernRegexes', 'updateTavernRegexesWith',
     'getPresetNames', 'getLoadedPresetName', 'getPreset', 'replacePreset', 'updatePresetWith',
     'createPreset', 'createOrReplacePreset', 'loadPreset', 'deletePreset', 'renamePreset',
@@ -304,6 +308,13 @@ export type SandboxHelperControlOp =
   | 'worldbookCreate'
   | 'worldbookDelete'
   | 'worldbookRebind'
+  | 'worldbookGlobalRebind'
+  | 'worldbookChatGet'
+  | 'worldbookChatRebind'
+  | 'worldbookChatGetOrCreate'
+  | 'lorebookSettingsSet'
+  | 'switchCharacter'
+  | 'saveChat'
   | 'presetGet'
   | 'presetReplace'
   | 'presetLoad'
@@ -390,6 +401,12 @@ export interface SandboxShimOptions {
   worldbooks?: SandboxWorldbookSnapshot[];
   /** Lightweight list of active worldbook names for on-demand async getWorldbook() */
   worldbookNames?: string[];
+  /** Active global external worldbook names for getGlobalWorldbookNames() */
+  globalWorldbookNames?: string[];
+  /** Active chat-bound worldbook name for getChatWorldbookName() */
+  chatWorldbookName?: string | null;
+  /** Persisted SillyTavern-compatible lorebook settings for getLorebookSettings() */
+  lorebookSettings?: Record<string, unknown>;
   /** Name of the active character's primary (embedded) worldbook, if any */
   charWorldbookName?: string | null;
   /** Active character metadata for getCharData() */
@@ -1004,6 +1021,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         : (opts.worldbooks ?? []).map((b) => b.name),
   )};
   let CHAR_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.charWorldbookName ?? null)};
+  let GLOBAL_WORLDBOOK_NAMES = ${safeJsonForInlineScript(Array.isArray(opts.globalWorldbookNames) ? opts.globalWorldbookNames : [])};
+  let CHAT_WORLDBOOK_NAME = ${safeJsonForInlineScript(opts.chatWorldbookName ?? null)};
+  let LOREBOOK_SETTINGS = ${safeJsonForInlineScript(opts.lorebookSettings ?? {})};
+  const ACTIVE_GENERATIONS = new Map();
   let PRESET_NAMES = ${safeJsonForInlineScript(Array.isArray(opts.presetNames) ? opts.presetNames : [])};
   let ACTIVE_PRESET_NAME = ${safeJsonForInlineScript(opts.activePresetName ?? '')};
   const CHAR_DATA = ${safeJsonForInlineScript(opts.charData ?? { name: opts.charName || 'Character' })};
@@ -1039,7 +1060,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   if (typeof window.fetch === 'function') {
     const requestPrefix = Math.random().toString(36).slice(2);
     let sequence = 0;
-    window.fetch = (${createChatApiFetch.toString()})(window.fetch.bind(window), function(mode, payload, signal){
+    const rawFetch = window.fetch.bind(window);
+    const parentRoutedFetch = function(input, init){
+      try {
+        const rawUrl = (typeof input === 'object' && input && 'url' in input) ? input.url : String(input);
+        const pathOnly = rawUrl.startsWith('/') ? rawUrl.split(/[?#]/, 1)[0] : (new URL(rawUrl, document.baseURI)).pathname;
+        if (
+          pathOnly.startsWith('/api/') &&
+          !pathOnly.startsWith('/api/backends/chat-completions/') &&
+          window.parent &&
+          window.parent !== window &&
+          typeof window.parent.fetch === 'function'
+        ) {
+          return window.parent.fetch(input, init);
+        }
+      } catch {}
+      return rawFetch(input, init);
+    };
+    window.fetch = (${createChatApiFetch.toString()})(parentRoutedFetch, function(mode, payload, signal){
       return new Promise(function(resolve, reject){
         const requestId = requestPrefix + '-' + (++sequence);
         function finish(){
@@ -2357,6 +2395,67 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         continue;
       }
+      const presetCmdMatch = part.match(/^\\/preset(?:\\s+([\\s\\S]+))?$/i);
+      if (presetCmdMatch) {
+        const targetPreset = (presetCmdMatch[1] || '').trim();
+        if (!targetPreset) {
+          lastResult = getLoadedPresetName();
+        } else {
+          const ok = await loadPreset(targetPreset).catch(() => false);
+          lastResult = ok ? targetPreset : '';
+        }
+        continue;
+      }
+      if (/^\\/char\\b/i.test(part)) {
+        lastResult = CHAR;
+        continue;
+      }
+      const goCmdMatch = part.match(/^\\/go\\s+([\\s\\S]+)$/i);
+      if (goCmdMatch) {
+        const targetChar = substitudeMacros(goCmdMatch[1].trim());
+        const res = await requestHelperControl('switchCharacter', { name: targetChar }).catch(() => ({ ok: false }));
+        lastResult = res && res.ok ? targetChar : '';
+        continue;
+      }
+      const inputCmdMatch = part.match(/^\\/input(?:\\s+([\\s\\S]+))?$/i);
+      if (inputCmdMatch) {
+        const promptLabel = substitudeMacros((inputCmdMatch[1] || '').trim());
+        let entered = '';
+        try {
+          if (typeof window.prompt === 'function') entered = window.prompt(promptLabel) || '';
+        } catch {}
+        lastResult = entered;
+        continue;
+      }
+      const injectCmdMatch = part.match(/^\\/inject\\s+([\\s\\S]+)$/i);
+      if (injectCmdMatch) {
+        const parsed = parseSlashArgs(substitudeMacros(injectCmdMatch[1] || ''));
+        const content = (parsed.positional || (seg.piped ? lastResult : '')).trim();
+        if (content) {
+          const id = parsed.named.id || ('slash-inject-' + Date.now());
+          const depth = parsed.named.depth !== undefined ? Number(parsed.named.depth) : 4;
+          const pos = parsed.named.position === 'before' ? 'before_char' : parsed.named.position === 'after' ? 'after_char' : 'in_chat';
+          injectPrompts([{ id, content, position: pos, depth: Number.isFinite(depth) ? depth : 4, role: parsed.named.role || 'system' }]);
+        }
+        lastResult = content;
+        continue;
+      }
+      const hideCmdMatch = part.match(/^\\/(hide|unhide)(?:\\s+([\\s\\S]*))?$/i);
+      if (hideCmdMatch) {
+        const isHide = hideCmdMatch[1].toLowerCase() === 'hide';
+        const targetId = Number((hideCmdMatch[2] || '').trim());
+        if (Number.isInteger(targetId)) {
+          const hit = CHAT.find(function(m){ return m.message_id === targetId; });
+          if (hit) hit.is_hidden = isHide;
+        }
+        lastResult = '';
+        continue;
+      }
+      if (/^\\/reload-page\\b/i.test(part)) {
+        try { window.parent.postMessage({ widgetId: WID, type: 'tavern:restartHelperRuntime' }, '*'); } catch {}
+        lastResult = '';
+        continue;
+      }
       const setInputMatch = part.match(/^\\/setinput\\s+([\\s\\S]+)$/i);
       if (setInputMatch) STAGED_INPUT = substitudeMacros(setInputMatch[1].trim());
       if (/^\\/(?:send|sendas)\\b/i.test(part)) {
@@ -2598,6 +2697,33 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if ('primary' in data) CHAR_WORLDBOOK_NAME = data.primary || null;
     if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
   }
+  function getGlobalWorldbookNames(){
+    return GLOBAL_WORLDBOOK_NAMES.slice();
+  }
+  async function rebindGlobalWorldbooks(names){
+    const list = Array.isArray(names) ? names.map(String) : [];
+    const data = await requestHelperControl('worldbookGlobalRebind', { names: list });
+    if (Array.isArray(data.globalWorldbookNames)) GLOBAL_WORLDBOOK_NAMES = data.globalWorldbookNames.slice();
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    return GLOBAL_WORLDBOOK_NAMES.slice();
+  }
+  function getChatWorldbookName(){
+    return CHAT_WORLDBOOK_NAME || null;
+  }
+  async function rebindChatWorldbook(name){
+    const target = name == null ? null : String(name).trim();
+    const data = await requestHelperControl('worldbookChatRebind', { name: target });
+    if ('chatWorldbookName' in data) CHAT_WORLDBOOK_NAME = data.chatWorldbookName || null;
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    return CHAT_WORLDBOOK_NAME;
+  }
+  async function getOrCreateChatWorldbook(name){
+    const target = typeof name === 'string' && name.trim() ? name.trim() : undefined;
+    const data = await requestHelperControl('worldbookChatGetOrCreate', { name: target });
+    if ('chatWorldbookName' in data) CHAT_WORLDBOOK_NAME = data.chatWorldbookName || null;
+    if (Array.isArray(data.worldbookNames)) WORLDBOOK_NAMES = data.worldbookNames.slice();
+    return CHAT_WORLDBOOK_NAME || '';
+  }
   function setCurrentCharLorebooks(books){
     return rebindCharWorldbooks('current', books);
   }
@@ -2748,8 +2874,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
   }
   function getLorebookSettings(){
-    return {
-      selected_global_lorebooks: WORLDBOOK_NAMES.slice(),
+    return Object.assign({
+      selected_global_lorebooks: GLOBAL_WORLDBOOK_NAMES.length > 0 ? GLOBAL_WORLDBOOK_NAMES.slice() : WORLDBOOK_NAMES.slice(),
       scan_depth: 4,
       context_percentage: 25,
       budget_cap: 0,
@@ -2763,7 +2889,58 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       match_whole_words: false,
       use_group_scoring: false,
       overflow_alert: false,
-    };
+    }, LOREBOOK_SETTINGS || {});
+  }
+  async function setLorebookSettings(patch){
+    const nextPatch = (patch && typeof patch === 'object' && !Array.isArray(patch)) ? patch : {};
+    if (Array.isArray(nextPatch.selected_global_lorebooks)) {
+      await rebindGlobalWorldbooks(nextPatch.selected_global_lorebooks).catch(() => {});
+    }
+    LOREBOOK_SETTINGS = Object.assign({}, LOREBOOK_SETTINGS || {}, nextPatch);
+    await requestHelperControl('lorebookSettingsSet', { settings: nextPatch }).catch(() => {});
+    return getLorebookSettings();
+  }
+  function stopGenerationById(id){
+    const key = String(id || '').trim();
+    if (!key) return false;
+    const ctrl = ACTIVE_GENERATIONS.get(key);
+    if (ctrl) {
+      try { ctrl.abort(new DOMException('Generation stopped by script', 'AbortError')); } catch {}
+      ACTIVE_GENERATIONS.delete(key);
+      return true;
+    }
+    return false;
+  }
+  function stopAllGeneration(){
+    let count = 0;
+    for (const [key, ctrl] of ACTIVE_GENERATIONS.entries()) {
+      try { ctrl.abort(new DOMException('All generations stopped by script', 'AbortError')); } catch {}
+      ACTIVE_GENERATIONS.delete(key);
+      count += 1;
+    }
+    return count > 0;
+  }
+  async function saveChat(){
+    await requestHelperControl('saveChat', {}).catch(() => {});
+    return true;
+  }
+  function saveChatConditional(){
+    return saveChat();
+  }
+  async function deleteLastMessage(){
+    const lastId = getLastMessageId();
+    if (typeof lastId === 'number' && lastId > 0) {
+      await deleteChatMessages([lastId]);
+      return true;
+    }
+    return false;
+  }
+  async function executeSlashCommandsWithOptions(cmd){
+    const pipe = await triggerSlash(cmd);
+    return { pipe: pipe == null ? '' : String(pipe), isAborted: false };
+  }
+  async function updateExtension(){
+    return { ok: false, supported: false, isUpToDate: true, message: 'TavernInAGY 中不支持从脚本自动更新原生 ST 扩展' };
   }
   function getTavernHelperVersion(){
     return '4.12.2';
@@ -3050,6 +3227,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     try { await emitPairAndWait(iframe_events.GENERATION_STARTED, null, generationId); } catch(e){}
     let text = '';
     let failure = '';
+    const abortCtrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    if (abortCtrl) ACTIVE_GENERATIONS.set(generationId, abortCtrl);
     try {
       const payload = { messages: messages, model: api.model || '', stream: false, custom_url: api.custom_url };
       if (api.proxy_password) payload.proxy_password = api.proxy_password;
@@ -3057,6 +3236,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        ...(abortCtrl ? { signal: abortCtrl.signal } : {}),
       });
       let body = null;
       try { body = await response.json(); } catch(e){ body = null; }
@@ -3070,6 +3250,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       }
     } catch(e){
       failure = String(e && e.message ? e.message : e);
+    } finally {
+      ACTIVE_GENERATIONS.delete(generationId);
     }
     if (request.should_stream) {
       try { await emitPairAndWait(iframe_events.STREAM_TOKEN_RECEIVED_FULLY, null, text, generationId); } catch(e){}
@@ -3128,6 +3310,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     registerMacroLike,
     unregisterMacroLike,
     getLorebookSettings,
+    setLorebookSettings,
+    getGlobalWorldbookNames,
+    rebindGlobalWorldbooks,
+    getChatWorldbookName,
+    rebindChatWorldbook,
+    getOrCreateChatWorldbook,
+    stopGenerationById,
+    stopAllGeneration,
+    saveChat,
+    saveChatConditional,
+    executeSlashCommandsWithOptions,
+    updateExtension,
     getTavernHelperVersion,
     getTavernVersion,
     getWorldbook,
@@ -3160,6 +3354,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     createLorebookEntries: createWorldbookEntries,
     deleteLorebookEntries: deleteWorldbookEntries,
     registerVariableSchema: registerVariableSchemaUiOnly,
+    registerMvuSchema: registerVariableSchemaUiOnly,
     getScriptId,
     getScriptName,
     getScriptInfo,
@@ -3211,6 +3406,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         eventSource, eventTypes, getRequestHeaders,
         extensionSettings: SillyTavern.extensionSettings,
         saveSettingsDebounced: SillyTavern.saveSettingsDebounced,
+        saveChat,
+        saveChatConditional,
+        deleteLastMessage,
+        executeSlashCommandsWithOptions,
         characters: [getCharData()],
         chat: contextChat(),
         chatMetadata: buildChatMetadataSnapshot(),
@@ -4203,6 +4402,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.registerMacroLike = registerMacroLike;
   window.unregisterMacroLike = unregisterMacroLike;
   window.getLorebookSettings = getLorebookSettings;
+  window.setLorebookSettings = setLorebookSettings;
+  window.getGlobalWorldbookNames = getGlobalWorldbookNames;
+  window.rebindGlobalWorldbooks = rebindGlobalWorldbooks;
+  window.getChatWorldbookName = getChatWorldbookName;
+  window.rebindChatWorldbook = rebindChatWorldbook;
+  window.getOrCreateChatWorldbook = getOrCreateChatWorldbook;
+  window.stopGenerationById = stopGenerationById;
+  window.stopAllGeneration = stopAllGeneration;
+  window.saveChat = saveChat;
+  window.saveChatConditional = saveChatConditional;
+  window.executeSlashCommandsWithOptions = executeSlashCommandsWithOptions;
+  window.extension_settings = SillyTavern.extensionSettings;
+  window.event_types = eventTypes;
+  if (!window.AutoCardUpdaterAPI && window.parent && window.parent !== window) {
+    try {
+      if (window.parent.AutoCardUpdaterAPI) window.AutoCardUpdaterAPI = window.parent.AutoCardUpdaterAPI;
+    } catch {}
+  }
   window.getTavernHelperVersion = getTavernHelperVersion;
   window.getTavernVersion = getTavernVersion;
   window.getWorldbook = getWorldbook;

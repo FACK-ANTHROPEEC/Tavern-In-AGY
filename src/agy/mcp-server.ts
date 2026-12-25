@@ -1,127 +1,372 @@
-import { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard } from '../core/card-library.js';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { clearPlotHandoff, clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { createHash } from 'node:crypto';
+import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { z } from 'zod';
-import {
-  buildAnalyzerStatusSnapshot,
-  clearPendingAnalyzerQueue,
-  commitSubagentAnalysisResult,
-  evaluatePostCommitBackgroundWork,
-  fetchAnalyzerExternalModels,
-  getBackgroundDispatchBudget,
-  popAndBuildNextSubagentJob,
-  rollbackAnalyzerOutput,
-  runManualAnalyzerTasks,
-  syncAnalyzerOnHistoryMutation,
-} from './analyzer-runner.js';
-import {
-  applyCustomTemplateToTableDb,
-  exportActiveTableDbTemplateJson,
-  getTableDatabaseStatusSnapshot,
-  loadActiveTableDbLorebook,
-  mutateStoryTableDbRow,
-  runExternalApiPlotPlan,
-  runManualTableDbUpdate,
-  syncTableDbAfterRollback,
-} from './table-db-runner.js';
-import { createEmptyChatAnalysisLorebook } from '../core/analyzer-engine.js';
-import { commitStoryTurn } from './commit-turn.js';
-import { CompanionWebManager } from './companion-web.js';
-import { proxyChatApi } from './external-api-client.js';
-import {
-  buildSanitizedImBridgeStatus,
-  dispatchImTurnOutput,
-  ImRelayManager,
-  popNextReadyInboundMessage,
-  sendImTestMessage,
-} from './im-dispatcher.js';
 import { isDirectMain } from './is-direct-main.js';
-import { buildTurnDelta, markTurnDeltaDelivered } from './turn-delta.js';
-import { enqueueStoryWork } from './background-api-utils.js';
-import { emitImProcessStage, syncImProgressFromTranscript } from './im-progress.js';
-import {
-  appendDirectorReceipt,
-  ensureDirectorState,
-  shiftDirectorStateOnRollback,
-} from '../core/story-director.js';
-import { splitIntoInjectChunks } from '../core/prompt-assembler.js';
-import { clearAllLeases, computeServedFloorsHash } from '../core/writer-lease.js';
-import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
-import { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng } from '../core/card-parser.js';
-import { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas } from '../core/user-personas.js';
-import { parsePresetJson } from '../core/preset-parser.js';
-import { isRegexSection, parseRegexImportJson } from '../core/regex-parser.js';
-import {
-  convertTavernRegexList,
-  fromTavernPreset,
-  parseHelperScriptImportJson,
-  toTavernPreset,
-  toTavernRegex,
-} from '../core/tavern-helper-compat.js';
-import { withHelperScriptIds } from '../core/helper-scripts.js';
-import { readableMvuData } from '../core/mvu-data.js';
-import {
-  applyNativeWorldInfo,
-  applyNativeWorldInfoEntry,
-  nativeWorldInfo,
-  nativeWorldInfoEntry,
-  worldInfoEntryKey,
-  worldInfoRevision,
-} from '../core/world-info.js';
-import { parseLorebookJson, scanLorebooks } from '../core/lorebook-engine.js';
-import { parseSillyTavernChatJsonl } from '../core/st-chat-importer.js';
-import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
-import {
-  applyMvuUpdates,
-  computeMvuBlockSignature,
-  extractInitVarFromLorebooks,
-  extractInitVarFromText,
-  mergeInitVarDefaults,
-} from '../core/mvu-engine.js';
-import { closeDanglingCotTags, resolveRegexScripts } from '../core/regex-engine.js';
-import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine.js';
-import {
-  BUILTIN_SENSITIVE_WORDS,
-  filterSensitiveWordsToBopomofo,
-  resolveSensitiveWordFilterConfig,
-} from '../core/bopomofo-filter.js';
-import {
-  buildPromptPaddingBlock,
-  resolvePromptPaddingConfig,
-} from '../core/prompt-padding.js';
-import {
-  createDefaultState,
-  resolveCompanionWebConfig,
-  resolveDirectorSubagentTypes,
-  resolveDirectorWriterModel,
-  resolveImBridgeConfig,
-  resolvePeriodicAnalyzerConfig,
-  resolvePlotPlannerConfig,
-  resolveTableDatabaseConfig,
-  type CharacterCard,
-  type ImBridgeConfig,
-  type Lorebook,
-  type LorebookEntry,
-  type MvuCommand,
-  type Preset,
-  type RegexScript,
-  type ScopedVariablesSnapshot,
-  type SessionRuntime,
-  type TavernConfig,
-  type TavernHelperScript,
+import type { z as ZodNS } from 'zod';
+import type * as AnalyzerRunnerModule from './analyzer-runner.js';
+import type * as TableDbRunnerModule from './table-db-runner.js';
+import type * as CommitTurnModule from './commit-turn.js';
+import type * as CompanionWebModule from './companion-web.js';
+import type * as ImDispatcherModule from './im-dispatcher.js';
+import type * as TurnDeltaModule from './turn-delta.js';
+import type * as ImProgressModule from './im-progress.js';
+import type * as PromptAssemblerModule from '../core/prompt-assembler.js';
+import type * as BopomofoFilterModule from '../core/bopomofo-filter.js';
+import type { TavernStorage as TavernStorageType } from '../core/storage.js';
+import type { RewriteDocument } from '../core/rewrite-engine.js';
+import type {
+  CharacterCard,
+  ImBridgeConfig,
+  Lorebook,
+  LorebookEntry,
+  MvuCommand,
+  Preset,
+  RegexScript,
+  ScopedVariablesSnapshot,
+  SessionRuntime,
+  TavernConfig,
+  TavernHelperScript,
 } from '../core/types.js';
 
-export { validateExternalProxyTargetUrl } from './external-api-client.js';
+export const RUNTIME_VERSION = '0.13.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
+
+let activeCrashLogDir =
+  process.env.TAVERN_DATA_DIR ||
+  process.env.PLUGIN_DATA ||
+  path.join(os.homedir(), '.gemini', 'antigravity', 'plugin_data', 'tavern-in-agy');
+
+function isIgnorablePipeError(reason: unknown): boolean {
+  if (!reason || typeof reason !== 'object') return false;
+  const err = reason as { code?: unknown; message?: unknown };
+  const code = typeof err.code === 'string' ? err.code : '';
+  if (code === 'EPIPE' || code === 'EOF' || code === 'ERR_STREAM_DESTROYED' || code === 'ECONNRESET') {
+    return true;
+  }
+  const msg = typeof err.message === 'string' ? err.message : '';
+  return /\b(?:EPIPE|EOF|ERR_STREAM_DESTROYED|pipe has been ended)\b/i.test(msg);
+}
+
+function recordDaemonCrashShield(kind: string, reason: unknown): void {
+  if (isIgnorablePipeError(reason)) return;
+  const ts = new Date().toISOString();
+  const detail =
+    reason instanceof Error
+      ? (reason.stack || `${reason.name}: ${reason.message}`)
+      : typeof reason === 'string'
+        ? reason
+        : (() => {
+            try {
+              return JSON.stringify(reason);
+            } catch {
+              return String(reason);
+            }
+          })();
+  const summary = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(detail).slice(0, 240);
+  try {
+    fs.mkdirSync(activeCrashLogDir, { recursive: true });
+    fs.appendFileSync(path.join(activeCrashLogDir, 'mcp-crash.log'), `[${ts}] [${kind}] ${detail}\n`, 'utf8');
+  } catch {
+    // never throw from crash log writer
+  }
+  try {
+    console.error(`[TavernInAGY] [${kind}] ${summary}`);
+  } catch {
+    // ignore stderr write failures
+  }
+}
+
+function installDaemonProcessGuards(): void {
+  process.stdout?.on?.('error', (err) => {
+    recordDaemonCrashShield('stdout.error', err);
+  });
+  process.stdin?.on?.('error', (err) => {
+    recordDaemonCrashShield('stdin.error', err);
+  });
+  process.on('uncaughtException', (err) => {
+    recordDaemonCrashShield('uncaughtException', err);
+  });
+  process.on('unhandledRejection', (reason) => {
+    recordDaemonCrashShield('unhandledRejection', reason);
+  });
+}
+
+const SUPPORTED_MCP_PROTOCOL_VERSIONS = [
+  '2025-11-25',
+  '2025-06-18',
+  '2025-03-26',
+  '2024-11-05',
+  '2024-10-07',
+];
+const LATEST_MCP_PROTOCOL_VERSION = '2025-11-25';
+
+interface EarlyStdioBridge {
+  stdin: PassThrough;
+  stdout: PassThrough;
+  markHandedOff: () => void;
+  waitForFirstTurnOrTimeout: (ms: number) => Promise<void>;
+}
+
+function createEarlyStdioBridge(): EarlyStdioBridge {
+  const proxyStdin = new PassThrough();
+  const proxyStdout = new PassThrough();
+  let handedOff = false;
+  let earlyScanBuf: Buffer = Buffer.alloc(0);
+  let earlyInitId: string | number | null = null;
+  let suppressedSdkDuplicateInit = false;
+  let stdoutFilterBuf = '';
+  let releaseGate: (() => void) | null = null;
+  const firstFrameGate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+
+  proxyStdout.on('data', (chunk: Buffer | string) => {
+    const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+    if (earlyInitId === null || (suppressedSdkDuplicateInit && stdoutFilterBuf.length === 0)) {
+      process.stdout.write(text);
+      return;
+    }
+    stdoutFilterBuf += text;
+    let nl = stdoutFilterBuf.indexOf('\n');
+    while (nl !== -1) {
+      const line = stdoutFilterBuf.slice(0, nl);
+      stdoutFilterBuf = stdoutFilterBuf.slice(nl + 1);
+      let suppress = false;
+      if (!suppressedSdkDuplicateInit) {
+        const trimmed = line.endsWith('\r') ? line.slice(0, -1) : line;
+        if (trimmed.length > 0) {
+          try {
+            const parsed = JSON.parse(trimmed) as {
+              id?: unknown;
+              result?: { serverInfo?: { name?: unknown }; protocolVersion?: unknown };
+            };
+            if (
+              parsed &&
+              parsed.id === earlyInitId &&
+              parsed.result &&
+              typeof parsed.result === 'object' &&
+              parsed.result.serverInfo?.name === 'tavern-in-agy' &&
+              typeof parsed.result.protocolVersion === 'string'
+            ) {
+              suppressedSdkDuplicateInit = true;
+              suppress = true;
+            }
+          } catch {
+            // forward non-JSON or malformed frame unchanged
+          }
+        }
+      }
+      if (!suppress) {
+        process.stdout.write(line + '\n');
+      }
+      nl = stdoutFilterBuf.indexOf('\n');
+    }
+  });
+
+  process.stdin.on('data', (chunk: Buffer | string) => {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk, 'utf8');
+    // Always preserve exact raw byte stream in FIFO order for StdioServerTransport
+    proxyStdin.write(buf);
+
+    if (handedOff || earlyInitId !== null) {
+      return;
+    }
+    earlyScanBuf = earlyScanBuf.length === 0 ? buf : Buffer.concat([earlyScanBuf, buf]);
+    let nl = earlyScanBuf.indexOf(0x0a);
+    while (nl !== -1) {
+      const rawLine = earlyScanBuf.subarray(0, nl);
+      earlyScanBuf = earlyScanBuf.subarray(nl + 1);
+      const lineStr = rawLine.toString('utf8').replace(/\r$/, '');
+      if (lineStr.length > 0) {
+        try {
+          const msg = JSON.parse(lineStr) as {
+            jsonrpc?: unknown;
+            id?: unknown;
+            method?: unknown;
+            params?: { protocolVersion?: unknown } | null;
+          };
+          if (
+            msg &&
+            typeof msg === 'object' &&
+            msg.jsonrpc === '2.0' &&
+            msg.method === 'initialize' &&
+            (typeof msg.id === 'string' || typeof msg.id === 'number') &&
+            msg.params &&
+            typeof msg.params === 'object' &&
+            !Array.isArray(msg.params)
+          ) {
+            earlyInitId = msg.id;
+            earlyScanBuf = Buffer.alloc(0);
+            const reqVer = typeof msg.params.protocolVersion === 'string' ? msg.params.protocolVersion : '';
+            const protocolVersion = SUPPORTED_MCP_PROTOCOL_VERSIONS.includes(reqVer)
+              ? reqVer
+              : LATEST_MCP_PROTOCOL_VERSION;
+            const fastReply =
+              JSON.stringify({
+                result: {
+                  protocolVersion,
+                  capabilities: {
+                    resources: { listChanged: true },
+                    tools: { listChanged: true },
+                  },
+                  serverInfo: {
+                    name: 'tavern-in-agy',
+                    version: RUNTIME_VERSION,
+                  },
+                },
+                jsonrpc: '2.0',
+                id: msg.id,
+              }) + '\n';
+            process.stdout.write(fastReply);
+            releaseGate?.();
+            releaseGate = null;
+            return;
+          }
+        } catch {
+          // defer malformed frame handling to SDK
+        }
+      }
+      nl = earlyScanBuf.indexOf(0x0a);
+    }
+  });
+
+  process.stdin.once('end', () => {
+    proxyStdin.end();
+  });
+
+  return {
+    stdin: proxyStdin,
+    stdout: proxyStdout,
+    markHandedOff: () => {
+      handedOff = true;
+      earlyScanBuf = Buffer.alloc(0);
+      releaseGate?.();
+      releaseGate = null;
+    },
+    waitForFirstTurnOrTimeout: (ms: number) =>
+      new Promise<void>((resolve) => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        const timer = setTimeout(done, ms);
+        timer.unref?.();
+        void firstFrameGate.then(done);
+      }),
+  };
+}
+
+const runningAsDirectMain = isDirectMain(import.meta.url);
+let earlyStdioBridge: EarlyStdioBridge | null = null;
+if (runningAsDirectMain) {
+  installDaemonProcessGuards();
+  earlyStdioBridge = createEarlyStdioBridge();
+  // Yield to libuv I/O poll once before synchronous ESM chunk linking so an already-queued
+  // stdio `initialize` frame is answered in < 80 ms instead of waiting behind V8 module compile.
+  await earlyStdioBridge.waitForFirstTurnOrTimeout(180);
+}
+
+const [
+  { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard },
+  { clearPlotHandoff, clearTurnHandoff },
+  { McpServer },
+  { StdioServerTransport },
+  { z },
+  { createEmptyChatAnalysisLorebook },
+  { proxyChatApi, validateExternalProxyTargetUrl },
+  { enqueueStoryWork },
+  { appendDirectorReceipt, ensureDirectorState, shiftDirectorStateOnRollback },
+  { clearAllLeases, computeServedFloorsHash },
+  { publishRuntimeDataDirPointer, TavernStorage },
+  { addCardMediaOrigins, extractOriginsFromText, parseCharacterCardJson, parseCharacterCardPng },
+  { changeUserPersona, personaRevision, readTurnPersona, readUserPersonas },
+  { parsePresetJson },
+  { isRegexSection, parseRegexImportJson },
+  { convertTavernRegexList, fromTavernPreset, parseHelperScriptImportJson, toTavernPreset, toTavernRegex },
+  { withHelperScriptIds },
+  { readableMvuData },
+  worldInfoMod,
+  { parseLorebookJson, scanLorebooks },
+  { parseSillyTavernChatJsonl },
+  { StoryLogStore, resolveStoryKey, storyTurnText },
+  { applyMvuUpdates, computeMvuBlockSignature, extractInitVarFromLorebooks, extractInitVarFromText, mergeInitVarDefaults },
+  { closeDanglingCotTags, resolveRegexScripts },
+  { applyRewriteText, compileRewritePlan, normalizeRewriteDocument, summarizeRewriteDocument },
+  { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors },
+  {
+    isChunkedRequestEnvelope,
+    MCP_REQUEST_CHUNK_ACTION,
+    MCP_RESPONSE_CHUNK_ACTION,
+    McpRequestReassembler,
+    McpResponseChunker,
+    sliceBootstrapStoryTurns,
+  },
+  { buildPromptPaddingBlock, resolvePromptPaddingConfig },
+  {
+    createDefaultState,
+    resolveCompanionWebConfig,
+    resolveDirectorSubagentTypes,
+    resolveDirectorWriterModel,
+    resolveImBridgeConfig,
+    resolvePeriodicAnalyzerConfig,
+    resolvePlotPlannerConfig,
+    resolveTableDatabaseConfig,
+  },
+] = await Promise.all([
+  import('../core/card-library.js'),
+  import('../core/story-turn-handoff.js'),
+  import('@modelcontextprotocol/sdk/server/mcp.js'),
+  import('@modelcontextprotocol/sdk/server/stdio.js'),
+  import('zod'),
+  import('../core/analyzer-engine.js'),
+  import('./external-api-client.js'),
+  import('./background-api-utils.js'),
+  import('../core/story-director.js'),
+  import('../core/writer-lease.js'),
+  import('../core/storage.js'),
+  import('../core/card-parser.js'),
+  import('../core/user-personas.js'),
+  import('../core/preset-parser.js'),
+  import('../core/regex-parser.js'),
+  import('../core/tavern-helper-compat.js'),
+  import('../core/helper-scripts.js'),
+  import('../core/mvu-data.js'),
+  import('../core/world-info.js'),
+  import('../core/lorebook-engine.js'),
+  import('../core/st-chat-importer.js'),
+  import('../core/story-log.js'),
+  import('../core/mvu-engine.js'),
+  import('../core/regex-engine.js'),
+  import('../core/rewrite-engine.js'),
+  import('../core/memory-engine.js'),
+  import('../core/mcp-response-chunker.js'),
+  import('../core/prompt-padding.js'),
+  import('../core/types.js'),
+]);
+
+export { validateExternalProxyTargetUrl };
+
+const applyNativeWorldInfo: typeof worldInfoMod.applyNativeWorldInfo = (...args) =>
+  worldInfoMod.applyNativeWorldInfo(...args);
+const applyNativeWorldInfoEntry: typeof worldInfoMod.applyNativeWorldInfoEntry = (...args) =>
+  worldInfoMod.applyNativeWorldInfoEntry(...args);
+const nativeWorldInfo: typeof worldInfoMod.nativeWorldInfo = (...args) =>
+  worldInfoMod.nativeWorldInfo(...args);
+const nativeWorldInfoEntry: typeof worldInfoMod.nativeWorldInfoEntry = (...args) =>
+  worldInfoMod.nativeWorldInfoEntry(...args);
+const worldInfoEntryKey: typeof worldInfoMod.worldInfoEntryKey = (...args) =>
+  worldInfoMod.worldInfoEntryKey(...args);
+const worldInfoRevision: typeof worldInfoMod.worldInfoRevision = (...args) =>
+  worldInfoMod.worldInfoRevision(...args);
 
 const APP_URI = 'ui://story-studio/app.html';
 const DEFAULT_SESSION_ID = 'default';
@@ -129,8 +374,8 @@ const DEFAULT_SESSION_ID = 'default';
 const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 
 const storage = new TavernStorage();
+activeCrashLogDir = storage.rootDir;
 const storyLog = new StoryLogStore(storage.rootDir);
-const imRelayManager = new ImRelayManager(storage);
 
 function loadAppIconSvg(): string {
   const candidates = [
@@ -146,21 +391,185 @@ function loadAppIconSvg(): string {
   return '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect width="64" height="64" rx="14" fill="#8b5e3c"/><text x="32" y="42" text-anchor="middle" font-size="30" fill="#fffdf8" font-family="Georgia,serif">T</text></svg>';
 }
 
-const companionWebManager = new CompanionWebManager({
-  storage,
-  getRuntimeVersion: () => RUNTIME_VERSION,
-  loadAppHtml,
-  loadIconSvg: loadAppIconSvg,
-  dispatchAppAction: async (action, params, signal) => {
-    const entry = appActions.get(action);
-    if (!entry) {
-      throw new Error(`Unknown app action: ${action}`);
-    }
-    const parsed = entry.schema.parse(params ?? {});
-    return entry.handler(parsed, { signal });
-  },
-  getStoryRevision: () => getActiveStoryRevision(storage.getConfig()).revision ?? '',
-});
+interface HeavySubsystems {
+  analyzerRunner: typeof AnalyzerRunnerModule;
+  tableDbRunner: typeof TableDbRunnerModule;
+  commitTurn: typeof CommitTurnModule;
+  companionWeb: typeof CompanionWebModule;
+  imDispatcher: typeof ImDispatcherModule;
+  turnDelta: typeof TurnDeltaModule;
+  imProgress: typeof ImProgressModule;
+  promptAssembler: typeof PromptAssemblerModule;
+  bopomofoFilter: typeof BopomofoFilterModule;
+  imRelayManager: InstanceType<typeof ImDispatcherModule.ImRelayManager>;
+  companionWebManager: InstanceType<typeof CompanionWebModule.CompanionWebManager>;
+}
+
+let heavySubsystems: HeavySubsystems | null = null;
+let heavySubsystemsPromise: Promise<HeavySubsystems> | null = null;
+
+function getHeavySubsystems(): HeavySubsystems {
+  if (!heavySubsystems) {
+    throw new Error('Heavy MCP subsystems accessed before ensureHeavySubsystems() completed');
+  }
+  return heavySubsystems;
+}
+
+async function ensureHeavySubsystems(): Promise<HeavySubsystems> {
+  if (heavySubsystems) return heavySubsystems;
+  if (!heavySubsystemsPromise) {
+    heavySubsystemsPromise = (async () => {
+      const [
+        analyzerRunner,
+        tableDbRunner,
+        commitTurn,
+        companionWeb,
+        imDispatcher,
+        turnDelta,
+        imProgress,
+        promptAssembler,
+        bopomofoFilter,
+      ] = await Promise.all([
+        import('./analyzer-runner.js'),
+        import('./table-db-runner.js'),
+        import('./commit-turn.js'),
+        import('./companion-web.js'),
+        import('./im-dispatcher.js'),
+        import('./turn-delta.js'),
+        import('./im-progress.js'),
+        import('../core/prompt-assembler.js'),
+        import('../core/bopomofo-filter.js'),
+      ]);
+      const relayMgr = new imDispatcher.ImRelayManager(storage);
+      const webMgr = new companionWeb.CompanionWebManager({
+        storage,
+        getRuntimeVersion: () => RUNTIME_VERSION,
+        loadAppHtml,
+        loadIconSvg: loadAppIconSvg,
+        dispatchAppAction: async (action, params, signal) => {
+          await ensureHeavySubsystems();
+          const entry = appActions.get(action);
+          if (!entry) {
+            throw new Error(`Unknown app action: ${action}`);
+          }
+          let effectiveParams: unknown = params ?? {};
+          if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
+            const reqEnv = isChunkedRequestEnvelope(params);
+            if (reqEnv) {
+              effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
+            }
+          }
+          const parsed = entry.getSchema().parse(effectiveParams ?? {});
+          return entry.handler(parsed, { signal });
+        },
+        getStoryRevision: () => getActiveStoryRevision(storage.getConfig()).revision ?? '',
+      });
+      const loaded: HeavySubsystems = {
+        analyzerRunner,
+        tableDbRunner,
+        commitTurn,
+        companionWeb,
+        imDispatcher,
+        turnDelta,
+        imProgress,
+        promptAssembler,
+        bopomofoFilter,
+        imRelayManager: relayMgr,
+        companionWebManager: webMgr,
+      };
+      heavySubsystems = loaded;
+      return loaded;
+    })().catch((err) => {
+      heavySubsystemsPromise = null;
+      throw err;
+    });
+  }
+  return heavySubsystemsPromise;
+}
+
+const buildAnalyzerStatusSnapshot: typeof AnalyzerRunnerModule.buildAnalyzerStatusSnapshot = (...args) =>
+  getHeavySubsystems().analyzerRunner.buildAnalyzerStatusSnapshot(...args);
+const clearPendingAnalyzerQueue: typeof AnalyzerRunnerModule.clearPendingAnalyzerQueue = (...args) =>
+  getHeavySubsystems().analyzerRunner.clearPendingAnalyzerQueue(...args);
+const commitSubagentAnalysisResult: typeof AnalyzerRunnerModule.commitSubagentAnalysisResult = (...args) =>
+  getHeavySubsystems().analyzerRunner.commitSubagentAnalysisResult(...args);
+const fetchAnalyzerExternalModels: typeof AnalyzerRunnerModule.fetchAnalyzerExternalModels = (...args) =>
+  getHeavySubsystems().analyzerRunner.fetchAnalyzerExternalModels(...args);
+const getBackgroundDispatchBudget: typeof AnalyzerRunnerModule.getBackgroundDispatchBudget = (...args) =>
+  getHeavySubsystems().analyzerRunner.getBackgroundDispatchBudget(...args);
+const popAndBuildNextSubagentJob: typeof AnalyzerRunnerModule.popAndBuildNextSubagentJob = (...args) =>
+  getHeavySubsystems().analyzerRunner.popAndBuildNextSubagentJob(...args);
+const rollbackAnalyzerOutput: typeof AnalyzerRunnerModule.rollbackAnalyzerOutput = (...args) =>
+  getHeavySubsystems().analyzerRunner.rollbackAnalyzerOutput(...args);
+const runManualAnalyzerTasks: typeof AnalyzerRunnerModule.runManualAnalyzerTasks = (...args) =>
+  getHeavySubsystems().analyzerRunner.runManualAnalyzerTasks(...args);
+const syncAnalyzerOnHistoryMutation: typeof AnalyzerRunnerModule.syncAnalyzerOnHistoryMutation = (...args) =>
+  getHeavySubsystems().analyzerRunner.syncAnalyzerOnHistoryMutation(...args);
+
+const applyCustomTemplateToTableDb: typeof TableDbRunnerModule.applyCustomTemplateToTableDb = (...args) =>
+  getHeavySubsystems().tableDbRunner.applyCustomTemplateToTableDb(...args);
+const exportActiveTableDbTemplateJson: typeof TableDbRunnerModule.exportActiveTableDbTemplateJson = (...args) =>
+  getHeavySubsystems().tableDbRunner.exportActiveTableDbTemplateJson(...args);
+const getTableDatabaseStatusSnapshot: typeof TableDbRunnerModule.getTableDatabaseStatusSnapshot = (...args) =>
+  getHeavySubsystems().tableDbRunner.getTableDatabaseStatusSnapshot(...args);
+const loadActiveTableDbLorebook: typeof TableDbRunnerModule.loadActiveTableDbLorebook = (...args) =>
+  getHeavySubsystems().tableDbRunner.loadActiveTableDbLorebook(...args);
+const mutateStoryTableDbRow: typeof TableDbRunnerModule.mutateStoryTableDbRow = (...args) =>
+  getHeavySubsystems().tableDbRunner.mutateStoryTableDbRow(...args);
+const runExternalApiPlotPlan: typeof TableDbRunnerModule.runExternalApiPlotPlan = (...args) =>
+  getHeavySubsystems().tableDbRunner.runExternalApiPlotPlan(...args);
+const runManualTableDbUpdate: typeof TableDbRunnerModule.runManualTableDbUpdate = (...args) =>
+  getHeavySubsystems().tableDbRunner.runManualTableDbUpdate(...args);
+const syncTableDbAfterRollback: typeof TableDbRunnerModule.syncTableDbAfterRollback = (...args) =>
+  getHeavySubsystems().tableDbRunner.syncTableDbAfterRollback(...args);
+
+const commitStoryTurn: typeof CommitTurnModule.commitStoryTurn = (...args) =>
+  getHeavySubsystems().commitTurn.commitStoryTurn(...args);
+
+const buildSanitizedImBridgeStatus: typeof ImDispatcherModule.buildSanitizedImBridgeStatus = (...args) =>
+  getHeavySubsystems().imDispatcher.buildSanitizedImBridgeStatus(...args);
+const popNextReadyInboundMessage: typeof ImDispatcherModule.popNextReadyInboundMessage = (...args) =>
+  getHeavySubsystems().imDispatcher.popNextReadyInboundMessage(...args);
+const sendImTestMessage: typeof ImDispatcherModule.sendImTestMessage = (...args) =>
+  getHeavySubsystems().imDispatcher.sendImTestMessage(...args);
+
+const buildTurnDelta: typeof TurnDeltaModule.buildTurnDelta = (...args) =>
+  getHeavySubsystems().turnDelta.buildTurnDelta(...args);
+const markTurnDeltaDelivered: typeof TurnDeltaModule.markTurnDeltaDelivered = (...args) =>
+  getHeavySubsystems().turnDelta.markTurnDeltaDelivered(...args);
+
+const emitImProcessStage: typeof ImProgressModule.emitImProcessStage = (...args) =>
+  getHeavySubsystems().imProgress.emitImProcessStage(...args);
+const syncImProgressFromTranscript: typeof ImProgressModule.syncImProgressFromTranscript = (...args) =>
+  getHeavySubsystems().imProgress.syncImProgressFromTranscript(...args);
+
+const splitIntoInjectChunks: typeof PromptAssemblerModule.splitIntoInjectChunks = (...args) =>
+  getHeavySubsystems().promptAssembler.splitIntoInjectChunks(...args);
+
+const filterSensitiveWordsToBopomofo: typeof BopomofoFilterModule.filterSensitiveWordsToBopomofo = (...args) =>
+  getHeavySubsystems().bopomofoFilter.filterSensitiveWordsToBopomofo(...args);
+const resolveSensitiveWordFilterConfig: typeof BopomofoFilterModule.resolveSensitiveWordFilterConfig = (...args) =>
+  getHeavySubsystems().bopomofoFilter.resolveSensitiveWordFilterConfig(...args);
+
+const imRelayManager = {
+  startWatchLoop: () => getHeavySubsystems().imRelayManager.startWatchLoop(),
+  syncNow: () => getHeavySubsystems().imRelayManager.syncNow(),
+  stop: () => heavySubsystems?.imRelayManager.stop(),
+};
+
+const companionWebManager = {
+  getStatus: () => getHeavySubsystems().companionWebManager.getStatus(),
+  notifyStateChanged: () => getHeavySubsystems().companionWebManager.notifyStateChanged(),
+  syncFromConfig: (...args: Parameters<InstanceType<typeof CompanionWebModule.CompanionWebManager>['syncFromConfig']>) =>
+    getHeavySubsystems().companionWebManager.syncFromConfig(...args),
+  rotateSecret: () => getHeavySubsystems().companionWebManager.rotateSecret(),
+  recordDesktopRelayHeartbeat: () => getHeavySubsystems().companionWebManager.recordDesktopRelayHeartbeat(),
+  popNextPendingInput: () => getHeavySubsystems().companionWebManager.popNextPendingInput(),
+  reportDesktopSendOutcome: (
+    ...args: Parameters<InstanceType<typeof CompanionWebModule.CompanionWebManager>['reportDesktopSendOutcome']>
+  ) => getHeavySubsystems().companionWebManager.reportDesktopSendOutcome(...args),
+  stop: () => (heavySubsystems ? heavySubsystems.companionWebManager.stop() : Promise.resolve()),
+};
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -178,127 +587,225 @@ function loadAppHtml(): string {
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
 }
 
+// Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
+const STATIC_RESOURCE_DOMAINS: readonly string[] = [
+  // Global image hosts
+  'https://files.catbox.moe',
+  'https://litter.catbox.moe',
+  'https://catbox.moe',
+  'https://i.ibb.co',
+  'https://ibb.co',
+  'https://i.postimg.cc',
+  'https://postimg.cc',
+  'https://i.imgur.com',
+  'https://imgur.com',
+  'https://iili.io',
+  'https://cdn.discordapp.com',
+  'https://media.discordapp.net',
+  'https://telegra.ph',
+  'https://i.redd.it',
+  'https://preview.redd.it',
+  'https://i.pximg.net',
+  'https://i.pixiv.re',
+  'https://i.pixiv.cat',
+  'https://pomf2.lain.la',
+  'https://res.cloudinary.com',
+  'https://utfs.io',
+  'https://files.edgestore.dev',
+  // CN / community image hosts
+  'https://s2.loli.net',
+  'https://s1.ax1x.com',
+  'https://s21.ax1x.com',
+  'https://z1.ax1x.com',
+  'https://s3.bmp.ovh',
+  'https://pic.imgdb.cn',
+  'https://s1.imagehub.cc',
+  'https://img.picui.cn',
+  'https://img.picgo.net',
+  'https://image.dooo.ng',
+  'https://img2.imgtp.com',
+  'https://p.sda1.dev',
+  'https://i.miji.bid',
+  'https://tc.z.wiki',
+  'https://pleak.win',
+  'https://i0.hdslb.com',
+  'https://i1.hdslb.com',
+  'https://i2.hdslb.com',
+  'https://wx1.sinaimg.cn',
+  'https://wx2.sinaimg.cn',
+  'https://wx3.sinaimg.cn',
+  'https://wx4.sinaimg.cn',
+  // Git & public frontend / font CDNs
+  'https://*.github.io',
+  'https://*.gitlab.io',
+  'https://*.pages.dev',
+  'https://*.r2.dev',
+  'https://*.r2.cloudflarestorage.com',
+  'https://*.workers.dev',
+  'https://*.vercel.app',
+  'https://*.netlify.app',
+  'https://raw.githubusercontent.com',
+  'https://avatars.githubusercontent.com',
+  'https://user-images.githubusercontent.com',
+  'https://objects.githubusercontent.com',
+  'https://gitgud.io',
+  'https://gitee.com',
+  'https://cdnjs.cloudflare.com',
+  'https://cdn.jsdelivr.net',
+  'https://testingcf.jsdelivr.net',
+  'https://fastly.jsdelivr.net',
+  'https://gcore.jsdelivr.net',
+  'https://unpkg.com',
+  'https://esm.sh',
+  'https://cdn.bootcdn.net',
+  'https://cdn.staticfile.org',
+  'https://lib.baomitu.com',
+  'https://fonts.googleapis.com',
+  'https://fonts.gstatic.com',
+  'https://fonts.loli.net',
+  'https://gstatic.loli.net',
+  'https://tupian.li',
+  'https://esm.run',
+  'https://cdn.skypack.dev',
+  'https://ga.jspm.io',
+  'https://cdn.tailwindcss.com',
+  'https://cdn.staticfile.net',
+  'https://s4.zstatic.net',
+  'https://at.alicdn.com',
+  'https://fontsapi.zeoseven.com',
+  'https://*.imgckr.com',
+  'https://*.xieka.icu',
+  'https://*.jurieo.com',
+];
+
+let cachedDynamicDomainsFingerprint: string | null = null;
+let cachedDynamicDomainsResult: string[] | null = null;
+const lorebookFileDomainsCache = new Map<string, { mtimeMs: number; size: number; domains: string[] }>();
+
+function addValidatedResourceOrigin(rawOrigin: string, origins: Set<string>): void {
+  if (!rawOrigin || rawOrigin.includes('..')) return;
+  try {
+    const u = new URL(rawOrigin);
+    if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
+      origins.add(u.origin);
+    }
+  } catch {
+    // skip invalid origin
+  }
+}
+
 export function collectDynamicResourceDomains(
-  store: Pick<TavernStorage, 'listCards' | 'listPresets'> &
-    Partial<Pick<TavernStorage, 'listLorebooks' | 'getGlobalRegexScripts' | 'getGlobalHelperScripts'>> = storage,
+  store: Pick<TavernStorageType, 'listCards' | 'listPresets'> &
+    Partial<
+      Pick<
+        TavernStorageType,
+        | 'rootDir'
+        | 'listLorebooks'
+        | 'getGlobalRegexScripts'
+        | 'getGlobalHelperScripts'
+        | 'getAssetsFingerprint'
+      >
+    > = storage,
 ): string[] {
-  // Mainstream, trusted image hosts & public frontend/font CDNs commonly used by ST cards
-  const origins = new Set<string>([
-    // Global image hosts
-    'https://files.catbox.moe',
-    'https://litter.catbox.moe',
-    'https://catbox.moe',
-    'https://i.ibb.co',
-    'https://ibb.co',
-    'https://i.postimg.cc',
-    'https://postimg.cc',
-    'https://i.imgur.com',
-    'https://imgur.com',
-    'https://iili.io',
-    'https://cdn.discordapp.com',
-    'https://media.discordapp.net',
-    'https://telegra.ph',
-    'https://i.redd.it',
-    'https://preview.redd.it',
-    'https://i.pximg.net',
-    'https://i.pixiv.re',
-    'https://i.pixiv.cat',
-    'https://pomf2.lain.la',
-    'https://res.cloudinary.com',
-    'https://utfs.io',
-    'https://files.edgestore.dev',
-    // CN / community image hosts
-    'https://s2.loli.net',
-    'https://s1.ax1x.com',
-    'https://s21.ax1x.com',
-    'https://z1.ax1x.com',
-    'https://s3.bmp.ovh',
-    'https://pic.imgdb.cn',
-    'https://s1.imagehub.cc',
-    'https://img.picui.cn',
-    'https://img.picgo.net',
-    'https://image.dooo.ng',
-    'https://img2.imgtp.com',
-    'https://p.sda1.dev',
-    'https://i.miji.bid',
-    'https://tc.z.wiki',
-    'https://pleak.win',
-    'https://i0.hdslb.com',
-    'https://i1.hdslb.com',
-    'https://i2.hdslb.com',
-    'https://wx1.sinaimg.cn',
-    'https://wx2.sinaimg.cn',
-    'https://wx3.sinaimg.cn',
-    'https://wx4.sinaimg.cn',
-    // Git & public frontend / font CDNs
-    'https://*.github.io',
-    'https://*.gitlab.io',
-    'https://*.pages.dev',
-    'https://*.r2.dev',
-    'https://*.r2.cloudflarestorage.com',
-    'https://*.workers.dev',
-    'https://*.vercel.app',
-    'https://*.netlify.app',
-    'https://raw.githubusercontent.com',
-    'https://avatars.githubusercontent.com',
-    'https://user-images.githubusercontent.com',
-    'https://objects.githubusercontent.com',
-    'https://gitgud.io',
-    'https://gitee.com',
-    'https://cdnjs.cloudflare.com',
-    'https://cdn.jsdelivr.net',
-    'https://testingcf.jsdelivr.net',
-    'https://fastly.jsdelivr.net',
-    'https://gcore.jsdelivr.net',
-    'https://unpkg.com',
-    'https://esm.sh',
-    'https://cdn.bootcdn.net',
-    'https://cdn.staticfile.org',
-    'https://lib.baomitu.com',
-    'https://fonts.googleapis.com',
-    'https://fonts.gstatic.com',
-    'https://fonts.loli.net',
-    'https://gstatic.loli.net',
-    'https://tupian.li',
-    'https://esm.run',
-    'https://cdn.skypack.dev',
-    'https://ga.jspm.io',
-    'https://cdn.tailwindcss.com',
-    'https://cdn.staticfile.net',
-    'https://s4.zstatic.net',
-    'https://at.alicdn.com',
-    'https://fontsapi.zeoseven.com',
-    'https://*.imgckr.com',
-    'https://*.xieka.icu',
-    'https://*.jurieo.com',
-  ]);
+  const fingerprint =
+    typeof store.getAssetsFingerprint === 'function'
+      ? `${store.rootDir ?? ''}::${store.getAssetsFingerprint()}`
+      : null;
+  if (
+    fingerprint !== null &&
+    fingerprint === cachedDynamicDomainsFingerprint &&
+    cachedDynamicDomainsResult !== null
+  ) {
+    return [...cachedDynamicDomainsResult];
+  }
+
+  const origins = new Set<string>(STATIC_RESOURCE_DOMAINS);
   const cards = store.listCards();
   const presets = store.listPresets();
   regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
   for (const helper of store.getGlobalHelperScripts?.() ?? []) {
     for (const o of getCachedHelperOrigins(helper)) origins.add(o);
   }
-  for (const book of store.listLorebooks?.() ?? []) addCardMediaOrigins(book, undefined, origins);
-  // Older assets were saved before lorebooks, extension strings and presets were indexed.
-  for (const card of cards) addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+
+  if (typeof store.rootDir === 'string') {
+    const lorebooksDir = path.join(store.rootDir, 'lorebooks');
+    if (fs.existsSync(lorebooksDir)) {
+      const seenPaths = new Set<string>();
+      for (const file of fs.readdirSync(lorebooksDir)) {
+        if (!file.endsWith('.json')) continue;
+        const filePath = path.join(lorebooksDir, file);
+        let st: fs.Stats;
+        try {
+          st = fs.statSync(filePath);
+        } catch {
+          continue;
+        }
+        if (!st.isFile()) continue;
+        seenPaths.add(filePath);
+        const hit = lorebookFileDomainsCache.get(filePath);
+        if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+          for (const d of hit.domains) origins.add(d);
+          continue;
+        }
+        const fileOrigins = new Set<string>();
+        try {
+          const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as Lorebook;
+          if (parsed && typeof parsed === 'object') {
+            addCardMediaOrigins(parsed, undefined, fileOrigins);
+          }
+        } catch {
+          // skip unreadable or mid-write lorebook file
+        }
+        const domainList = Array.from(fileOrigins);
+        lorebookFileDomainsCache.set(filePath, {
+          mtimeMs: st.mtimeMs,
+          size: st.size,
+          domains: domainList,
+        });
+        for (const d of domainList) origins.add(d);
+      }
+      for (const cachedPath of lorebookFileDomainsCache.keys()) {
+        if (cachedPath.startsWith(lorebooksDir) && !seenPaths.has(cachedPath)) {
+          lorebookFileDomainsCache.delete(cachedPath);
+        }
+      }
+    }
+  } else {
+    for (const book of store.listLorebooks?.() ?? []) {
+      addCardMediaOrigins(book, undefined, origins);
+    }
+  }
+
+  for (const card of cards) {
+    if (Array.isArray(card.resourceOrigins)) {
+      // Reuse persisted card.resourceOrigins (which already indexes embeddedLorebook);
+      // still scan lightweight customExtensions for pre-index legacy cards.
+      if (card.customExtensions) {
+        addCardMediaOrigins(undefined, card.customExtensions, origins);
+      }
+    } else {
+      addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+    }
+  }
   for (const asset of [...cards, ...presets]) {
-    if (!asset.resourceOrigins) regexResourceOrigins(asset.regexScripts ?? [], origins);
+    if (Array.isArray(asset.resourceOrigins)) {
+      for (const o of asset.resourceOrigins) {
+        addValidatedResourceOrigin(o, origins);
+      }
+    } else {
+      regexResourceOrigins(asset.regexScripts ?? [], origins);
+    }
     for (const helper of asset.tavernHelperScripts ?? []) {
       for (const origin of getCachedHelperOrigins(helper)) origins.add(origin);
     }
-    for (const o of asset.resourceOrigins ?? []) {
-      if (!o || o.includes('..')) continue;
-      try {
-        const u = new URL(o);
-        if ((u.protocol === 'https:' || u.protocol === 'http:') && u.hostname.includes('.') && !/^\.|\.$/.test(u.hostname)) {
-          origins.add(u.origin);
-        }
-      } catch {
-        // skip invalid origin
-      }
-    }
   }
-  return Array.from(origins);
+
+  const result = Array.from(origins);
+  if (fingerprint !== null) {
+    cachedDynamicDomainsFingerprint = fingerprint;
+    cachedDynamicDomainsResult = result;
+  }
+  return [...result];
 }
 
 export function isOriginCoveredByResourceDomains(origin: string, domains: Iterable<string>): boolean {
@@ -438,11 +945,15 @@ function extractActiveScopedVariables(
   storyKey: string,
   cardId: string,
   presetId: string,
+  cardDefaults?: Record<string, unknown>,
 ): ScopedVariablesSnapshot {
   const buckets = session.scopedVariables;
   return {
     chat: buckets?.chatByStoryKey?.[storyKey] ?? {},
-    character: buckets?.characterByCardId?.[cardId] ?? {},
+    character: {
+      ...(cardDefaults ?? {}),
+      ...(buckets?.characterByCardId?.[cardId] ?? {}),
+    },
     preset: buckets?.presetById?.[presetId] ?? {},
     global: buckets?.global ?? {},
     script: buckets?.scriptByStoryKey?.[storyKey] ?? {},
@@ -521,6 +1032,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       : 'default';
   const storyKey = resolveStoryKey(cardId, activeChatSlot);
   const storyTurns = opts?.slimForPanelOpen ? [] : storyLog.readTurns(storyKey);
+  const { keptTurns: bootstrapStoryTurns, earlierTurns: bootstrapEarlierTurns } =
+    sliceBootstrapStoryTurns(storyTurns);
 
   const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
@@ -653,11 +1166,16 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     statData: readableMvuData(session.statData ?? {}),
     scopedVariables: opts?.slimForPanelOpen
       ? undefined
-      : extractActiveScopedVariables(session, storyKey, cardId, config.activePresetId || 'default'),
+      : extractActiveScopedVariables(
+          session,
+          storyKey,
+          cardId,
+          config.activePresetId || 'default',
+          activeCardObj?.tavernHelperVariables,
+        ),
     latestOptions: session.latestOptions,
-    earlierFloorCount: countStoryFloors(storyTurns.slice(0, -200)),
-    storyTurns: storyTurns.slice(-200).map(({ statData: _omitStat, mvuCommands, ...slimTurn }) =>
-      mvuCommands && slimTurn.turnId === storyTurns.at(-1)?.turnId ? { ...slimTurn, mvuCommands } : slimTurn),
+    earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
+    storyTurns: bootstrapStoryTurns,
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
@@ -670,12 +1188,22 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     ...(opts?.slimForPanelOpen
       ? {}
       : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
+    rewriteSummary: opts?.slimForPanelOpen
+      ? undefined
+      : summarizeRewriteDocument(storage.getRewriteDocument(), config.rewriteEngine?.activePreset),
+    managedExtensions: storage.listManagedExtensions(),
+    globalWorldbookNames: config.activeLorebookIds
+      .map((id) => lorebooks.find((b) => b.id === id)?.name)
+      .filter((n): n is string => Boolean(n)),
+    chatWorldbookName: (() => {
+      const boundId = config.chatLorebookIdsByStoryKey?.[storyKey];
+      return boundId ? (lorebooks.find((b) => b.id === boundId || b.name === boundId)?.name ?? null) : null;
+    })(),
+    lorebookSettings: config.lorebookSettings ?? {},
     dataDir: storage.rootDir,
     versionInfo: readInstalledVersionInfo(),
   };
 }
-
-export const RUNTIME_VERSION = '0.13.0';
 
 export interface InstalledVersionInfo {
   runtimeVersion: string;
@@ -725,6 +1253,8 @@ export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://fonts.gstatic.com',
   'https://fonts.loli.net',
   'https://gstatic.loli.net',
+  'https://fonts.font.im',
+  'https://api.github.com',
 ];
 
 // UI Resource (SEP-1865 MCP App) with dynamic image/script/module CSP domains
@@ -746,13 +1276,15 @@ export function buildAppResourceMetadata(resourceDomains = collectDynamicResourc
   };
 }
 
-let lastServedResourceDomains = collectDynamicResourceDomains();
+// Initialize UI resource with static trusted domains only (zero disk I/O during module load / MCP handshake).
+let lastServedResourceDomains: string[] = [];
 const tavernAppResource = server.resource(
-  'tavern-app', APP_URI, buildAppResourceMetadata(lastServedResourceDomains),
+  'tavern-app', APP_URI, buildAppResourceMetadata([...STATIC_RESOURCE_DOMAINS, ...lastServedResourceDomains]),
   async () => {
     const metadata = buildAppResourceMetadata();
     const text = loadAppHtml();
     lastServedResourceDomains = metadata._meta.ui.csp.resourceDomains;
+    tavernAppResource.metadata = metadata;
     return { contents: [{ uri: APP_URI, mimeType: metadata.mimeType, text, _meta: metadata._meta }] };
   },
 );
@@ -813,7 +1345,7 @@ const regexEditSchema = z.object({
   runOnEdit: z.boolean(),
 }).partial().strict();
 
-function resolveRegexTarget(scope: z.infer<typeof regexTargetSchema.scope>, id: string | undefined, revision: string) {
+function resolveRegexTarget(scope: ZodNS.infer<typeof regexTargetSchema.scope>, id: string | undefined, revision: string) {
   let scripts: RegexScript[];
   let save: (next: RegexScript[]) => void;
   if (scope === 'global') {
@@ -855,6 +1387,7 @@ server.registerTool(
     },
   },
   async () => {
+    await ensureHeavySubsystems();
     const payload = buildBootstrapPayload({ omitAvatars: true, slimForPanelOpen: true });
     const activeCard = payload.cards.find((c) => c.id === payload.config.activeCardId);
     const activePreset = payload.presets.find((p) => p.id === payload.config.activePresetId);
@@ -910,6 +1443,7 @@ server.registerTool(
     },
   },
   async (args) => {
+    await ensureHeavySubsystems();
     const committed = await commitStoryTurn(args, storage, storyLog);
     if (!committed.ok) {
       return {
@@ -968,6 +1502,7 @@ server.registerTool(
     },
   },
   async (args, { signal }) => {
+    await ensureHeavySubsystems();
     if (args.runPlotPlan) {
       const plotRes = await runExternalApiPlotPlan(storage, { signal });
       return {
@@ -1124,6 +1659,7 @@ server.registerTool(
     },
   },
   async (args) => {
+    await ensureHeavySubsystems();
     if (args.analysisCommit) {
       // A plot task carries the incremental state of the prompt it was built from; the job is
       // cleared on commit, so keep it for the lease bookkeeping below.
@@ -1221,6 +1757,7 @@ server.registerTool(
     },
   },
   async ({ query }) => {
+    await ensureHeavySubsystems();
     const config = storage.getConfig();
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const books: Lorebook[] = config.activeLorebookIds
@@ -1274,6 +1811,7 @@ server.registerTool(
     },
   },
   async ({ title, summary }) => {
+    await ensureHeavySubsystems();
     const config = storage.getConfig();
     const session = storage.getSession(DEFAULT_SESSION_ID);
     if (summary) {
@@ -1309,13 +1847,13 @@ type AppActionResult = {
 };
 
 interface RegisteredAppAction {
-  schema: z.ZodObject<z.ZodRawShape>;
+  getSchema: () => ZodNS.ZodObject<ZodNS.ZodRawShape>;
   handler: (args: Record<string, unknown>, extra: AppActionExtra) => Promise<AppActionResult> | AppActionResult;
 }
 
 const appActions = new Map<string, RegisteredAppAction>();
 
-function registerAppAction<TShape extends z.ZodRawShape>(
+function registerAppAction<TShape extends ZodNS.ZodRawShape>(
   name: string,
   config: {
     title?: string;
@@ -1324,15 +1862,62 @@ function registerAppAction<TShape extends z.ZodRawShape>(
     _meta?: typeof APP_ONLY_META;
   },
   handler: (
-    args: z.infer<z.ZodObject<TShape>>,
+    args: ZodNS.infer<ZodNS.ZodObject<TShape>>,
     extra: AppActionExtra,
   ) => Promise<AppActionResult> | AppActionResult,
 ) {
+  let compiledSchema: ZodNS.ZodObject<ZodNS.ZodRawShape> | null = null;
   appActions.set(name, {
-    schema: z.object(config.inputSchema),
+    getSchema: () => (compiledSchema ??= z.object(config.inputSchema)),
     handler: handler as RegisteredAppAction['handler'],
   });
 }
+
+const appResponseChunker = new McpResponseChunker();
+const appRequestReassembler = new McpRequestReassembler();
+
+registerAppAction(
+  MCP_REQUEST_CHUNK_ACTION,
+  {
+    title: 'Write Chunked App Request',
+    description: 'Upload a single base64-utf8 slice of an oversized story_app_call request.',
+    inputSchema: {
+      requestChunkId: z.string().min(1),
+      index: z.number().int().min(0),
+      totalChunks: z.number().int().min(1),
+      totalBytes: z.number().int().min(0),
+      data: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  (part) => {
+    const status = appRequestReassembler.writeChunk(part);
+    return {
+      content: [],
+      structuredContent: { ok: true, ...status },
+    };
+  },
+);
+
+registerAppAction(
+  MCP_RESPONSE_CHUNK_ACTION,
+  {
+    title: 'Read Chunked App Response',
+    description: 'Fetch a single base64-utf8 slice of an oversized story_app_call response.',
+    inputSchema: {
+      chunkId: z.string().min(1),
+      index: z.number().int().min(0),
+    },
+    _meta: APP_ONLY_META,
+  },
+  ({ chunkId, index }) => {
+    const part = appResponseChunker.readChunk(chunkId, index);
+    return {
+      content: [],
+      structuredContent: part as unknown as Record<string, unknown>,
+    };
+  },
+);
 
 server.registerTool(
   'story_app_call',
@@ -1350,8 +1935,22 @@ server.registerTool(
     if (!entry) {
       throw new Error(`Unknown app action: ${action}`);
     }
-    const parsed = entry.schema.parse(params ?? {});
-    return entry.handler(parsed, extra);
+    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
+      await ensureHeavySubsystems();
+    }
+    let effectiveParams: unknown = params ?? {};
+    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
+      const reqEnv = isChunkedRequestEnvelope(params);
+      if (reqEnv) {
+        effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
+      }
+    }
+    const parsed = entry.getSchema().parse(effectiveParams ?? {});
+    const result = await entry.handler(parsed, extra);
+    if (action === MCP_REQUEST_CHUNK_ACTION || action === MCP_RESPONSE_CHUNK_ACTION) {
+      return result;
+    }
+    return appResponseChunker.maybeChunk(result);
   },
 );
 
@@ -1750,9 +2349,25 @@ registerAppAction(
     if (card?.embeddedLorebook?.name) {
       worldbookNames.push(card.embeddedLorebook.name);
     }
+    const globalWorldbookNames: string[] = [];
     for (const lbId of config.activeLorebookIds) {
       const lb = storage.getLorebook(lbId);
-      if (lb?.name && !worldbookNames.includes(lb.name)) {
+      if (lb?.name) {
+        if (!globalWorldbookNames.includes(lb.name)) globalWorldbookNames.push(lb.name);
+        if (!worldbookNames.includes(lb.name)) worldbookNames.push(lb.name);
+      }
+    }
+    const activeSlotFe = config.activeChatSlots?.[card?.id || 'default'] || 'default';
+    const storyKeyFe = resolveStoryKey(card?.id || 'default', activeSlotFe);
+    const chatBookIdFe = config.chatLorebookIdsByStoryKey?.[storyKeyFe];
+    const chatWorldbookName = chatBookIdFe
+      ? (storage.listLorebooks().find((b) => b.id === chatBookIdFe || b.name === chatBookIdFe)?.name ?? null)
+      : null;
+    if (chatWorldbookName && !worldbookNames.includes(chatWorldbookName)) {
+      worldbookNames.push(chatWorldbookName);
+    }
+    for (const lb of storage.listLorebooks()) {
+      if (lb.name && !worldbookNames.includes(lb.name)) {
         worldbookNames.push(lb.name);
       }
     }
@@ -1767,10 +2382,13 @@ registerAppAction(
         helperScripts,
         customExtensions: card?.customExtensions ?? {},
         worldbookNames,
+        globalWorldbookNames,
+        chatWorldbookName,
+        lorebookSettings: config.lorebookSettings ?? {},
         charWorldbookName: card?.embeddedLorebook?.name ?? null,
         presetNames: allPresets.map((p) => p.name),
         activePresetName: activePreset?.name ?? null,
-        activePresetData: activePreset ? toTavernPreset(activePreset) : null,
+        activePresetData: null,
         globalRegexes,
         presetRegexes: (activePreset?.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)),
         charRegexes: (card?.regexScripts ?? []).map((r, i) => toTavernRegex(r, i)),
@@ -1819,7 +2437,7 @@ function embeddedWorldInfoIndex(book: Lorebook, entryKey: string): number {
 
 function resolveEmbeddedWorldInfoTarget({
   embeddedCardId, entryKey, bookId, bookName, cardId,
-}: z.infer<z.ZodObject<typeof worldbookSelectorSchema>>) {
+}: ZodNS.infer<ZodNS.ZodObject<typeof worldbookSelectorSchema>>) {
   if (embeddedCardId === undefined && entryKey === undefined) return null;
   if (!embeddedCardId || entryKey === undefined) throw new Error('请提供内嵌世界书的角色 ID 和条目键');
   if (bookId !== undefined || bookName !== undefined || cardId !== undefined) {
@@ -3002,17 +3620,17 @@ registerAppAction(
       storage.savePreset(next);
       syncAppResourceMetadata();
     }
-    const canonical = toTavernPreset(next);
     const presetNames = storage.listPresets().map((p) => p.name);
     if (receiptOnly) {
       return {
         content: [{ type: 'text', text: changed ? 'preset saved' : 'preset unchanged' }],
-        structuredContent: { ok: true, changed, presetId: next.id, name: next.name, preset: canonical, presetNames },
+        structuredContent: { ok: true, changed, presetId: next.id, name: next.name, presetNames },
       };
     }
+    const canonical = toTavernPreset(next);
     return {
       content: [{ type: 'text', text: changed ? 'preset saved' : 'preset unchanged' }],
-      structuredContent: { ...buildBootstrapPayload(), presetNames },
+      structuredContent: { ...buildBootstrapPayload(), preset: canonical, presetNames },
     };
   },
 );
@@ -3369,6 +3987,15 @@ registerAppAction(
           customIgnoreInstruction: z.string().max(2_000).optional(),
         })
         .optional(),
+      rewriteEngine: z
+        .object({
+          enabled: z.boolean().optional(),
+          activePreset: z.string().max(200).optional(),
+          applyOnCommit: z.boolean().optional(),
+          applyOnDisplay: z.boolean().optional(),
+          skipUserMessages: z.boolean().optional(),
+        })
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
@@ -3392,6 +4019,16 @@ registerAppAction(
         ...prev.promptPadding,
         ...patch.promptPadding,
       });
+    }
+    if (patch.rewriteEngine) {
+      mergedPatch.rewriteEngine = {
+        enabled: prev.rewriteEngine?.enabled ?? false,
+        applyOnCommit: prev.rewriteEngine?.applyOnCommit ?? true,
+        applyOnDisplay: prev.rewriteEngine?.applyOnDisplay ?? false,
+        skipUserMessages: prev.rewriteEngine?.skipUserMessages ?? true,
+        ...prev.rewriteEngine,
+        ...patch.rewriteEngine,
+      };
     }
     if (patch.writerModel !== undefined) {
       mergedPatch.writerModel = resolveDirectorWriterModel(patch.writerModel);
@@ -3463,7 +4100,7 @@ registerAppAction(
         hitCount: result.hitCount,
         matchedWords: result.matchedWords,
         activeWordCount: result.activeWordCount,
-        builtInCount: BUILTIN_SENSITIVE_WORDS.length,
+        builtInCount: getHeavySubsystems().bopomofoFilter.BUILTIN_SENSITIVE_WORDS.length,
       },
     };
   },
@@ -3714,6 +4351,14 @@ registerAppAction(
 
     const nextConfig = storage.saveConfig(nextPatch);
     syncSessionToStoryKey(nextConfig, storyKey);
+    if (parsed.chatVariables && Object.keys(parsed.chatVariables).length > 0) {
+      const session = storage.getSession(DEFAULT_SESSION_ID);
+      const buckets = session.scopedVariables ?? {};
+      const chatByStoryKey = { ...(buckets.chatByStoryKey ?? {}) };
+      chatByStoryKey[storyKey] = { ...(chatByStoryKey[storyKey] ?? {}), ...parsed.chatVariables };
+      session.scopedVariables = { ...buckets, chatByStoryKey };
+      storage.saveSession(session);
+    }
 
     const summaryBits = [
       `Imported ${parsed.turns.length} turns from ${filename}`,
@@ -5091,25 +5736,606 @@ registerAppAction(
   },
 );
 
-async function main() {
-  publishRuntimeDataDirPointer(storage.rootDir);
-  imRelayManager.startWatchLoop();
-  await companionWebManager.syncFromConfig();
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
-  process.once('SIGINT', () => {
-    imRelayManager.stop();
-    void companionWebManager.stop();
-  });
-  process.once('SIGTERM', () => {
-    imRelayManager.stop();
-    void companionWebManager.stop();
-  });
+// --- Extended SillyTavern Compatibility Backend Actions ---
+
+registerAppAction(
+  'story_app_get_extension_settings',
+  {
+    title: 'Read Persisted SillyTavern Extension Settings',
+    description: 'Reads persisted extension-settings.json (supports paged chunks for large extension payloads).',
+    inputSchema: {
+      offset: z.number().int().nonnegative().optional(),
+      chunkSize: z.number().int().min(16384).max(262144).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ offset, chunkSize }) => {
+    const settings = storage.getExtensionSettings();
+    const json = JSON.stringify(settings);
+    if (offset === undefined && json.length <= 96 * 1024) {
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ok: true, settings, totalBytes: json.length },
+      };
+    }
+    const start = offset ?? 0;
+    const size = chunkSize ?? 96 * 1024;
+    const end = Math.min(start + size, json.length);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        ok: true,
+        chunk: json.slice(start, end),
+        next: end < json.length ? end : null,
+        totalLength: json.length,
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_save_extension_settings',
+  {
+    title: 'Persist SillyTavern Extension Settings',
+    description: 'Persists SillyTavern.getContext().extensionSettings changes triggered by saveSettingsDebounced().',
+    inputSchema: {
+      patch: z.record(z.string(), z.unknown()).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      replace: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ patch, jsonText, uploadId, replace }) => {
+    let payload: Record<string, unknown>;
+    if (uploadId) {
+      const parsed = JSON.parse(consumeUploadPayload(uploadId));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('extensionSettings 载荷必须是对象');
+      }
+      payload = parsed as Record<string, unknown>;
+    } else if (jsonText !== undefined) {
+      const parsed = JSON.parse(assertJsonTextByteLimit(jsonText));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('extensionSettings 载荷必须是对象');
+      }
+      payload = parsed as Record<string, unknown>;
+    } else {
+      payload = patch ?? {};
+    }
+    const saved = storage.saveExtensionSettings(payload, Boolean(replace));
+    return {
+      content: [{ type: 'text', text: `saved ${Object.keys(payload).length} extension setting keys` }],
+      structuredContent: { ok: true, keyCount: Object.keys(saved).length },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rebind_global_worldbooks',
+  {
+    title: 'Rebind Global Worldbooks from Helper Script',
+    description: 'Updates active global lorebooks (TavernHelper rebindGlobalWorldbooks).',
+    inputSchema: {
+      names: z.array(z.string()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ names }) => {
+    const allBooks = storage.listLorebooks();
+    const nextActiveIds: string[] = [];
+    const resolvedNames: string[] = [];
+    for (const rawName of names) {
+      const trimmed = String(rawName || '').trim();
+      if (!trimmed) continue;
+      const found = allBooks.find((b) => b.name === trimmed || b.id === trimmed);
+      if (found && !nextActiveIds.includes(found.id)) {
+        nextActiveIds.push(found.id);
+        resolvedNames.push(found.name);
+      }
+    }
+    storage.saveConfig({ activeLorebookIds: nextActiveIds });
+    return {
+      content: [{ type: 'text', text: `rebound ${resolvedNames.length} global worldbooks` }],
+      structuredContent: {
+        ok: true,
+        globalWorldbookNames: resolvedNames,
+        activeLorebookIds: nextActiveIds,
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_chat_worldbook',
+  {
+    title: 'Get or Rebind Chat Worldbook from Helper Script',
+    description: 'Supports TavernHelper getChatWorldbookName / rebindChatWorldbook / getOrCreateChatWorldbook.',
+    inputSchema: {
+      action: z.enum(['get', 'rebind', 'getOrCreate']),
+      name: z.string().nullable().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, name }) => {
+    const cfg = storage.getConfig();
+    const storyKey = getActiveStoryKey(cfg);
+    const map = { ...(cfg.chatLorebookIdsByStoryKey ?? {}) };
+    const allBooks = storage.listLorebooks();
+
+    if (action === 'get') {
+      const boundId = map[storyKey];
+      const book = boundId ? allBooks.find((b) => b.id === boundId || b.name === boundId) : undefined;
+      return {
+        content: [{ type: 'text', text: book?.name ?? '' }],
+        structuredContent: { ok: true, chatWorldbookName: book?.name ?? null, worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+
+    if (action === 'rebind') {
+      const target = typeof name === 'string' ? name.trim() : '';
+      if (!target) {
+        delete map[storyKey];
+        storage.saveConfig({ chatLorebookIdsByStoryKey: map });
+        return {
+          content: [{ type: 'text', text: 'cleared chat worldbook' }],
+          structuredContent: { ok: true, chatWorldbookName: null, worldbookNames: listAvailableWorldbookNames() },
+        };
+      }
+      const matched = allBooks.find((b) => b.name === target || b.id === target);
+      if (!matched) {
+        return {
+          content: [{ type: 'text', text: `worldbook not found: ${target}` }],
+          structuredContent: { ok: false, error: `找不到世界书: ${target}`, chatWorldbookName: null, worldbookNames: listAvailableWorldbookNames() },
+        };
+      }
+      map[storyKey] = matched.id;
+      storage.saveConfig({ chatLorebookIdsByStoryKey: map });
+      return {
+        content: [{ type: 'text', text: `bound chat worldbook ${matched.name}` }],
+        structuredContent: { ok: true, chatWorldbookName: matched.name, worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+
+    // getOrCreate
+    const existingId = map[storyKey];
+    const existingBook = existingId ? allBooks.find((b) => b.id === existingId || b.name === existingId) : undefined;
+    if (existingBook) {
+      return {
+        content: [{ type: 'text', text: existingBook.name }],
+        structuredContent: { ok: true, chatWorldbookName: existingBook.name, created: false, worldbookNames: listAvailableWorldbookNames() },
+      };
+    }
+    const activeCard = cfg.activeCardId ? storage.getCard(cfg.activeCardId) : null;
+    const desiredName = (typeof name === 'string' && name.trim()) || `${activeCard?.name || 'Chat'} - 对话世界书`;
+    let book = allBooks.find((b) => b.name === desiredName);
+    let created = false;
+    if (!book) {
+      book = parseLorebookJson({ name: desiredName, entries: [] }, desiredName);
+      storage.saveLorebook(book);
+      created = true;
+    }
+    map[storyKey] = book.id;
+    storage.saveConfig({ chatLorebookIdsByStoryKey: map });
+    return {
+      content: [{ type: 'text', text: book.name }],
+      structuredContent: { ok: true, chatWorldbookName: book.name, created, worldbookNames: listAvailableWorldbookNames() },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_set_lorebook_settings',
+  {
+    title: 'Persist Lorebook Settings from Helper Script',
+    description: 'Persists SillyTavern-compatible worldbook scan/budget settings from setLorebookSettings().',
+    inputSchema: {
+      settings: z.record(z.string(), z.unknown()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ settings }) => {
+    const prev = storage.getConfig().lorebookSettings ?? {};
+    const next = { ...prev, ...settings };
+    storage.saveConfig({ lorebookSettings: next });
+    return {
+      content: [{ type: 'text', text: 'saved lorebook settings' }],
+      structuredContent: { ok: true, lorebookSettings: next },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_switch_character_by_name',
+  {
+    title: 'Switch Active Character Card by Name',
+    description: 'Supports /go <charName> slash command from helper scripts.',
+    inputSchema: {
+      name: z.string(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ name }) => {
+    const needle = name.trim().toLowerCase();
+    if (!needle) {
+      return { content: [{ type: 'text', text: 'empty character name' }], structuredContent: { ok: false, error: '角色名称不能为空' } };
+    }
+    const cards = storage.listCards();
+    const matched =
+      cards.find((c) => c.id.toLowerCase() === needle || c.name.toLowerCase() === needle) ??
+      cards.find((c) => c.name.toLowerCase().includes(needle));
+    if (!matched) {
+      return { content: [{ type: 'text', text: `character not found: ${name}` }], structuredContent: { ok: false, error: `找不到角色卡: ${name}` } };
+    }
+    const nextConfig = storage.saveConfig({ activeCardId: matched.id });
+    syncSessionToStoryKey(nextConfig, getActiveStoryKey(nextConfig));
+    return {
+      content: [{ type: 'text', text: `switched to ${matched.name}` }],
+      structuredContent: { ok: true, cardId: matched.id, cardName: matched.name },
+    };
+  },
+);
+
+const ALLOWED_MEDIA_EXTENSIONS = new Set([
+  '.png', '.jpg', '.jpeg', '.webp', '.gif', '.svg', '.json', '.txt', '.md', '.mp3', '.wav', '.ogg', '.m4a', '.css',
+]);
+
+function inferMediaMimeType(filename: string): string {
+  switch (path.extname(filename).toLowerCase()) {
+    case '.png':
+      return 'image/png';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.gif':
+      return 'image/gif';
+    case '.svg':
+      return 'image/svg+xml';
+    case '.json':
+      return 'application/json';
+    case '.txt':
+    case '.md':
+      return 'text/plain; charset=utf-8';
+    case '.css':
+      return 'text/css; charset=utf-8';
+    case '.mp3':
+      return 'audio/mpeg';
+    case '.wav':
+      return 'audio/wav';
+    case '.ogg':
+      return 'audio/ogg';
+    case '.m4a':
+      return 'audio/mp4';
+    default:
+      return 'application/octet-stream';
+  }
 }
 
-if (isDirectMain(import.meta.url)) {
+registerAppAction(
+  'story_app_st_media',
+  {
+    title: 'Upload, Read, List, or Delete Local ST Media/File Asset',
+    description: 'Backends SillyTavern /api/files and /api/images (list, read, upload, delete) into sandboxed user-media storage.',
+    inputSchema: {
+      action: z.enum(['upload', 'delete', 'list', 'read']),
+      kind: z.enum(['files', 'images']).optional().default('files'),
+      filename: z.string().optional(),
+      dataBase64: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, kind, filename, dataBase64 }) => {
+    if (action === 'list') {
+      const files = storage.listUserMedia(kind);
+      return {
+        content: [{ type: 'text', text: `listed ${files.length}` }],
+        structuredContent: { ok: true, files },
+      };
+    }
+
+    const trimmedFilename = typeof filename === 'string' ? filename.trim() : '';
+    if (!trimmedFilename) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: '文件名不能为空' }],
+        structuredContent: { ok: false, error: '文件名不能为空' },
+      };
+    }
+    const ext = path.extname(trimmedFilename).toLowerCase();
+    if (ext && !ALLOWED_MEDIA_EXTENSIONS.has(ext)) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `不支持的文件扩展名: ${ext}` }],
+      };
+    }
+
+    if (action === 'read') {
+      let item: { buffer: Buffer; filename: string } | null = null;
+      try {
+        item = storage.readUserMedia(kind, trimmedFilename);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        return {
+          isError: true,
+          content: [{ type: 'text', text: msg }],
+          structuredContent: { ok: false, error: msg },
+        };
+      }
+      if (!item) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: 'not found' }],
+          structuredContent: { ok: false, notFound: true },
+        };
+      }
+      const mimeType = inferMediaMimeType(item.filename);
+      return {
+        content: [{ type: 'text', text: `read ${item.filename}` }],
+        structuredContent: {
+          ok: true,
+          filename: item.filename,
+          mimeType,
+          dataBase64: item.buffer.toString('base64'),
+          bytes: item.buffer.byteLength,
+        },
+      };
+    }
+
+    if (action === 'delete') {
+      const deleted = storage.deleteUserMedia(kind, trimmedFilename);
+      return {
+        content: [{ type: 'text', text: deleted ? 'deleted' : 'not found' }],
+        structuredContent: { ok: true, deleted },
+      };
+    }
+    const rawB64 = String(dataBase64 ?? '').replace(/^data:[^;]+;base64,/, '');
+    const buf = Buffer.from(rawB64, 'base64');
+    if (buf.byteLength > 15 * 1024 * 1024) {
+      return { isError: true, content: [{ type: 'text', text: '媒体文件超过 15MB 上限' }] };
+    }
+    const saved = storage.saveUserMedia(kind, trimmedFilename, buf);
+    return {
+      content: [{ type: 'text', text: `uploaded ${saved.relativePath}` }],
+      structuredContent: { ok: true, path: saved.relativePath, bytes: saved.bytes },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_merge_card_attributes',
+  {
+    title: 'Merge Character Card Attributes',
+    description: 'Backends SillyTavern /api/characters/merge-attributes for active character cards.',
+    inputSchema: {
+      cardId: z.string().optional(),
+      patch: z.record(z.string(), z.unknown()),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ cardId, patch }) => {
+    const cfg = storage.getConfig();
+    const targetId = cardId || cfg.activeCardId;
+    if (!targetId) return { isError: true, content: [{ type: 'text', text: '当前未选中角色卡' }] };
+    const card = storage.getCard(targetId);
+    if (!card) return { isError: true, content: [{ type: 'text', text: `找不到角色卡: ${targetId}` }] };
+    const nextCard = { ...card };
+    const dataObj = (patch.data && typeof patch.data === 'object' ? patch.data : patch) as Record<string, unknown>;
+    if (typeof dataObj.description === 'string') nextCard.description = dataObj.description;
+    if (typeof dataObj.personality === 'string') nextCard.personality = dataObj.personality;
+    if (typeof dataObj.scenario === 'string') nextCard.scenario = dataObj.scenario;
+    if (typeof dataObj.first_mes === 'string') nextCard.firstMessage = dataObj.first_mes;
+    if (Array.isArray(dataObj.alternate_greetings)) nextCard.alternateGreetings = dataObj.alternate_greetings.map(String);
+    if (dataObj.extensions && typeof dataObj.extensions === 'object' && !Array.isArray(dataObj.extensions)) {
+      const extPatch = dataObj.extensions as Record<string, unknown>;
+      const filtered = Object.fromEntries(
+        Object.entries(extPatch).filter(([k]) => k !== '__proto__' && k !== 'constructor' && k !== 'prototype' && k !== 'regex_scripts' && k !== 'tavern_helper'),
+      );
+      nextCard.customExtensions = { ...(nextCard.customExtensions ?? {}), ...filtered };
+    }
+    storage.saveCard(nextCard);
+    return {
+      content: [{ type: 'text', text: `merged attributes on ${nextCard.name}` }],
+      structuredContent: { ok: true, cardId: nextCard.id },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_rewrite_control',
+  {
+    title: 'Manage Veridis-Rewrite Vocabulary Mapping Engine',
+    description: 'Inspect, toggle, import, or immediately run Veridis-Rewrite programmatic vocabulary purification rules.',
+    inputSchema: {
+      action: z.enum(['status', 'updateConfig', 'importRules', 'applyLatestFloor', 'applyAllFloors']),
+      enabled: z.boolean().optional(),
+      activePreset: z.string().optional(),
+      applyOnCommit: z.boolean().optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, enabled, activePreset, applyOnCommit, jsonText, uploadId }) => {
+    const cfg = storage.getConfig();
+    if (action === 'status') {
+      const doc = storage.getRewriteDocument();
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          ok: true,
+          config: cfg.rewriteEngine ?? { enabled: false, applyOnCommit: true, applyOnDisplay: false, skipUserMessages: true },
+          summary: summarizeRewriteDocument(doc, cfg.rewriteEngine?.activePreset),
+        },
+      };
+    }
+    if (action === 'updateConfig') {
+      const nextRewrite = {
+        enabled: enabled ?? cfg.rewriteEngine?.enabled ?? false,
+        activePreset: activePreset !== undefined ? activePreset : cfg.rewriteEngine?.activePreset,
+        applyOnCommit: applyOnCommit ?? cfg.rewriteEngine?.applyOnCommit ?? true,
+        applyOnDisplay: cfg.rewriteEngine?.applyOnDisplay ?? false,
+        skipUserMessages: cfg.rewriteEngine?.skipUserMessages ?? true,
+      };
+      storage.saveConfig({ rewriteEngine: nextRewrite });
+      return {
+        content: [{ type: 'text', text: `rewrite engine ${nextRewrite.enabled ? 'enabled' : 'disabled'}` }],
+        structuredContent: {
+          ok: true,
+          config: nextRewrite,
+          summary: summarizeRewriteDocument(storage.getRewriteDocument(), nextRewrite.activePreset),
+        },
+      };
+    }
+    if (action === 'importRules') {
+      const raw = uploadId ? consumeUploadPayload(uploadId) : assertJsonTextByteLimit(jsonText ?? '');
+      const parsed = normalizeRewriteDocument(JSON.parse(raw), {
+        existing: storage.getRewriteDocument(),
+        presetName: activePreset,
+      });
+      storage.saveRewriteDocument(parsed);
+      const summary = summarizeRewriteDocument(parsed, parsed.activePreset);
+      storage.saveConfig({
+        rewriteEngine: {
+          enabled: cfg.rewriteEngine?.enabled ?? true,
+          activePreset: summary.activePreset || cfg.rewriteEngine?.activePreset,
+          applyOnCommit: cfg.rewriteEngine?.applyOnCommit ?? true,
+          applyOnDisplay: cfg.rewriteEngine?.applyOnDisplay ?? false,
+          skipUserMessages: cfg.rewriteEngine?.skipUserMessages ?? true,
+        },
+      });
+      return {
+        content: [{ type: 'text', text: `imported rewrite rules (${summary.processorCount} processors)` }],
+        structuredContent: { ok: true, summary },
+      };
+    }
+    // applyLatestFloor / applyAllFloors
+    const doc = storage.getRewriteDocument();
+    if (!doc) return { isError: true, content: [{ type: 'text', text: '尚未导入词汇映射规则集' }] };
+    const plan = compileRewritePlan(doc, { presetName: activePreset ?? cfg.rewriteEngine?.activePreset });
+    const storyKey = getActiveStoryKey(cfg);
+    const turns = storyLog.readTurns(storyKey);
+    if (turns.length === 0) {
+      return { content: [{ type: 'text', text: '当前存档暂无楼层' }], structuredContent: { ok: true, touchedFloors: 0, totalReplacements: 0 } };
+    }
+    let touchedFloors = 0;
+    let totalReplacements = 0;
+    const startIdx = action === 'applyLatestFloor' ? turns.length - 1 : 0;
+    const nextTurns = turns.map((turn, idx) => {
+      if (idx < startIdx || turn.userOnly) return turn;
+      const r1 = applyRewriteText(turn.narrative, plan);
+      const r2 = turn.displayNarrative ? applyRewriteText(turn.displayNarrative, plan) : null;
+      const hits = r1.replacements + (r2?.replacements ?? 0);
+      if (hits === 0) return turn;
+      touchedFloors += 1;
+      totalReplacements += hits;
+      return {
+        ...turn,
+        narrative: r1.text,
+        ...(r2 ? { displayNarrative: r2.text } : {}),
+      };
+    });
+    if (touchedFloors > 0) {
+      storyLog.replaceTurns(storyKey, nextTurns);
+    }
+    return {
+      content: [{ type: 'text', text: `已净化 ${touchedFloors} 层，替换 ${totalReplacements} 处` }],
+      structuredContent: { ok: true, touchedFloors, totalReplacements },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_managed_extension',
+  {
+    title: 'Manage Native ST Third-Party Extensions',
+    description: 'Lists, toggles, or loads paged JS/CSS bundles for managed native ST third-party extensions (e.g. st-yuzi-phone).',
+    inputSchema: {
+      action: z.enum(['list', 'toggle', 'readAsset']),
+      id: z.string().optional(),
+      enabled: z.boolean().optional(),
+      assetKind: z.enum(['js', 'css']).optional(),
+      offset: z.number().int().nonnegative().optional(),
+      chunkSize: z.number().int().min(32768).max(262144).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ action, id, enabled, assetKind, offset, chunkSize }) => {
+    if (action === 'list') {
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ok: true, extensions: storage.listManagedExtensions() },
+      };
+    }
+    if (action === 'toggle') {
+      if (!id) throw new Error('缺少扩展 ID');
+      const prev = storage.getConfig().managedExtensions ?? {};
+      const next = { ...prev, [id]: { enabled: Boolean(enabled) } };
+      storage.saveConfig({ managedExtensions: next });
+      return {
+        content: [{ type: 'text', text: `extension ${id} ${enabled ? 'enabled' : 'disabled'}` }],
+        structuredContent: { ok: true, extensions: storage.listManagedExtensions() },
+      };
+    }
+    if (!id) throw new Error('缺少扩展 ID');
+    const bundle = storage.getManagedExtensionAssets(id);
+    if (!bundle) {
+      return { isError: true, content: [{ type: 'text', text: `找不到托管扩展: ${id}` }] };
+    }
+    const text = assetKind === 'css' ? bundle.css : bundle.js;
+    const start = offset ?? 0;
+    const size = chunkSize ?? 196608;
+    const end = Math.min(start + size, text.length);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        ok: true,
+        id: bundle.info.id,
+        assetKind: assetKind ?? 'js',
+        chunk: text.slice(start, end),
+        next: end < text.length ? end : null,
+        totalLength: text.length,
+      },
+    };
+  },
+);
+
+async function main() {
+  const transport = earlyStdioBridge
+    ? new StdioServerTransport(earlyStdioBridge.stdin, earlyStdioBridge.stdout)
+    : new StdioServerTransport();
+  earlyStdioBridge?.markHandedOff();
+  await server.connect(transport);
+
+  let stopping = false;
+  const stopBackgroundServices = () => {
+    stopping = true;
+    imRelayManager.stop();
+    void companionWebManager.stop();
+  };
+  process.once('SIGINT', stopBackgroundServices);
+  process.once('SIGTERM', stopBackgroundServices);
+
+  const deferredBoot = setTimeout(() => {
+    if (stopping) return;
+    publishRuntimeDataDirPointer(storage.rootDir);
+    void ensureHeavySubsystems()
+      .then(async (subsystems) => {
+        if (stopping) return;
+        subsystems.imRelayManager.startWatchLoop();
+        await subsystems.companionWebManager.syncFromConfig();
+      })
+      .catch((err) => {
+        recordDaemonCrashShield('background.init', err);
+      });
+  }, 50);
+  deferredBoot.unref?.();
+}
+
+if (runningAsDirectMain) {
   main().catch((err) => {
-    console.error('TavernInAGY MCP server error:', err);
-    process.exit(1);
+    recordDaemonCrashShield('main.reject', err);
   });
 }
