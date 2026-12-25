@@ -2,8 +2,9 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：**v0.14.1**（已完整合入 PR #22 全部 3 个提交并完成全套安全边界与运行时竞态加固）。
+- **当前阶段**：**v0.14.2**（已完成 PR #22 合并加固，并将 ST 扩展与宿主挂载收拢到独立「🧩 扩展与插件」标签页且默认开启总开关）。
 - **最近完成**：
+  - **扩展与插件设置收拢 (`v0.14.2`)**：在「状态与设置」拆分独立桌面端标签 **`🧩 扩展与插件`**（内含一键总开关、功能/性能说明、托管扩展导入槽与 `#extensions_settings*`），`🔌 外部连接` 恢复纯粹网络配置；`allowHostDomHelperMount` 默认改为 `true`（新导入的单个托管扩展仍默认关闭），且通过 `MutationObserver` 在 `#extensionsMenu` 为空时自动隐藏输入栏上方的 `🧩 扩展菜单` 按钮。
   - **PR #22 完整收官 (`v0.14.0` → `v0.14.1`)**：`story_app_call` 双向透明分片（>256 KiB 自动切片重组，单帧 ≤350 KiB）；MCP 冷启动按需懒加载 + 预握手 + `StoryLogStore` LRU 缓存；QuickJS WASM 中断防断言崩溃 + EJS `getwi`/`*var`；Veridis-Rewrite v3.6.3 兼容词汇映射（杀八股）引擎；原生 ST 路由/托管扩展槽（支持 UI 直接导入 `.zip / .js` 与二次确认移除）、`placement=1` 用户气泡美化正则、内联美化 HTML 及 ST 宿主锚点。
   - **全套安全与运行时加固**：
     1. `storage.ts`：托管扩展清单与安装/删除统一采用 `path.relative` 严格边界校验与 `renameWithRetry`；ZIP/文件导入补齐 30 MB / 600 文件上限、Windows 盘符过滤与越界/ZIP64 拦截；
@@ -18,13 +19,13 @@
   - `mcp-server.ts`：对外仅暴露 **7 个** MCP 工具（6 公开 + 1 `APP_ONLY_META` 网关 `story_app_call`），内部动作走 `registerAppAction`，大载荷经 `McpResponseChunker` / `McpRequestReassembler` 透明分片；
   - 发行与安装：程序目录 `~/.gemini/config/plugins/tavern-in-agy`（无 `node_modules`），用户数据目录 `~/.gemini/antigravity/plugin_data/tavern-in-agy`；`npm run bump:version -- <ver>` 一键同步 4 处版本号；推送 `v*` tag 自动触发 `.github/workflows/release.yml` 构建并发布 Release；
   - Companion 安全边界：默认关闭；密钥留在 `#pair=` 锚点；ChaCha20-Poly1305 AEAD 加密；桌面级配置/扩展/媒体写删动作全部受 `BLOCKED_COMPANION_ACTIONS` 与 `RESTRICTED_CONFIG_KEYS` 拦截；
-  - 重度宿主兼容与词汇映射：托管原生扩展、DOM module 劫持与 Veridis-Rewrite 杀八股均默认关闭、显式 Opt-in；
+  - 重度宿主兼容与词汇映射：宿主挂载总开关 `allowHostDomHelperMount` 桌面端默认开启（手机端强制禁用，单个托管扩展导入默认关闭，空 `#extensionsMenuButton` 自动隐藏）；Veridis-Rewrite 杀八股默认关闭、显式 Opt-in；
   - 智能体清单：7 个 `plugin/agents/*.md` 保持 `excludeDefaultComponents: false`；加强版保留 `1o-11`；导演俏皮 `喵～` 进度便签规则不可误删；
   - 严禁提交未跟踪目录 `台账内容/`、`dist-release/` 及私人角色卡/预设文件。
 - **环境约束**：Windows PowerShell 5.1 不支持 `&&` / `||`（用 `;` 并检查 `$LASTEXITCODE`）；远端 git/gh 操作配置 `$env:HTTPS_PROXY` / `$env:HTTP_PROXY`（`http://127.0.0.1:7897`）。
 
 ## 3. 下一步计划（按优先级）
-1. 视日常使用反馈微调杀八股词汇映射（Veridis-Rewrite）与移动端伴侣 PWA 体验（如可选固定域名隧道指南）。
+1. 视日常使用反馈微调杀八股词汇映射（Veridis-Rewrite）、冷启动卡片摘要索引缓存（降低首屏 `story_open_panel` 耗时）与移动端伴侣 PWA 体验。
 2. 视维护节奏按业务域拆分 `mcp-server.ts`（6,400+ 行）与 `App.tsx`（6,760+ 行）瘦身，降低单文件维护复杂度。
 3. 视需求评估外置 API 流式写手、脚本绑定提示词或 ERA 变量框架。
 

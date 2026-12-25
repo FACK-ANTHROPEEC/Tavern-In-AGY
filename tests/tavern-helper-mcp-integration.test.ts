@@ -56,15 +56,15 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     return (res?._meta?.ui?.csp?.resourceDomains as string[]) ?? [];
   }
 
-  it('supports allowHostDomHelperMount config toggle with default false', async () => {
+  it('supports allowHostDomHelperMount config toggle with default true', async () => {
     const boot = await call('story_app_update_config', {});
-    expect(boot.config.allowHostDomHelperMount).toBe(false);
-
-    const enabled = await call('story_app_update_config', { allowHostDomHelperMount: true });
-    expect(enabled.config.allowHostDomHelperMount).toBe(true);
+    expect(boot.config.allowHostDomHelperMount).toBe(true);
 
     const disabled = await call('story_app_update_config', { allowHostDomHelperMount: false });
     expect(disabled.config.allowHostDomHelperMount).toBe(false);
+
+    const enabled = await call('story_app_update_config', { allowHostDomHelperMount: true });
+    expect(enabled.config.allowHostDomHelperMount).toBe(true);
   });
 
   it('imports, toggles, and deletes global helper scripts (BOM, dedupe, distinct explicit id, index-only, synthetic CE-6, uploadId, CSP)', async () => {

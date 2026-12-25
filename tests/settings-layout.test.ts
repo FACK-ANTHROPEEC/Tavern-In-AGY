@@ -129,16 +129,16 @@ describe('settings layout: executor rows and themed text inputs', () => {
 });
 
 describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () => {
-  it('defines the five functional groups and switches on stateSubTab', () => {
+  it('defines the six functional groups and switches on stateSubTab', () => {
     expect(appSrc).toContain(
-      "const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview')",
+      "const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect'>('overview')",
     );
     const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
-    for (const group of ['overview', 'appearance', 'text', 'runtime', 'connect']) {
+    for (const group of ['overview', 'appearance', 'text', 'runtime', 'extensions', 'connect']) {
       expect(stateTabSrc).toContain(`setStateSubTab('${group}')`);
       expect(stateTabSrc).toContain(`stateSubTab === '${group}' && (`);
     }
-    for (const label of ['📊 状态总览', '🎨 外观与阅读', '🧹 文本处理', '🧠 运行与存档', '🔌 外部连接']) {
+    for (const label of ['📊 状态总览', '🎨 外观与阅读', '🧹 文本处理', '🧠 运行与存档', '🧩 扩展与插件', '🔌 外部连接']) {
       expect(stateTabSrc).toContain(label);
     }
   });
@@ -146,7 +146,7 @@ describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () =>
   it('keeps each remaining settings card inside exactly one group', () => {
     const stateTabSrc = appSrc.slice(appSrc.indexOf("tab === 'state' && ("));
     const groupBlocks: Record<string, string> = {};
-    const markers = ['overview', 'text', 'connect', 'appearance', 'runtime'];
+    const markers = ['overview', 'text', 'extensions', 'connect', 'appearance', 'runtime'];
     const starts = markers.map((g) => stateTabSrc.indexOf(`stateSubTab === '${g}' && (`));
     for (let i = 0; i < markers.length; i++) {
       const start = starts[i];
@@ -158,8 +158,13 @@ describe('settings layout: 状态与设置 uses top sub-tabs like 记忆', () =>
     expect(groupBlocks.overview).toContain('基础状态栏');
     expect(groupBlocks.text).toContain('<SensitiveFilterSettings');
     expect(groupBlocks.text).toContain('<PromptPaddingSettings');
+    expect(groupBlocks.extensions).toContain('扩展与宿主挂载总开关');
+    expect(groupBlocks.extensions).toContain('allowHostDomHelperMount');
+    expect(groupBlocks.extensions).toContain('<ManagedExtensionsSettings');
+    expect(appSrc).toContain('hidden={!extMenuHasItems}');
     expect(groupBlocks.connect).toContain('<ImBridgeSettings');
     expect(groupBlocks.connect).toContain('allowExternalApiProxy');
+    expect(groupBlocks.connect).not.toContain('<ManagedExtensionsSettings');
     expect(groupBlocks.appearance).toContain('外观与页面尺寸');
     expect(groupBlocks.appearance).toContain("Author&apos;s Note");
     expect(groupBlocks.appearance).toContain('剧情渲染与世界书设置');

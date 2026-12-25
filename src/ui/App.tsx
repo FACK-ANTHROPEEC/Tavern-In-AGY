@@ -476,7 +476,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.14.1';
+const UI_VERSION = '0.14.2';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -574,6 +574,8 @@ export function AppView() {
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
   const [extMenuOpen, setExtMenuOpen] = useState(false);
+  const [extMenuHasItems, setExtMenuHasItems] = useState(false);
+  const extMenuRef = useRef<HTMLDivElement | null>(null);
   const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
   const latestDataForProxyRef = useRef<BootstrapData | null>(null);
   latestDataForProxyRef.current = data;
@@ -606,7 +608,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
-  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'connect'>('overview');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -2805,7 +2807,8 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
 
-  const hostDomModulePatchEnabled = !companionMode && Boolean(data?.config.allowHostDomHelperMount);
+  const hostMountEnabled = !companionMode && Boolean(data) && data!.config.allowHostDomHelperMount !== false;
+  const hostDomModulePatchEnabled = hostMountEnabled;
   const userDisplayRegexScripts = useMemo(
     () =>
       (data?.activeDisplayRegexScripts ?? []).filter(
@@ -2935,7 +2938,7 @@ export function AppView() {
         clearManagedExtAttempted(ext.id);
       }
     }
-    if (!data?.config.allowHostDomHelperMount) {
+    if (!hostMountEnabled) {
       clearManagedExtAttempted();
       return;
     }
@@ -3014,7 +3017,27 @@ export function AppView() {
         }
       })();
     }
-  }, [data?.config.allowHostDomHelperMount, enabledManagedExtSig, clearManagedExtAttempted, eventSource]);
+  }, [hostMountEnabled, enabledManagedExtSig, clearManagedExtAttempted, eventSource]);
+
+  useEffect(() => {
+    if (!hostMountEnabled || tab !== 'chat') {
+      setExtMenuHasItems(false);
+      setExtMenuOpen(false);
+      return;
+    }
+    const el = extMenuRef.current;
+    if (!el) return;
+    const sync = () => {
+      const hasItems = el.childElementCount > 0 || Boolean(el.textContent?.trim());
+      setExtMenuHasItems(hasItems);
+      if (!hasItems) setExtMenuOpen(false);
+    };
+    sync();
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(sync);
+    observer.observe(el, { childList: true, subtree: true, characterData: true });
+    return () => observer.disconnect();
+  }, [hostMountEnabled, tab]);
 
   const cardRegexRevision = activeCard?.regexRevision;
 
@@ -3695,7 +3718,7 @@ export function AppView() {
   );
 
   const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope = data.config.allowHostDomHelperMount && activeCard && runtimeFrontend?.helperScripts.length
+  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
     ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
     : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
@@ -3851,7 +3874,7 @@ export function AppView() {
         </dialog>
       )}
       <div id="form_sheld" style={{ display: 'contents' }} />
-      {!companionMode && data.config.allowHostDomHelperMount && <div id="sheld" style={{ display: 'contents' }} />}
+      {hostMountEnabled && <div id="sheld" style={{ display: 'contents' }} />}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -4496,13 +4519,15 @@ export function AppView() {
         <>
           <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
             <div id="qr--bar" className="script-shortcuts">
-              {!companionMode && data.config.allowHostDomHelperMount && (
+              {hostMountEnabled && (
                 <button
                   type="button"
                   id="extensionsMenuButton"
                   className="btn btn-xs"
                   title="打开宿主扩展菜单 (#extensionsMenu)"
                   aria-expanded={extMenuOpen}
+                  hidden={!extMenuHasItems}
+                  style={extMenuHasItems ? undefined : { display: 'none' }}
                   onClick={() => setExtMenuOpen((v) => !v)}
                 >
                   🧩 扩展菜单
@@ -4523,12 +4548,13 @@ export function AppView() {
                 ));
               })}
             </div>
-            {!companionMode && data.config.allowHostDomHelperMount && (
+            {hostMountEnabled && (
               <div
+                ref={extMenuRef}
                 id="extensionsMenu"
-                hidden={!extMenuOpen}
+                hidden={!extMenuOpen || !extMenuHasItems}
                 style={{
-                  display: extMenuOpen ? 'flex' : 'none',
+                  display: extMenuOpen && extMenuHasItems ? 'flex' : 'none',
                   flexDirection: 'column',
                   gap: 4,
                   padding: '6px 8px',
@@ -5946,6 +5972,14 @@ export function AppView() {
                   >
                     🧠 运行与存档
                   </button>
+                  {!companionMode && (
+                    <button
+                      className={`btn btn-xs ${stateSubTab === 'extensions' ? 'btn-primary' : ''}`}
+                      onClick={() => setStateSubTab('extensions')}
+                    >
+                      🧩 扩展与插件{hostMountEnabled ? ' ●' : ''}
+                    </button>
+                  )}
                   <button
                     className={`btn btn-xs ${stateSubTab === 'connect' ? 'btn-primary' : ''}`}
                     onClick={() => setStateSubTab('connect')}
@@ -6176,38 +6210,36 @@ export function AppView() {
                 </>
               )}
 
-              {stateSubTab === 'connect' && (
+              {!companionMode && stateSubTab === 'extensions' && (
                 <>
-              <div className="card-box">
-                <div className="row">
-                  <span className="muted">允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）</span>
-                  <label className="st-switch" title="允许卡片脚本转发自定义外部模型 API">
-                    <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
-                      disabled={pendingProxySetting !== null}
-                      onChange={async e => {
-                        const enabled = e.currentTarget.checked;
-                        setPendingProxySetting(enabled);
-                        try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
-                        finally { setPendingProxySetting(null); }
-                      }} />
-                    <span className="st-slider" />
-                  </label>
-                </div>
-                <div className="row">
-                  <span className="muted">允许助手脚本在正文下方挂载交互面板（全局生效，仅在信任已启用的脚本时开启）</span>
-                  <label className="st-switch" title="允许助手脚本在正文下方挂载交互面板">
-                    <input type="checkbox" checked={Boolean(data.config.allowHostDomHelperMount)}
-                      onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })} />
-                    <span className="st-slider" />
-                  </label>
-                </div>
-              </div>
+                  <div className="card-box">
+                    <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <strong>🧩 扩展与宿主挂载总开关</strong>
+                      <div className="row" style={{ gap: 8, alignItems: 'center' }}>
+                        <span className="muted" style={{ fontSize: 12 }}>
+                          {hostMountEnabled ? '已开启' : '已关闭'}
+                        </span>
+                        <label className="st-switch" title="扩展与宿主挂载总开关">
+                          <input
+                            type="checkbox"
+                            checked={hostMountEnabled}
+                            onChange={e => void callTool('story_app_update_config', { allowHostDomHelperMount: e.currentTarget.checked })}
+                          />
+                          <span className="st-slider" />
+                        </label>
+                      </div>
+                    </div>
+                    <div className="muted" style={{ marginTop: 6, lineHeight: 1.55 }}>
+                      功能说明：一键控制原生 SillyTavern 前端扩展与角色卡助手脚本的宿主挂载能力（正文下方交互面板、扩展菜单与扩展设置槽）；关闭后将完全停用第三方扩展加载与宿主模块改写。
+                    </div>
+                    <div className="muted" style={{ marginTop: 4, lineHeight: 1.55 }}>
+                      性能提示：开启本开关本身几乎无额外开销；实际内存与帧率占用取决于你启用的扩展数量及扩展自身的复杂度，不需要时可随时一键关闭。
+                    </div>
+                  </div>
 
-              {!companionMode && (
-                <>
                   <ManagedExtensionsSettings
                     extensions={data.managedExtensions ?? []}
-                    hostMountEnabled={Boolean(data.config.allowHostDomHelperMount)}
+                    hostMountEnabled={hostMountEnabled}
                     loadedIds={loadedManagedExtIds}
                     errors={managedExtErrors}
                     busy={regexBusy || Boolean(data.panelPreview)}
@@ -6240,7 +6272,7 @@ export function AppView() {
                       }
                     }}
                   />
-                  {data.config.allowHostDomHelperMount && (
+                  {hostMountEnabled && (
                     <>
                       <div id="extensions_settings" />
                       <div id="extensions_settings2" />
@@ -6248,6 +6280,25 @@ export function AppView() {
                   )}
                 </>
               )}
+
+              {stateSubTab === 'connect' && (
+                <>
+              <div className="card-box">
+                <div className="row">
+                  <span className="muted">允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）</span>
+                  <label className="st-switch" title="允许卡片脚本转发自定义外部模型 API">
+                    <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
+                      disabled={pendingProxySetting !== null}
+                      onChange={async e => {
+                        const enabled = e.currentTarget.checked;
+                        setPendingProxySetting(enabled);
+                        try { await callTool('story_app_update_config', { allowExternalApiProxy: enabled }); }
+                        finally { setPendingProxySetting(null); }
+                      }} />
+                    <span className="st-slider" />
+                  </label>
+                </div>
+              </div>
 
               {!companionMode ? (
                 <>

@@ -68,11 +68,11 @@ export function ManagedExtensionsSettings({
         </div>
       </div>
       <div className="muted" style={{ marginTop: 4 }}>
-        支持直接导入原生 SillyTavern 前端扩展包（<code>.zip</code> 或多选 <code>manifest.json + .js + .css</code>），默认关闭以确保安全，启用前需开启上方「允许助手脚本在正文下方挂载交互面板」。
+        支持直接导入原生 SillyTavern 前端扩展包（<code>.zip</code> 或多选 <code>manifest.json + .js + .css</code>）。新导入扩展默认未启用，可按需勾选；如需停用全部扩展与宿主挂载，可关闭上方总开关。
       </div>
       {!hostMountEnabled && extensions.length > 0 && (
         <div className="muted" style={{ marginTop: 6, color: 'var(--ink-warn, #d69e2e)' }}>
-          当前未开启宿主 DOM 挂载权限，已启用的托管扩展暂不会注入。
+          当前总开关处于关闭状态，已勾选的扩展暂不会加载运行。
         </div>
       )}
       {extensions.length === 0 ? (

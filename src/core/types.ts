@@ -761,7 +761,7 @@ export type UserPersonaChange =
 export interface TavernConfig {
   enabled: boolean;
   allowExternalApiProxy?: boolean;
-  /** Explicit opt-in allowing trusted TavernHelper scripts to mount host DOM widgets/popups/extensions menu (default false) */
+  /** Allows TavernHelper scripts and managed ST extensions to mount host DOM widgets/popups/extensions menu (default true) */
   allowHostDomHelperMount?: boolean;
   userName: string;
   userPersona: string;
@@ -1233,7 +1233,7 @@ export function createDefaultConfig(): TavernConfig {
   return {
     enabled: true,
     allowExternalApiProxy: false,
-    allowHostDomHelperMount: false,
+    allowHostDomHelperMount: true,
     userName: 'User',
     userPersona: '',
     activeCardId: null,
