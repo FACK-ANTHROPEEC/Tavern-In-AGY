@@ -483,13 +483,15 @@ export function foldUnknownCustomTags(
  * Defends against slash-separated attributes (`<img src=x/onerror=...>`, `<svg/onload=...>`),
  * embedded active containers (`<iframe>`, `<object>`, `<embed>`), and entity-encoded `javascript:` URIs.
  */
+const CSS_AT_IMPORT_RE = /@import\s+(?:url\([^)]*\)|"[^"]*"|'[^']*'|[^;])*(?:;|$)/gi;
+
 export function sanitizeStaticHtml(html: string): string {
   return html
     .replace(/<(script|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<(script|iframe|object|embed)\b[^>]*\/?>/gi, '')
     .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (full, css: string) => {
       if (/javascript:|expression\s*\(/i.test(css)) return '';
-      const stripped = css.replace(/@import\b[^;]*(?:;|$)/gi, '').trim();
+      const stripped = css.replace(CSS_AT_IMPORT_RE, '').trim();
       return stripped ? `<style>${stripped}</style>` : '';
     })
     .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
@@ -601,7 +603,7 @@ function isLightweightInlineStyleOnly(html: string): boolean {
     if (block.length > 2500) return false;
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
     if (/javascript:|expression\s*\(/i.test(inner)) return false;
-    const innerNoImport = inner.replace(/@import\b[^;]*(?:;|$)/gi, '');
+    const innerNoImport = inner.replace(CSS_AT_IMPORT_RE, '');
     // Reject global page-level or bare element selectors that could leak into the host reader UI
     const strippedCss = stripAtRulesForSelectorCheck(innerNoImport.replace(/\/\*[\s\S]*?\*\//g, ''));
     const selectorRe = /(?:^|\})\s*([^{}@]+)\{/g;

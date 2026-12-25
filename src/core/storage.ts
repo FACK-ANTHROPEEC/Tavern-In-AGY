@@ -1149,6 +1149,13 @@ export class TavernStorage {
       if (entries.length >= MAX_FILES) {
         throw new Error(`ZIP 扩展包文件数量超过上限 (${MAX_FILES})`);
       }
+      if (
+        compSize === 0xffffffff ||
+        uncompSize === 0xffffffff ||
+        localHeaderOffset === 0xffffffff
+      ) {
+        throw new Error(`暂不支持 ZIP64 扩展条目: ${rawName}`);
+      }
       if (uncompSize > MAX_TOTAL_BYTES || totalBytes + uncompSize > MAX_TOTAL_BYTES) {
         throw new Error('ZIP 扩展包解压体积超过 30 MB 安全上限');
       }
@@ -1158,6 +1165,9 @@ export class TavernStorage {
       const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
       const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
       const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      if (dataStart > zipBuf.length || dataStart + compSize > zipBuf.length) {
+        throw new Error(`ZIP 条目数据区越界: ${rawName}`);
+      }
       const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
       let data: Buffer;
       if (compression === 0) {
@@ -1215,21 +1225,35 @@ export class TavernStorage {
     files: Array<{ name: string; content: string; encoding?: 'utf8' | 'base64' }>,
     fallbackName = 'custom-extension',
   ): { info: ManagedExtensionInfo; warning?: string } {
+    const MAX_TOTAL_BYTES = 30 * 1024 * 1024;
+    const MAX_FILES = 600;
     if (!Array.isArray(files) || files.length === 0) {
       throw new Error('请选择至少一个扩展文件（.js / manifest.json / .css）');
     }
+    if (files.length > MAX_FILES) {
+      throw new Error(`扩展文件数量超过上限 (${MAX_FILES})`);
+    }
     const scopedFiles: Array<{ relPath: string; data: Buffer }> = [];
+    let totalBytes = 0;
     for (const f of files) {
-      const cleanRel = String(f.name || '')
-        .replace(/\\/g, '/')
+      const rawName = String(f.name || '').replace(/\\/g, '/').trim();
+      if (!rawName || /^[A-Za-z]:/.test(rawName)) continue;
+      const cleanRel = rawName
         .split('/')
-        .filter((p) => p && p !== '.' && p !== '..')
+        .filter((p) => p && p !== '.' && p !== '..' && !/^[A-Za-z]:$/.test(p))
         .join('/');
       if (!cleanRel) continue;
       const data = f.encoding === 'base64'
         ? Buffer.from(String(f.content || '').replace(/^data:[^;]+;base64,/, ''), 'base64')
         : Buffer.from(String(f.content || ''), 'utf8');
+      totalBytes += data.byteLength;
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        throw new Error('扩展文件总体积超过 30 MB 安全上限');
+      }
       scopedFiles.push({ relPath: cleanRel, data });
+    }
+    if (scopedFiles.length === 0) {
+      throw new Error('未发现有效的扩展文件');
     }
     return this.writeManagedExtensionBundle(scopedFiles, fallbackName);
   }
@@ -1275,7 +1299,7 @@ export class TavernStorage {
     const baseDir = this.subPath('managed-extensions');
     fs.mkdirSync(baseDir, { recursive: true });
     const targetDir = path.resolve(baseDir, extId);
-    if (!targetDir.startsWith(path.resolve(baseDir) + path.sep)) {
+    if (!TavernStorage.isPathInsideDir(baseDir, targetDir)) {
       throw new Error('非法的扩展 ID');
     }
     const stagingDir = path.resolve(baseDir, `.tmp-${extId}-${Date.now()}`);
@@ -1283,14 +1307,14 @@ export class TavernStorage {
     try {
       for (const f of files) {
         const dest = path.resolve(stagingDir, f.relPath);
-        if (!dest.startsWith(stagingDir + path.sep)) continue;
+        if (!TavernStorage.isPathInsideDir(stagingDir, dest)) continue;
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, f.data);
       }
       if (fs.existsSync(targetDir)) {
         fs.rmSync(targetDir, { recursive: true, force: true });
       }
-      fs.renameSync(stagingDir, targetDir);
+      renameWithRetry(stagingDir, targetDir);
     } catch (err) {
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
       throw err;
@@ -1318,7 +1342,7 @@ export class TavernStorage {
     if (!safeExtId || safeExtId.includes('..')) return false;
     const baseDir = path.resolve(this.subPath('managed-extensions'));
     const targetDir = path.resolve(baseDir, safeExtId);
-    if (!targetDir.startsWith(baseDir + path.sep)) return false;
+    if (!TavernStorage.isPathInsideDir(baseDir, targetDir)) return false;
     let deleted = false;
     if (fs.existsSync(targetDir)) {
       fs.rmSync(targetDir, { recursive: true, force: true });

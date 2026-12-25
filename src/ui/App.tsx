@@ -476,7 +476,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.14.0';
+const UI_VERSION = '0.14.1';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -2805,7 +2805,18 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
 
-  const hostDomModulePatchEnabled = Boolean(data?.config.allowHostDomHelperMount);
+  const hostDomModulePatchEnabled = !companionMode && Boolean(data?.config.allowHostDomHelperMount);
+  const userDisplayRegexScripts = useMemo(
+    () =>
+      (data?.activeDisplayRegexScripts ?? []).filter(
+        (s) =>
+          !s.disabled &&
+          Boolean(s.findRegex?.trim()) &&
+          !(s.promptOnly && !s.markdownOnly) &&
+          (s.strictPlacement || s.placement?.length ? s.placement?.includes(1) : true),
+      ),
+    [data?.activeDisplayRegexScripts],
+  );
   useLayoutEffect(() => {
     if (!hostDomModulePatchEnabled) return;
 
@@ -3840,7 +3851,7 @@ export function AppView() {
         </dialog>
       )}
       <div id="form_sheld" style={{ display: 'contents' }} />
-      {data.config.allowHostDomHelperMount && <div id="sheld" style={{ display: 'contents' }} />}
+      {!companionMode && data.config.allowHostDomHelperMount && <div id="sheld" style={{ display: 'contents' }} />}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -4270,8 +4281,8 @@ export function AppView() {
                 includeUserFull &&
                 enableRegexBeautify &&
                 userText.length > 0 &&
-                displayRegexList.length > 0 &&
-                applyRegexScripts(userText, displayRegexList, {
+                userDisplayRegexScripts.length > 0 &&
+                applyRegexScripts(userText, userDisplayRegexScripts, {
                   placement: 1,
                   target: 'display',
                   depth,
@@ -4485,7 +4496,7 @@ export function AppView() {
         <>
           <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
             <div id="qr--bar" className="script-shortcuts">
-              {data.config.allowHostDomHelperMount && (
+              {!companionMode && data.config.allowHostDomHelperMount && (
                 <button
                   type="button"
                   id="extensionsMenuButton"
@@ -4512,7 +4523,7 @@ export function AppView() {
                 ));
               })}
             </div>
-            {data.config.allowHostDomHelperMount && (
+            {!companionMode && data.config.allowHostDomHelperMount && (
               <div
                 id="extensionsMenu"
                 hidden={!extMenuOpen}

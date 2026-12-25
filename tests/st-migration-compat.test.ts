@@ -23,7 +23,7 @@ import { BLOCKED_COMPANION_ACTIONS } from '../src/agy/companion-web.js';
 import { commitStoryTurn } from '../src/agy/commit-turn.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
-import { applyRegexScripts, splitFloorSegments } from '../src/core/regex-engine.js';
+import { applyRegexScripts, sanitizeStaticHtml, splitFloorSegments } from '../src/core/regex-engine.js';
 import { isHelperScriptImportJson, parseHelperScriptImportJson } from '../src/core/tavern-helper-compat.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import {
@@ -1086,5 +1086,31 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(rewritten.patchedJs).toContain('__TAVERN_EXT_META_URL__');
     expect(storage.deleteManagedExtension('demo-st-ext')).toBe(true);
     expect(storage.listManagedExtensions()).toHaveLength(0);
+  });
+
+  it('enforces file-count/drive-letter limits on raw extension import and strips quoted semicolons in CSS @import', () => {
+    const dir = makeTempDir('tavern-ext-limits-');
+    const storage = new TavernStorage(dir);
+
+    // Reject Windows drive-letter paths when no valid files remain
+    expect(() =>
+      storage.installManagedExtensionFiles([
+        { name: 'C:\\Windows\\System32\\evil.js', content: 'console.log(1);' },
+      ]),
+    ).toThrow(/未发现有效/);
+
+    // Reject excessive file counts (> 600)
+    const tooMany = Array.from({ length: 601 }, (_, i) => ({
+      name: `f${i}.js`,
+      content: 'export {};',
+    }));
+    expect(() => storage.installManagedExtensionFiles(tooMany)).toThrow(/上限/);
+
+    // Strip @import containing quoted semicolons while keeping safe scoped CSS
+    const dirtyHtml = '<style>@import url("https://evil.example/a;b.css"); .ok { color: #333; }</style><div class="ok">hi</div>';
+    const clean = sanitizeStaticHtml(dirtyHtml);
+    expect(clean).not.toContain('@import');
+    expect(clean).not.toContain('evil.example');
+    expect(clean).toContain('.ok { color: #333; }');
   });
 });
