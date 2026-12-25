@@ -80,7 +80,7 @@ const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0
  * even in a window opened before that definition was installed.
  */
 const PROGRESS_NOTE_HINT =
-  ' If you post a progress note in the main window while waiting, write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
+  ' If you post a progress note in the main window, emit it ONLY once right alongside the `invoke_subagent` / `send_message` call, and after the tool returns end the turn silently with no visible text (never repeat or post a second progress note while waiting). Write it warm and playful — one emoji at the start and a cute ending such as `喵～` (for example `🎨 正在进行剧情规划喵～，请稍等一下下～`) — and leave out internals: no ids (jobId, turnId), no tool, agent or type names (story-writer-enhanced, story-plot-planner, send_message, pullAnalyzerJob, story_update_state), no tags (PLOT_READY, PENDING_ANALYSIS …), no file paths.';
 
 function isSidePanePlaceholder(text: string): boolean {
   return SIDE_PANE_PLACEHOLDER_RE.test(text.trim());
@@ -462,7 +462,7 @@ export function handlePreInvocation(
             {
               systemMessage: {
                 systemMessage:
-                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then reply with a concise 1-line summary.`,
+                  `[Story Director · Analysis Router] There are ${freshBgQueue.count} queued background archive analysis task(s). Do NOT dispatch story-writer. Dispatch \`${analyzerType}\` via invoke_subagent(TypeName="${analyzerType}", Role="Story Background Analyzer", Model="${analyzerModel}", Prompt="${ANALYZER_PROMPT_MARKER} 执行当前待处理的后台档案分析任务，并通过 story_update_state 提交结果。"), wait for completion, kill the subagent, repeat while [REMAINING:N] > 0 and the reply does not carry [BUDGET_EXHAUSTED], then reply with a concise 1-line summary.${PROGRESS_NOTE_HINT}`,
               },
             },
           ],

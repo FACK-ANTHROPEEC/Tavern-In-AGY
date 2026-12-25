@@ -108,6 +108,7 @@ import {
   type CharacterCard,
   type ImBridgeConfig,
   type Lorebook,
+  type LorebookEntry,
   type MvuCommand,
   type Preset,
   type RegexScript,
@@ -447,6 +448,17 @@ function extractActiveScopedVariables(
   };
 }
 
+function getEntryDisplayIndex(e: LorebookEntry): number | undefined {
+  const direct = e.nativeFields?.displayIndex;
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  const ext = e.nativeFields?.extensions;
+  if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+    const nested = (ext as Record<string, unknown>).display_index;
+    if (typeof nested === 'number' && Number.isFinite(nested)) return nested;
+  }
+  return undefined;
+}
+
 function summarizeHelperScript(script: TavernHelperScript, index: number) {
   const contentHash = helperContentHash(script.content);
   return {
@@ -568,15 +580,19 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
         embeddedLorebookEntries: isActiveCard
-          ? (c.embeddedLorebook?.entries ?? []).map((e) => ({
-              uid: e.uid,
-              entryKey: worldInfoEntryKey(e),
-              comment: e.comment,
-              keys: e.keys,
-              constant: e.constant,
-              enabled: e.enabled,
-              order: e.order,
-            }))
+          ? (c.embeddedLorebook?.entries ?? []).map((e) => {
+              const displayIndex = getEntryDisplayIndex(e);
+              return {
+                uid: e.uid,
+                entryKey: worldInfoEntryKey(e),
+                comment: e.comment,
+                keys: e.keys,
+                constant: e.constant,
+                enabled: e.enabled,
+                order: e.order,
+                ...(displayIndex !== undefined ? { displayIndex } : {}),
+              };
+            })
           : undefined,
         hasFrontendHtml: Boolean(
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
@@ -1425,6 +1441,7 @@ function serializeWorldbookEntryForSandbox(e: Lorebook['entries'][number]) {
     selective: e.selective,
     selective_logic: e.selectiveLogic,
     order: e.order,
+    ...(getEntryDisplayIndex(e) !== undefined ? { displayIndex: getEntryDisplayIndex(e) } : {}),
     position: e.position,
     depth: e.depth,
     role: e.role,
@@ -1998,15 +2015,19 @@ registerAppAction(
               entryCount: normalizedEntries.length,
               constantCount,
               embeddedEntries: changed
-                ? normalizedEntries.map((e) => ({
-                    uid: e.uid,
-                    entryKey: worldInfoEntryKey(e),
-                    comment: e.comment,
-                    keys: e.keys,
-                    constant: e.constant,
-                    enabled: e.enabled,
-                    order: e.order,
-                  }))
+                ? normalizedEntries.map((e) => {
+                    const displayIndex = getEntryDisplayIndex(e);
+                    return {
+                      uid: e.uid,
+                      entryKey: worldInfoEntryKey(e),
+                      comment: e.comment,
+                      keys: e.keys,
+                      constant: e.constant,
+                      enabled: e.enabled,
+                      order: e.order,
+                      ...(displayIndex !== undefined ? { displayIndex } : {}),
+                    };
+                  })
                 : undefined,
             }
           : buildBootstrapPayload(),
@@ -3776,6 +3797,7 @@ registerAppAction(
     storyLog.deleteSlot(storyKey);
     storage.deleteChatAnalysisLorebook(storyKey);
     storage.deleteStoryAnalyzerState(storyKey);
+    storage.deleteStoryDirectorState(storyKey);
     storage.deleteStoryTableDatabase(storyKey);
     const sessionForCleanup = storage.getSession(DEFAULT_SESSION_ID);
     if (sessionForCleanup.scopedVariables) {

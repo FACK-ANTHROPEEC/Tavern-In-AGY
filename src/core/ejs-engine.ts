@@ -97,6 +97,22 @@ function resolveVendorFilePaths(): { lodashPath: string; ejsPath: string } {
   return { lodashPath, ejsPath };
 }
 
+declare const __TAVERN_INLINE_VENDOR__: { lodash: string; ejs: string } | undefined;
+
+function loadVendorScripts(): { lodashSrc: string; ejsSrc: string } {
+  if (typeof __TAVERN_INLINE_VENDOR__ !== 'undefined' && __TAVERN_INLINE_VENDOR__) {
+    return {
+      lodashSrc: __TAVERN_INLINE_VENDOR__.lodash,
+      ejsSrc: __TAVERN_INLINE_VENDOR__.ejs,
+    };
+  }
+  const paths = resolveVendorFilePaths();
+  return {
+    lodashSrc: fs.readFileSync(paths.lodashPath, 'utf8'),
+    ejsSrc: fs.readFileSync(paths.ejsPath, 'utf8'),
+  };
+}
+
 function buildSandboxBootstrapScript(lodashSrc: string, ejsSrc: string): string {
   return `
 var window = globalThis;
@@ -394,13 +410,11 @@ export async function initEjsSandbox(): Promise<void> {
   if (isEjsSandboxReady()) return;
   if (initPromise) return initPromise;
   initPromise = (async () => {
-    const [qjs, paths] = await Promise.all([
+    const [qjs, scripts] = await Promise.all([
       getQuickJS(),
-      Promise.resolve().then(() => resolveVendorFilePaths()),
+      Promise.resolve().then(() => loadVendorScripts()),
     ]);
-    const lodashSrc = fs.readFileSync(paths.lodashPath, 'utf8');
-    const ejsSrc = fs.readFileSync(paths.ejsPath, 'utf8');
-    cachedBootstrapScript = buildSandboxBootstrapScript(lodashSrc, ejsSrc);
+    cachedBootstrapScript = buildSandboxBootstrapScript(scripts.lodashSrc, scripts.ejsSrc);
     cachedQuickJS = qjs;
   })();
   try {

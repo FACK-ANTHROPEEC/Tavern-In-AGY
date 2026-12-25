@@ -27,6 +27,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   const [input, setInput] = useState('');
   const [query, setQuery] = useState('');
   const [pendingReplaceId, setPendingReplaceId] = useState<string | null>(null);
+  const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
   const [favoriteIds, setFavoriteIds] = useState<ReadonlySet<string> | null>(null);
   const [onlyFavorites, setOnlyFavorites] = useState(false);
   const [favoriteBusy, setFavoriteBusy] = useState(false);
@@ -100,6 +101,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
     const idSet = new Set(cards.map(({ id }) => id));
     avatarCache.current.retain(idSet);
     setPendingReplaceId((cur) => (cur && idSet.has(cur) ? cur : null));
+    setPendingDeleteId((cur) => (cur && idSet.has(cur) ? cur : null));
   }, [cards]);
 
   useEffect(() => {
@@ -159,6 +161,7 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
   function applySearch(value: string) {
     setQuery(value);
     setRequestedPage(0);
+    setPendingDeleteId(null);
   }
 
   function setFavoriteFilter(next: boolean) {
@@ -316,12 +319,19 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                         aria-expanded={pendingReplaceId === card.id}
                         aria-label={`更新 ${card.name}`}
                         title="用新版角色卡覆盖此卡（保留所有聊天记录与存档）"
-                        onClick={() => setPendingReplaceId((cur) => (cur === card.id ? null : card.id))}>
+                        onClick={() => {
+                          setPendingDeleteId(null);
+                          setPendingReplaceId((cur) => (cur === card.id ? null : card.id));
+                        }}>
                         更新
                       </button>
                     )}
                     <button type="button" className="btn btn-danger" disabled={deleteDisabled || favoriteBusy}
-                      aria-label={`删除 ${card.name}`} onClick={() => onDelete(card.id)}>删</button>
+                      aria-label={`删除 ${card.name}`} aria-expanded={pendingDeleteId === card.id}
+                      onClick={() => {
+                        setPendingReplaceId(null);
+                        setPendingDeleteId((cur) => (cur === card.id ? null : card.id));
+                      }}>删</button>
                   </div>
                   {onReplace && pendingReplaceId === card.id && (
                     <div className="character-library-replace-confirm" role="region" aria-label={`确认更新 ${card.name}`}>
@@ -346,6 +356,27 @@ export function CharacterCardLibrary({ cards, activeId, avatarRefresh, activateD
                           />
                         </label>
                         <button type="button" className="btn" onClick={() => setPendingReplaceId(null)}>取消</button>
+                      </div>
+                    </div>
+                  )}
+                  {pendingDeleteId === card.id && (
+                    <div className="character-library-replace-confirm" role="region" aria-label={`确认删除 ${card.name}`}>
+                      <span>
+                        确定删除角色卡「<strong>{card.name}</strong>」吗？此操作<strong>不可恢复</strong>。
+                      </span>
+                      <span className="muted">
+                        除角色卡本体外，将级联删除该卡的<strong>全部聊天记录与所有存档槽</strong>、聊天/分析世界书、剧情状态、剧情导演与分析器状态、结构化数据库，并清除收藏、活跃槽位绑定及未完成的分析任务。
+                      </span>
+                      <div className="character-library-replace-actions">
+                        <button type="button" className="btn btn-danger"
+                          disabled={deleteDisabled || favoriteBusy}
+                          aria-label={`确认删除 ${card.name}`}
+                          onClick={() => {
+                            setPendingDeleteId(null);
+                            onDelete(card.id);
+                          }}>确认删除（含全部存档）</button>
+                        <button type="button" className="btn" disabled={deleteDisabled}
+                          onClick={() => setPendingDeleteId(null)}>取消</button>
                       </div>
                     </div>
                   )}

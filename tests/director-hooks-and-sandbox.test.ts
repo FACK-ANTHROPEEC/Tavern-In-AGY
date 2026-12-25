@@ -104,6 +104,12 @@ describe('Director Mode multi-agent hook lifecycle', () => {
       expect(dirPre1.injectSteps?.length).toBe(1);
       expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain('[Story Director · Turn Router]');
       expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain('TypeName="story-writer"');
+      expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain(
+        'ONLY once right alongside the `invoke_subagent` / `send_message` call',
+      );
+      expect(dirPre1.injectSteps?.[0].systemMessage.systemMessage).toContain(
+        'end the turn silently with no visible text',
+      );
       expect(storage.getSession('default').directorTurnState).toBe('dispatched');
       expect(storage.getSession('default').pendingDirectorInput).toBe('继续');
 

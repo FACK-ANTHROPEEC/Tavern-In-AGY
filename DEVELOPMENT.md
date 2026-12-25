@@ -58,7 +58,7 @@ TavernInAGY/
 │       ├── MvuTreeView.tsx        # 通用可折叠 stat_data 属性树
 │       ├── TavernFrontendHost.tsx # 通用侧边栏卡片前端美化 / 悬浮球舞台（全 iframe 沙箱，无 new Function）
 │       └── styles.css             # 暖深墨信纸横纹 + 宋体衬线 + 顶栏布局 + 滑块字号/行距变量绑定
-├── plugin/                        # AGY 插件清单模板（由 install:plugin 复制至全局插件目录，安装前自动清理旧 agents/skills）
+├── plugin/                        # AGY 插件清单模板（由安装器打包复制至全局插件目录并原子替换）
 │   ├── plugin.json                # 插件清单（版本与前后端保持一致）
 │   ├── mcp_config.json            # 挂载 dist/agy/mcp-server.js
 │   ├── hooks.json                 # SessionStart / PreInvocation（20s），另含 PreToolUse（5s）
@@ -70,7 +70,12 @@ TavernInAGY/
 │   ├── skills/rp/SKILL.md         # `/rp` 一键开玩与 `/rp off` 退出规范（单窗口零污染隔离）
 │   └── assets/logo.svg
 ├── README.md & LICENSE            # 公开安装文档（含 AI 助手自动安装说明、合规叠甲与生态致谢）与 Apache-2.0 协议
-├── scripts/install-plugin.mjs     # 一键安装至 ~/.gemini/config/plugins/tavern-in-agy（自动清理悬空软链、临时目录自动 --copy）
+├── scripts/install.mjs            # 独立免依赖安装器（源码检出自动 esbuild 打包后端 + 原子替换 + 失败回滚）
+├── scripts/install-plugin.mjs     # 兼容入口，直接转发给 scripts/install.mjs
+├── scripts/uninstall.mjs          # 卸载并干净注销 config.json / hooks.json（默认保留 plugin_data 用户数据）
+├── scripts/build-release.mjs      # 方案 A：esbuild 预打包后端（免 node_modules）并生成 .bundle.gz 与 Release .zip
+├── scripts/bump-version.mjs       # 一键同步 package.json / plugin.json / RUNTIME_VERSION / UI_VERSION 版本号
+├── lib/                           # 安装生命周期核心（atomic-fs 原子写、package 校验与 Zip 打包、lifecycle 安装/卸载/回滚）
 └── tests/                         # Vitest 单元与集成测试；使用项目测试样本，不提交私人素材
 ```
 
@@ -165,11 +170,24 @@ npm run build
 npm run build:backend
 
 # 安装/更新插件到 C:\Users\<user>\.gemini\config\plugins\tavern-in-agy
+# 内部走与 Release 相同的 esbuild 免 node_modules 预构建包 + staging/备份/原子替换/失败自动回滚，
+# 不会再在插件目录创建指向仓库的 node_modules junction；用户数据保存在 plugin_data 目录。
 npm run install:plugin
 
-# 从当前分支拉取、同步依赖、构建并更新安装
+# 卸载并干净注销配置（默认保留角色卡与存档；加 -- --purge-data 才会删除用户数据）
+npm run uninstall:plugin
+
+# 生成 GitHub Release 产物（dist-release/tavern-in-agy-v*.zip 与 .bundle.gz 及 .sha256）
+npm run build:release
+
+# 修改版本号（同步 4 处版本字段，发布 tag v* 前必须先跑）
+npm run bump:version -- 0.11.4
+
+# 从当前分支拉取、同步依赖并安装更新
 npm run update
 ```
+
+> **发行与版本规则**：推送 `v*` tag（如 `v0.11.4` 或预发布 `v0.11.4-beta.1`）会触发 `.github/workflows/release.yml`，先校验 tag 版本与 `package.json` 一致，再跑 typecheck / 全量测试 / `build:release`，最后通过 `gh release` 把 `.zip`、`.bundle.gz` 和 SHA-256 校验文件上传到该 tag 所在仓库的 GitHub Release。安装/卸载的用户侧说明见 [docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md)。
 
 > **热更新规则（务必牢记）**：
 > - 改了 `src/agy/mcp-server.ts`：构建安装后 **必须在 Antigravity 的 MCP Servers 设置中点击刷新/重启 `tavern-in-agy`**，否则旧 Node 进程会静默剥离新字段（曾导致 `directorMode` 按钮点不亮）。

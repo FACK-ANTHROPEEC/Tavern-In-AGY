@@ -8,7 +8,7 @@
 
 [![Release](https://img.shields.io/github/v/release/FACK-ANTHROPEEC/Tavern-In-AGY?style=flat-square&color=8b5e3c)](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/releases)
 [![License](https://img.shields.io/badge/License-Apache_2.0-5c7a67?style=flat-square)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-18%2B-4a6b82?style=flat-square)](https://nodejs.org/)
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-4a6b82?style=flat-square)](https://nodejs.org/)
 [![Antigravity](https://img.shields.io/badge/Antigravity-Native_Plugin-a36a43?style=flat-square)](#)
 
 **简体中文** | [English](./README.en.md)
@@ -98,49 +98,113 @@
 
 ---
 
-## 🚀 快速安装（适用于所有 Antigravity 用户）
+## 🚀 快速安装
 
-> **给 AI 助手（Antigravity Agent）的安装与更新说明**：  
-> 本插件是标准的本地目录插件（非 Marketplace 远端包）。请直接克隆到固定目录（建议 `~/Tavern-In-AGY`）并顺序执行下方命令。`npm run install:plugin` 会自动检测并在需要时重建 `dist/`，再将编译产物与配置一并放入 `~/.gemini/config/plugins/tavern-in-agy`（Antigravity 会**自动发现并默认启用**该本地插件，**无需调用任何受限的 Language Server RPC，也无需修改 `~/.gemini/config/config.json`**）。  
-> **⚠️ 更新防坑必读**：GitHub 仓库中的 `plugin/` 仅包含配置清单，**不包含编译产物 `dist/`**。帮用户更新时**严禁只拷贝 `plugin/` 目录**，必须执行 `npm run update`（或依次执行 `git pull` → `npm install` → `npm run build` → `npm run install:plugin`），否则会出现 `plugin.json` 版本号已升级但前后端仍停留在旧版的问题。
+### 环境要求
 
-### 前置要求
-- **Node.js 18+**（推荐 20+）与 **Git**
-- 最新版 **Google Antigravity**
+- **Google Antigravity**（最新版）
+- **Node.js 20+**（安装与卸载脚本优先使用系统 `node`，未安装时自动尝试 Antigravity 内置的 `agy-node`）
 
-### 3 步安装
+### 方式一：Antigravity Agent 自动安装（推荐）
+
+在 Antigravity 任意对话窗口发送以下提示词，即可自动完成下载、安装与校验（首次安装与覆盖更新通用）：
+
+```text
+请帮我安装（或更新）Antigravity 插件 TavernInAGY：
+1. 从 https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/releases 下载最新版的 tavern-in-agy-v*.zip（勿下载 Source code 归档），完整解压到临时目录。
+2. 在解压目录运行对应平台的安装脚本：
+   - Windows：powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   - macOS / Linux：sh ./install.sh
+3. 严禁修改或删除 ~/.gemini/antigravity/plugin_data/tavern-in-agy 中的用户数据，也不要强制退出 Antigravity。
+4. 校验 ~/.gemini/config/plugins/tavern-in-agy/plugin.json 与 .tavern-install.json 中的版本号一致后，提醒我重启 Antigravity。
+```
+
+更多自动化参数（如 `--json`、离线 `.bundle.gz` 包）与排障指引见 [docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md)。
+
+### 方式二：手动安装预构建发行包
+
+免编译、零 `node_modules` 依赖：
+
+1. 前往 [Releases](https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY/releases) 下载最新版的 **`tavern-in-agy-v<版本号>.zip`** 并完整解压到临时目录。
+2. 在解压目录中执行对应平台的安装脚本：
+
+```powershell
+# Windows (PowerShell)
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+```
 
 ```bash
-# 1. 克隆仓库（建议放在固定目录，方便后续一键更新）
+# macOS / Linux
+sh ./install.sh
+```
+
+> [!IMPORTANT]
+> 请下载发行包 **`tavern-in-agy-v*.zip`**，**不要**下载 GitHub 自动生成的 `Source code` 归档，也**不要**直接拷贝源码中的 `plugin/` 目录覆盖安装（源码 `plugin/` 不含预编译的 `dist/` 产物）。
+
+### 方式三：从源码构建安装（开发者）
+
+```bash
 git clone https://github.com/FACK-ANTHROPEEC/Tavern-In-AGY.git
 cd Tavern-In-AGY
-
-# 2. 安装依赖并构建前后端
 npm install
-npm run build
-
-# 3. 一键安装至 Antigravity 全局插件目录 (~/.gemini/config/plugins/tavern-in-agy)
 npm run install:plugin
 ```
 
-### 上手使用
-1. 若当前 Antigravity 窗口尚未识别到新插件，重启一次 Antigravity 即可；
-2. 打开任意新对话窗口，输入 **`/rp`** 回车，右侧将弹出暖墨阅读器并将**仅当前这一个窗口**绑定为单窗口导演模式；
-3. 在侧边栏的「角色」「预设」「世界书」页导入并激活你的本地文件，直接在对话窗口（或侧边栏输入框）发话即可开始演绎；
-4. 随时输入 **`/rp off`** 即可退出当前窗口的 RP 模式。
+`npm run install:plugin` 会自动构建与 Release 相同的独立免依赖运行包并执行原子安装（无需单独运行 `npm run build`，也不会在插件目录创建 `node_modules` 软链接）。
+
+### 目录结构与数据安全
+
+| 类型 | 路径 | 说明 |
+| :--- | :--- | :--- |
+| **程序目录** | `~/.gemini/config/plugins/tavern-in-agy` | 独立运行包；原子替换、SHA-256 校验、自动备份旧版并在失败时回滚；Antigravity 自动发现并启用 |
+| **数据目录** | `~/.gemini/antigravity/plugin_data/tavern-in-agy` | 存放角色卡、存档、预设、世界书、人设与设置；更新绝不覆盖，旧版遗留 `data/` 首次安装时自动迁移 |
+
+### 快速开始
+
+1. 安装完成后**重启 Antigravity**。
+2. 在任意新对话窗口发送 **`/rp`**，右侧将打开暖墨阅读器并仅绑定当前窗口。
+3. 在侧边栏导入并启用你的角色卡、预设与世界书，随后直接发话即可开始。
+4. 随时发送 **`/rp off`** 退出当前窗口的 RP 模式。
 
 ---
 
-## 🔄 后续更新
+## 🔄 更新与卸载
 
-```bash
-cd Tavern-In-AGY
-npm run update
+### 更新
+
+- **Agent 自动更新（推荐）**：向 Antigravity 重新发送上方「方式一」的提示词即可自动覆盖升级。
+- **发行包用户**：下载新版 `tavern-in-agy-v*.zip`，解压后重新运行 `install.ps1` / `install.sh`。
+- **源码用户**：在仓库目录执行 `npm run update`（`git pull && npm install && npm run install:plugin`）。
+
+更新仅替换程序文件并自动清理旧版残留，**不会影响数据目录中的角色卡、存档与配置**。完成后重启 Antigravity 生效。
+
+### 卸载
+
+卸载会自动从 Antigravity 注销插件、Sidecar 与本插件写入的 Hook 并移除程序目录；**默认保留全部用户数据**，仅在显式传入 `--purge-data` 时一并删除。
+
+**Windows（PowerShell）：**
+```powershell
+# 在解压包目录执行（保留用户数据）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1
+# 连同角色卡与存档一并删除（不可恢复）
+powershell -NoProfile -ExecutionPolicy Bypass -File .\uninstall.ps1 -- --purge-data
+
+# 若已删除解压包，可直接调用已安装目录内的卸载脚本
+node "$HOME\.gemini\config\plugins\tavern-in-agy\scripts\uninstall.mjs"
 ```
 
-`npm run update` 等价于依次执行 `git pull && npm install && npm run build && npm run install:plugin`。更新只会覆盖程序代码与插件清单，**绝不会覆盖**插件数据目录 `${PLUGIN_DATA}`（或本地 `data/`）中的角色卡、收藏、玩家人设、预设与存档。
+**macOS / Linux：**
+```bash
+# 在解压包目录执行（保留用户数据）
+sh ./uninstall.sh
+# 连同角色卡与存档一并删除（不可恢复）
+sh ./uninstall.sh --purge-data
 
-更新完成后，在 Antigravity 的 **MCP Servers** 设置中刷新 `tavern-in-agy` 并重开右侧边栏即可；如遇页面版本未刷新，重启一次 Antigravity。
+# 若已删除解压包，可直接调用已安装目录内的卸载脚本
+node ~/.gemini/config/plugins/tavern-in-agy/scripts/uninstall.mjs
+```
+
+> 源码克隆目录也支持 `npm run uninstall:plugin`（清除数据加 `-- --purge-data`）。更多参数（如离线 `.bundle.gz`、`--json`、`--home`）及排查说明见 [docs/INSTALL_AGENT.md](./docs/INSTALL_AGENT.md)。
 
 ---
 
@@ -154,6 +218,7 @@ npm run install:plugin
 ```
 
 延伸文档：
+- [安装 / 更新 / 卸载指南（含 Agent 提示词）](./docs/INSTALL_AGENT.md)
 - [开发维护手册](./DEVELOPMENT.md)
 - [架构设计文档](./docs/DESIGN.md)
 - [最新进度快照](./PROGRESS.md)

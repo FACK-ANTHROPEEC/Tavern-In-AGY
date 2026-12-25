@@ -6,6 +6,75 @@ export interface NativeWorldInfo {
   [field: string]: unknown;
 }
 
+export type WorldInfoSortOrder = 'default' | '13' | 'order_desc' | 'order_asc' | 'title' | 'uid';
+
+export const WORLD_INFO_SORT_OPTIONS: Array<{ value: WorldInfoSortOrder; label: string }> = [
+  { value: 'default', label: '默认（原始顺序）' },
+  { value: '13', label: '自定义排序（displayIndex）' },
+  { value: 'order_desc', label: '优先级降序（Order ↓）' },
+  { value: 'order_asc', label: '优先级升序（Order ↑）' },
+  { value: 'title', label: '标题 A→Z' },
+  { value: 'uid', label: 'UID 升序' },
+];
+
+export function normalizeWorldInfoSortOrder(raw: unknown): WorldInfoSortOrder {
+  const value = String(raw ?? '').trim();
+  return WORLD_INFO_SORT_OPTIONS.some((opt) => opt.value === value)
+    ? (value as WorldInfoSortOrder)
+    : 'default';
+}
+
+export function extractWorldInfoDisplayIndex(raw: Record<string, unknown> | undefined): number | undefined {
+  if (!raw) return undefined;
+  const direct = raw.displayIndex;
+  if (typeof direct === 'number' && Number.isFinite(direct)) return direct;
+  const ext = raw.extensions;
+  if (ext && typeof ext === 'object' && !Array.isArray(ext)) {
+    const nested = (ext as Record<string, unknown>).display_index;
+    if (typeof nested === 'number' && Number.isFinite(nested)) return nested;
+  }
+  return undefined;
+}
+
+export function sortWorldInfoItems<T>(
+  items: T[],
+  sortOrder: WorldInfoSortOrder,
+  getMeta: (item: T) => { uid: string | number; order?: number; comment?: string; displayIndex?: number },
+): T[] {
+  if (sortOrder === 'default' || items.length <= 1) return items;
+  return items
+    .map((item, idx) => ({ item, idx, meta: getMeta(item) }))
+    .sort((a, b) => {
+      if (sortOrder === '13') {
+        const ai = a.meta.displayIndex ?? Number.MAX_SAFE_INTEGER;
+        const bi = b.meta.displayIndex ?? Number.MAX_SAFE_INTEGER;
+        if (ai !== bi) return ai - bi;
+        return a.idx - b.idx;
+      }
+      if (sortOrder === 'order_desc') {
+        const diff = (b.meta.order ?? 100) - (a.meta.order ?? 100);
+        return diff !== 0 ? diff : a.idx - b.idx;
+      }
+      if (sortOrder === 'order_asc') {
+        const diff = (a.meta.order ?? 100) - (b.meta.order ?? 100);
+        return diff !== 0 ? diff : a.idx - b.idx;
+      }
+      if (sortOrder === 'title') {
+        const diff = String(a.meta.comment ?? '').localeCompare(String(b.meta.comment ?? ''), 'zh-CN');
+        return diff !== 0 ? diff : a.idx - b.idx;
+      }
+      if (sortOrder === 'uid') {
+        const an = Number(a.meta.uid);
+        const bn = Number(b.meta.uid);
+        if (Number.isFinite(an) && Number.isFinite(bn) && an !== bn) return an - bn;
+        const diff = String(a.meta.uid).localeCompare(String(b.meta.uid), 'en');
+        return diff !== 0 ? diff : a.idx - b.idx;
+      }
+      return a.idx - b.idx;
+    })
+    .map(({ item }) => item);
+}
+
 export type WorldbookTarget = { bookName: string; cardId: string } | { bookId: string } | { embeddedCardId: string; entryKey: string };
 
 export async function readWorldbook(app: AppRpcClient, target: WorldbookTarget, format: 'helper' | 'native') {

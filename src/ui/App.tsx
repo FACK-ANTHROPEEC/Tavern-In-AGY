@@ -47,7 +47,17 @@ import {
 } from './PromptPaddingSettings';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
 import { installWindowExportBridge, type SandboxExportHandler } from './export-bridge';
-import { createWorldInfoFetch, readWorldbook, type NativeWorldInfo, type WorldbookTarget } from './world-info';
+import {
+  createWorldInfoFetch,
+  extractWorldInfoDisplayIndex,
+  normalizeWorldInfoSortOrder,
+  readWorldbook,
+  sortWorldInfoItems,
+  WORLD_INFO_SORT_OPTIONS,
+  type NativeWorldInfo,
+  type WorldInfoSortOrder,
+  type WorldbookTarget,
+} from './world-info';
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
@@ -115,6 +125,7 @@ interface EmbeddedLoreEntrySummary {
   constant: boolean;
   enabled: boolean;
   order: number;
+  displayIndex?: number;
 }
 
 interface HelperScriptSummary extends Pick<TavernHelperScript, 'id' | 'button'> {
@@ -476,6 +487,21 @@ export function AppView() {
   const handleButtonsSync = useCallback((id: string, buttons: TavernHelperScriptButton[]) => {
     setButtonOverrides(previous => new Map(previous).set(id, buttons));
   }, []);
+  const [worldInfoSortOrder, setWorldInfoSortOrder] = useState<WorldInfoSortOrder>(() => {
+    try {
+      return normalizeWorldInfoSortOrder(window.localStorage.getItem('tavern:worldInfoSortOrder'));
+    } catch {
+      return 'default';
+    }
+  });
+  const [scriptWorldInfoSort, setScriptWorldInfoSort] = useState<{ value?: string; disabled?: boolean } | null>(null);
+  const handleWorldInfoSortSync = useCallback((sync: { value?: string; disabled?: boolean } | null) => {
+    setScriptWorldInfoSort(sync);
+  }, []);
+  const effectiveWorldInfoSortOrder = scriptWorldInfoSort?.value
+    ? normalizeWorldInfoSortOrder(scriptWorldInfoSort.value)
+    : worldInfoSortOrder;
+  const worldInfoSortLocked = Boolean(scriptWorldInfoSort?.disabled);
   const handleApiProxy = useCallback<SandboxApiProxy>(async (mode, payload, signal) => {
     const sequence = mode === 'generate' ? ++generationSequence.current : undefined;
     if (sequence !== undefined) setGenerationReceipt(null);
@@ -647,7 +673,7 @@ export function AppView() {
     }
   }, []);
   const [mvuSchemaCount, setMvuSchemaCount] = useState<number>(0);
-  const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; at: string }>>([]);
+  const [scriptErrors, setScriptErrors] = useState<Array<{ scriptName: string; message: string; detail?: string; at: string }>>([]);
   const [jumpingGreeting, setJumpingGreeting] = useState<boolean>(false);
   const [jumpGreetingInput, setJumpGreetingInput] = useState<string>('');
   const [pendingRegexImport, setPendingRegexImport] = useState<PendingRegexImport | null>(null);
@@ -1933,6 +1959,8 @@ export function AppView() {
           keys: Array.isArray(edited.key) ? edited.key.filter(value => typeof value === 'string') : entry.keys,
           constant: typeof edited.constant === 'boolean' ? edited.constant : entry.constant,
           enabled: typeof edited.disable === 'boolean' ? !edited.disable : entry.enabled,
+          order: typeof edited.order === 'number' && Number.isFinite(edited.order) ? edited.order : entry.order,
+          displayIndex: extractWorldInfoDisplayIndex(edited) ?? entry.displayIndex,
         } : entry),
       } : item),
     });
@@ -1947,6 +1975,7 @@ export function AppView() {
         ? { ...card, embeddedLorebookCount: fresh.entries.length, embeddedLorebookEntries: fresh.entries.map(entry => ({
           entryKey: entry.entryKey, uid: String(entry.uid), comment: entry.comment ?? entry.name ?? '', keys: entry.keys ?? [],
           constant: entry.constant ?? false, enabled: entry.enabled ?? !entry.disable, order: entry.order ?? 100,
+          displayIndex: entry.displayIndex,
         })) } : card),
       lorebooks: current.lorebooks.map(book => book.id === name || book.name === name ? { ...book, entryCount: fresh.entries.length } : book),
     } : current);
@@ -2571,12 +2600,17 @@ export function AppView() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [cardKey]);
 
-  const handleScriptError = useCallback((scriptName: string, message: string) => {
+  const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {
     setScriptErrors((prev) => {
-      const exists = prev.some((e) => e.scriptName === scriptName && e.message === message);
-      if (exists) return prev;
+      const idx = prev.findIndex((e) => e.scriptName === scriptName && e.message === message);
+      if (idx >= 0) {
+        if (!detail || prev[idx].detail) return prev;
+        const next = prev.slice();
+        next[idx] = { ...prev[idx], detail };
+        return next;
+      }
       return [
-        { scriptName, message, at: new Date().toLocaleTimeString() },
+        { scriptName, message, ...(detail ? { detail } : {}), at: new Date().toLocaleTimeString() },
         ...prev,
       ].slice(0, 10);
     });
@@ -2857,6 +2891,7 @@ export function AppView() {
         frontend={runtimeFrontend}
         panelScope={panelScope}
         onScriptButtonsSync={handleButtonsSync}
+        onWorldInfoSortSync={handleWorldInfoSortSync}
         onApiProxy={handleApiProxy}
         onHelperControl={handleHelperControl}
         onExportFile={handleExportFile}
@@ -4027,6 +4062,37 @@ export function AppView() {
                 </label>
               </div>
               <div className="row">
+                <span className="muted">条目排序</span>
+                <select
+                  className="input"
+                  aria-label="世界书条目排序"
+                  style={{ width: 'auto', minWidth: 180 }}
+                  value={effectiveWorldInfoSortOrder}
+                  disabled={worldInfoSortLocked}
+                  title={worldInfoSortLocked ? '已由助手脚本锁定排序方式' : undefined}
+                  onChange={(e) => {
+                    const next = normalizeWorldInfoSortOrder(e.target.value);
+                    setWorldInfoSortOrder(next);
+                    try {
+                      window.localStorage.setItem('tavern:worldInfoSortOrder', next);
+                    } catch {
+                      // ignore storage errors
+                    }
+                  }}
+                >
+                  {WORLD_INFO_SORT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+                {worldInfoSortLocked && (
+                  <span className="badge" title="当前排序模式已由活跃助手脚本通过 #world_info_sort_order 桥接锁定">
+                    脚本已锁定
+                  </span>
+                )}
+              </div>
+              <div className="row">
                 <span className="muted">AGY 冷却去重窗口（轮）</span>
                 <input
                   type="number"
@@ -4063,7 +4129,16 @@ export function AppView() {
                   </button>
                   {showEmbeddedLore && (
                     <div className="st-prompt-list">
-                      {(activeCard.embeddedLorebookEntries ?? []).map(entry => {
+                      {sortWorldInfoItems(
+                        activeCard.embeddedLorebookEntries ?? [],
+                        effectiveWorldInfoSortOrder,
+                        (entry) => ({
+                          uid: entry.uid,
+                          order: entry.order,
+                          comment: entry.comment,
+                          displayIndex: entry.displayIndex,
+                        }),
+                      ).map(entry => {
                         const entryKey = entry.entryKey ?? entry.uid;
                         const entryName = entry.comment || `词条 #${entry.uid}`;
                         const selected = activeEmbeddedEdit?.entryKey === entryKey;
@@ -4138,6 +4213,7 @@ export function AppView() {
                     bookName={book.name}
                     summary={`共 ${book.entryCount} 条 · 常驻 ${book.constantCount} 条 · 深度 ${book.scanDepth}`}
                     active={active}
+                    sortOrder={effectiveWorldInfoSortOrder}
                     open={openExternalBookId === book.id}
                     onToggle={() => setOpenExternalBookId(id => id === book.id ? null : book.id)}
                     load={() => loadEditableWorldbook({ bookId: book.id })}
@@ -4889,6 +4965,11 @@ export function AppView() {
                       {scriptErrors.map((err, idx) => (
                         <div key={idx} style={{ marginBottom: 4, wordBreak: 'break-word' }}>
                           <code>[{err.at}] {err.scriptName}</code>：{err.message}
+                          {err.detail && (
+                            <pre style={{ margin: '2px 0 0', padding: '4px 6px', fontSize: 11, opacity: 0.85, whiteSpace: 'pre-wrap', wordBreak: 'break-all', background: 'rgba(0,0,0,0.2)', borderRadius: 4 }}>
+                              {err.detail}
+                            </pre>
+                          )}
                         </div>
                       ))}
                     </div>

@@ -1,0 +1,114 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Tag to publish (e.g. v0.11.4-beta.1). Must match package.json version with v prefix.'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Verify tag matches package version
+        env:
+          INPUT_TAG_NAME: ${{ inputs.tag_name }}
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').version")
+          EXPECTED_TAG="v${PKG_VERSION}"
+          if [ -n "${GITHUB_REF_NAME:-}" ] && [ "${GITHUB_REF_TYPE:-}" = "tag" ]; then
+            ACTUAL_TAG="${GITHUB_REF_NAME}"
+          else
+            ACTUAL_TAG="${INPUT_TAG_NAME}"
+          fi
+          if [ "${ACTUAL_TAG}" != "${EXPECTED_TAG}" ]; then
+            echo "::error::Tag '${ACTUAL_TAG}' does not match package.json version '${PKG_VERSION}' (expected '${EXPECTED_TAG}'). Run 'npm run bump:version -- ${PKG_VERSION}' first."
+            exit 1
+          fi
+          echo "RELEASE_TAG=${EXPECTED_TAG}" >> "$GITHUB_ENV"
+
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build:release
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          PRERELEASE_FLAG=""
+          if [[ "${RELEASE_TAG}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          # 1. Build update summary from commits since the previous tag.
+          # (GitHub's generate-notes API skips direct non-PR commits, so use git log directly.)
+          PREV_TAG=$(git tag --merged HEAD --sort=-version:refname | grep -v -x "${RELEASE_TAG}" | head -n 1 || true)
+          if [ -n "${PREV_TAG}" ]; then
+            SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 30 "${PREV_TAG}..HEAD" || true)
+          else
+            PREV_TAG=""
+            SUMMARY=$(git log --no-merges --pretty=format:'- %s' -n 20 HEAD)
+          fi
+
+          NOTES_FILE="${RUNNER_TEMP}/release-notes.md"
+          {
+            echo "## 本次更新摘要"
+            echo ""
+            echo "${SUMMARY}"
+            if [ -n "${PREV_TAG}" ]; then
+              echo ""
+              echo "完整变更对比：https://github.com/${GH_REPO}/compare/${PREV_TAG}...${RELEASE_TAG}"
+            fi
+            echo ""
+            echo "---"
+            echo ""
+            echo "### 安装与更新"
+            echo "下载下方 \`tavern-in-agy-v*.zip\`（非 Source code）完整解压后运行（个人数据保留）："
+            echo "- Windows：\`powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1\`"
+            echo "- macOS / Linux：\`sh ./install.sh\`"
+            echo ""
+            echo "安装或升级完成后，请重启 Antigravity。"
+            echo ""
+            echo "### 卸载"
+            echo "- 保留角色卡与存档：运行 \`uninstall.ps1\`（Windows）或 \`sh ./uninstall.sh\`（macOS / Linux）。"
+            echo "- 连同用户数据删除：卸载时追加 \`--purge-data\`。"
+          } > "${NOTES_FILE}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            gh release edit "${RELEASE_TAG}" --notes-file "${NOTES_FILE}" ${PRERELEASE_FLAG}
+            gh release upload "${RELEASE_TAG}" \
+              "dist-release/tavern-in-agy-v"*.zip \
+              "dist-release/tavern-in-agy-v"*.zip.sha256 \
+              "dist-release/tavern-in-agy-v"*.bundle.gz \
+              "dist-release/tavern-in-agy-v"*.bundle.gz.sha256 \
+              --clobber
+          else
+            gh release create "${RELEASE_TAG}" \
+              --title "TavernInAGY ${RELEASE_TAG}" \
+              --notes-file "${NOTES_FILE}" \
+              ${PRERELEASE_FLAG} \
+              "dist-release/tavern-in-agy-v"*.zip \
+              "dist-release/tavern-in-agy-v"*.zip.sha256 \
+              "dist-release/tavern-in-agy-v"*.bundle.gz \
+              "dist-release/tavern-in-agy-v"*.bundle.gz.sha256
+          fi

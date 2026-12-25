@@ -17,6 +17,7 @@ import {
   sanitizeHelperScriptForInlineStage,
   type SandboxHelperControlHandler,
 } from '../src/ui/sandbox-shim';
+import { extractWorldInfoDisplayIndex, normalizeWorldInfoSortOrder, sortWorldInfoItems } from '../src/ui/world-info';
 
 function extractMainShimScript(doc: string): string {
   const start = doc.indexOf('<script>');
@@ -159,7 +160,7 @@ describe('extensions.TavernHelper_scripts parsing and legacy hydration', () => {
 });
 
 describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
-  function runShimInVm(opts: { sameOriginHost?: boolean }) {
+  function runShimInVm(opts: { sameOriginHost?: boolean; hostComposerMounted?: boolean }) {
     const posted: unknown[] = [];
     const doc = buildSandboxedSrcDoc('<div></div>', {
       widgetId: 'w-composer-test',
@@ -172,15 +173,21 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     const hostInput = { id: 'send_textarea', value: '', focus() {} };
     let hostClicked = 0;
     const hostBtn = { id: 'send_but', click() { hostClicked++; } };
+    const hostMounted = opts.hostComposerMounted !== false;
 
     const parentWindow = opts.sameOriginHost
       ? {
           postMessage(msg: unknown) { posted.push(msg); },
           document: {
+            nodeType: 9,
             getElementById(id: string) {
+              if (!hostMounted) return null;
               if (id === 'send_textarea') return hostInput;
               if (id === 'send_but') return hostBtn;
               return null;
+            },
+            querySelectorAll() {
+              return [];
             },
           },
         }
@@ -374,6 +381,202 @@ describe('sandbox #send_textarea and #send_but DOM/jQuery bridge', () => {
     expect(host.$).toBe(fakeHostJQ);
     expect(host.jQuery).toBe(fakeHostJQ);
     vi.unstubAllGlobals();
+  });
+
+  it('bridges querySelectorAll, $(sel, parent.document), and $(parent.document).find() when host composer is unmounted', () => {
+    const { sandboxWindow, mockDocument } = runShimInVm({ sameOriginHost: true, hostComposerMounted: false });
+    const $ = sandboxWindow.$ as (sel: unknown, ctx?: unknown) => any;
+    const parentDoc = (sandboxWindow.parent as { document: unknown }).document;
+    const EventCtor = sandboxWindow.Event as new (type: string) => unknown;
+
+    const all = (mockDocument.querySelectorAll as (s: string) => any[])('#send_textarea');
+    expect(all).toHaveLength(1);
+    expect(() => all[0].dispatchEvent(new EventCtor('input'))).not.toThrow();
+
+    const withParentCtx = $('#send_textarea', parentDoc);
+    expect(withParentCtx.length).toBe(1);
+    expect(() => withParentCtx[0].dispatchEvent(new EventCtor('input'))).not.toThrow();
+
+    const foundBtn = $(parentDoc).find('#send_but');
+    expect(foundBtn.length).toBe(1);
+    expect(() => foundBtn[0].dispatchEvent(new EventCtor('click'))).not.toThrow();
+  });
+
+  it('provides a virtual #world_info_sort_order select for ST world-info sort scripts and bridges changes to the host', () => {
+    const { sandboxWindow, posted } = runShimInVm({ sameOriginHost: true, hostComposerMounted: true });
+    const $ = sandboxWindow.$ as (sel: unknown) => any;
+    const EventCtor = sandboxWindow.Event as new (type: string) => unknown;
+
+    const d = $('#world_info_sort_order');
+    expect(d.length).toBe(1);
+    let changeCount = 0;
+    d[0].addEventListener('change', () => { changeCount++; });
+    $(() => {
+      d.val('13');
+      d[0].dispatchEvent(new EventCtor('change'));
+      d.prop('disabled', true);
+    });
+    expect(d.val()).toBe('13');
+    expect(changeCount).toBe(1);
+    expect(d.prop('disabled')).toBe(true);
+    expect(posted).toContainEqual({
+      widgetId: 'w-composer-test',
+      type: 'tavern:worldInfoSortSync',
+      value: '13',
+      disabled: true,
+    });
+
+    d.prop('disabled', false);
+    expect(posted).toContainEqual({
+      widgetId: 'w-composer-test',
+      type: 'tavern:worldInfoSortSync',
+      value: '13',
+      disabled: false,
+    });
+    expect(posted.filter((m: any) => m.type === 'tavern:scriptError')).toEqual([]);
+  });
+
+  it('sorts worldbook entries according to bridged sort modes including displayIndex (13)', () => {
+    const items = [
+      { uid: '10', comment: 'Gamma', order: 50, raw: { extensions: { display_index: 2 } } },
+      { uid: '2', comment: 'Alpha', order: 200, raw: { displayIndex: 0 } },
+      { uid: '5', comment: 'Beta', order: 100, raw: {} },
+      { uid: '1', comment: 'Delta', order: 100, raw: { displayIndex: 1 } },
+    ];
+    const getMeta = (item: (typeof items)[number]) => ({
+      uid: item.uid,
+      comment: item.comment,
+      order: item.order,
+      displayIndex: extractWorldInfoDisplayIndex(item.raw),
+    });
+
+    expect(normalizeWorldInfoSortOrder('13')).toBe('13');
+    expect(normalizeWorldInfoSortOrder('unknown')).toBe('default');
+    expect(sortWorldInfoItems(items, 'default', getMeta).map((i) => i.uid)).toEqual(['10', '2', '5', '1']);
+    expect(sortWorldInfoItems(items, '13', getMeta).map((i) => i.uid)).toEqual(['2', '1', '10', '5']);
+    expect(sortWorldInfoItems(items, 'order_desc', getMeta).map((i) => i.uid)).toEqual(['2', '5', '1', '10']);
+    expect(sortWorldInfoItems(items, 'order_asc', getMeta).map((i) => i.uid)).toEqual(['10', '5', '1', '2']);
+    expect(sortWorldInfoItems(items, 'title', getMeta).map((i) => i.uid)).toEqual(['2', '5', '1', '10']);
+    expect(sortWorldInfoItems(items, 'uid', getMeta).map((i) => i.uid)).toEqual(['1', '2', '5', '10']);
+  });
+});
+
+describe('getScriptInfo and replaceScriptInfo per-script isolation', () => {
+  it('exposes getScriptInfo and replaceScriptInfo lexically, on TavernHelper, and on window', async () => {
+    const stageHtml = buildHelperScriptsStageHtml([
+      {
+        id: 'script-a',
+        name: 'Script A',
+        info: 'initial-a',
+        content: `
+          window.results.aBefore = getScriptInfo();
+          await Promise.resolve();
+          replaceScriptInfo('updated-a');
+          window.results.aAfter = TavernHelper.getScriptInfo();
+          TavernHelper.replaceScriptInfo('updated-a-2');
+          window.results.aFinal = getScriptInfo();
+        `,
+      },
+      {
+        id: 'script-b',
+        name: 'Script B',
+        info: 'initial-b',
+        content: `
+          window.results.bBefore = getScriptInfo();
+          replaceScriptInfo('updated-b');
+          window.results.bAfter = getScriptInfo();
+        `,
+      },
+    ]);
+    const doc = buildSandboxedSrcDoc(stageHtml, {
+      widgetId: 'w-script-info',
+      charName: 'Alice',
+      userName: 'Master',
+      statData: {},
+      helperRuntime: true,
+    });
+    const scriptTags = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const posted: Array<Record<string, unknown>> = [];
+    const results: Record<string, unknown> = {};
+    const sandboxWindow: Record<string, unknown> = {
+      parent: { postMessage(msg: Record<string, unknown>) { posted.push(msg); } },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+      results,
+    };
+    sandboxWindow.window = sandboxWindow;
+    sandboxWindow.self = sandboxWindow;
+    const context = vm.createContext(sandboxWindow);
+    for (const code of scriptTags) vm.runInContext(code, context);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(results).toEqual({
+      aBefore: 'initial-a',
+      aAfter: 'updated-a',
+      aFinal: 'updated-a-2',
+      bBefore: 'initial-b',
+      bAfter: 'updated-b',
+    });
+    expect(typeof sandboxWindow.getScriptInfo).toBe('function');
+    expect(typeof sandboxWindow.replaceScriptInfo).toBe('function');
+    expect(posted.filter((m) => m.type === 'tavern:scriptError')).toEqual([]);
+  });
+
+  it('includes stack and location detail on tavern:scriptError without altering message', () => {
+    const doc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-err-detail',
+      charName: 'Alice',
+      userName: 'Master',
+      statData: {},
+    });
+    const script = extractMainShimScript(doc);
+    const posted: Array<Record<string, unknown>> = [];
+    const sandboxWindow: Record<string, unknown> = {
+      parent: { postMessage(msg: Record<string, unknown>) { posted.push(msg); } },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console: { ...console, error: () => {} },
+    };
+    sandboxWindow.window = sandboxWindow;
+    sandboxWindow.self = sandboxWindow;
+    vm.runInNewContext(script, sandboxWindow);
+
+    const report = sandboxWindow.__tavernReportScriptError as (name: string, err: unknown, loc?: string) => void;
+    const err = new TypeError("Cannot read properties of undefined (reading 'dispatchEvent')");
+    report('runtime', err, 'about:srcdoc:42:7');
+
+    const errorMsg = posted.find((m) => m.type === 'tavern:scriptError');
+    expect(errorMsg).toBeDefined();
+    expect(errorMsg?.scriptName).toBe('runtime');
+    expect(errorMsg?.message).toBe("Cannot read properties of undefined (reading 'dispatchEvent')");
+    expect(String(errorMsg?.detail)).toContain('about:srcdoc:42:7');
+    expect(String(errorMsg?.detail)).toContain('dispatchEvent');
   });
 });
 
