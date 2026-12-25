@@ -476,7 +476,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.14.2';
+const UI_VERSION = '0.14.3';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';

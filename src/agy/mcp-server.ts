@@ -32,7 +32,7 @@ import type {
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.14.2';
+export const RUNTIME_VERSION = '0.14.3';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
