@@ -896,21 +896,37 @@ function isHelperScriptRecord(raw: unknown): boolean {
     'uid' in obj ||
     'entries' in obj;
   if (looksLikePromptOrLore && !hasExplicitScriptMarker) return false;
-  if (typeof obj.content === 'string' && ('button' in obj || 'enabled' in obj) && typeof obj.name === 'string') {
+  if (typeof obj.content === 'string' && typeof obj.name === 'string' && ('button' in obj || 'enabled' in obj || obj.content.trim().length > 0)) {
     return true;
   }
   return false;
 }
 
-export function isHelperScriptImportJson(raw: unknown): boolean {
-  if (Array.isArray(raw)) {
-    if (raw.length === 0) return false;
-    // Tuple format [["scripts", [...]]]
-    if (raw.some((e) => Array.isArray(e) && e[0] === 'scripts' && Array.isArray(e[1]))) return true;
-    return raw.every(isHelperScriptRecord);
+function unwrapHelperScriptContainer(raw: unknown): unknown {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return raw;
+  const obj = raw as Record<string, unknown>;
+  if ('prompts' in obj || 'prompt_order' in obj || 'main_prompt' in obj) return raw;
+  if ('findRegex' in obj || 'find_regex' in obj) return raw;
+  if (obj.script && typeof obj.script === 'object' && !Array.isArray(obj.script)) {
+    const inner = obj.script as Record<string, unknown>;
+    if (Array.isArray(inner.scripts)) return inner.scripts;
   }
-  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
-    const obj = raw as Record<string, unknown>;
+  if ('tavern_helper' in obj && !('spec' in obj) && !('first_mes' in obj)) {
+    return unwrapHelperScriptContainer(obj.tavern_helper);
+  }
+  return raw;
+}
+
+export function isHelperScriptImportJson(raw: unknown): boolean {
+  const unwrapped = unwrapHelperScriptContainer(raw);
+  if (Array.isArray(unwrapped)) {
+    if (unwrapped.length === 0) return false;
+    // Tuple format [["scripts", [...]]]
+    if (unwrapped.some((e) => Array.isArray(e) && e[0] === 'scripts' && Array.isArray(e[1]))) return true;
+    return unwrapped.every(isHelperScriptRecord);
+  }
+  if (unwrapped && typeof unwrapped === 'object' && !Array.isArray(unwrapped)) {
+    const obj = unwrapped as Record<string, unknown>;
     if (isHelperScriptRecord(obj)) return true;
     if (!('prompts' in obj) && !('prompt_order' in obj) && Array.isArray(obj.scripts) && obj.scripts.length > 0) {
       return obj.scripts.some(isHelperScriptRecord);
@@ -924,6 +940,7 @@ export function parseHelperScriptImportJson(
   fallbackName = 'Unnamed Script',
   opts?: { allowEmptyContent?: boolean; preserveMissingId?: boolean },
 ): TavernHelperScript[] {
+  const normalizedRaw = unwrapHelperScriptContainer(raw);
   const out: TavernHelperScript[] = [];
   let nextIdx = 0;
 
@@ -986,13 +1003,13 @@ export function parseHelperScriptImportJson(
     }
   };
 
-  if (Array.isArray(raw)) {
-    const scriptsTuple = raw.find(
+  if (Array.isArray(normalizedRaw)) {
+    const scriptsTuple = normalizedRaw.find(
       (entry) => Array.isArray(entry) && entry[0] === 'scripts' && Array.isArray(entry[1]),
     ) as [string, unknown[]] | undefined;
-    walk(scriptsTuple ? scriptsTuple[1] : raw, true, 0);
-  } else if (raw && typeof raw === 'object') {
-    const obj = raw as Record<string, unknown>;
+    walk(scriptsTuple ? scriptsTuple[1] : normalizedRaw, true, 0);
+  } else if (normalizedRaw && typeof normalizedRaw === 'object') {
+    const obj = normalizedRaw as Record<string, unknown>;
     if (Array.isArray(obj.scripts) && obj.type !== 'folder') {
       walk(obj.scripts, true, 0);
     } else {

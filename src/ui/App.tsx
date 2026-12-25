@@ -72,6 +72,7 @@ import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
+import { applyRegexScripts } from '../core/regex-engine';
 import { MvuTreeView } from './MvuTreeView';
 import { TavernFrontendHost, type CardFrontendPayload } from './TavernFrontendHost';
 import { MvuZodRuntimeHost, type MvuZodRuntimeHandle } from './MvuZodRuntimeHost';
@@ -137,6 +138,85 @@ function hostUuidv4(): string {
 
 function hostTranslateTag(strings: TemplateStringsArray | string, ...vals: unknown[]): string {
   return typeof strings === 'string' ? strings : String.raw({ raw: strings }, ...vals);
+}
+
+const ST_ARGUMENT_TYPE = {
+  STRING: 'string',
+  NUMBER: 'number',
+  BOOLEAN: 'boolean',
+  LIST: 'list',
+  RANGE: 'range',
+  SUBCOMMAND: 'subcommand',
+  VARIABLE_NAME: 'variable_name',
+  CLOSURE: 'closure',
+  DICTIONARY: 'dictionary',
+} as const;
+
+interface HostSlashCommandObject {
+  name: string;
+  aliases?: string[];
+  callback?: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown;
+  helpString?: string;
+  [key: string]: unknown;
+}
+
+function createHostSlashCommandRegistry() {
+  const commands: Record<string, HostSlashCommandObject> = {};
+  const SlashCommand = {
+    fromProps(props: HostSlashCommandObject): HostSlashCommandObject {
+      return { ...props };
+    },
+  };
+  const SlashCommandArgument = {
+    fromProps(props: Record<string, unknown>): Record<string, unknown> {
+      return { ...props };
+    },
+  };
+  const SlashCommandNamedArgument = {
+    fromProps(props: Record<string, unknown>): Record<string, unknown> {
+      return { ...props };
+    },
+  };
+  const addCommandObject = (cmd: HostSlashCommandObject) => {
+    if (!cmd || typeof cmd.name !== 'string' || !cmd.name.trim()) return;
+    commands[cmd.name] = cmd;
+    if (Array.isArray(cmd.aliases)) {
+      for (const alias of cmd.aliases) {
+        if (typeof alias === 'string' && alias.trim()) {
+          commands[alias] = cmd;
+        }
+      }
+    }
+  };
+  const removeCommand = (name: string) => {
+    if (!name || !(name in commands)) return;
+    const target = commands[name];
+    delete commands[name];
+    for (const [k, v] of Object.entries(commands)) {
+      if (v === target) delete commands[k];
+    }
+  };
+  const registerSlashCommand = (
+    name: string,
+    callback: (namedArgs: Record<string, unknown>, unnamedArgs: unknown) => unknown,
+    aliases: string[] = [],
+    helpString = '',
+  ) => {
+    addCommandObject({ name, callback, aliases, helpString });
+  };
+  const SlashCommandParser = {
+    commands,
+    addCommandObject,
+    removeCommand,
+  };
+  return {
+    ARGUMENT_TYPE: ST_ARGUMENT_TYPE,
+    SlashCommand,
+    SlashCommandArgument,
+    SlashCommandNamedArgument,
+    SlashCommandParser,
+    registerSlashCommand,
+  };
 }
 
 function ensureHostDomCompatShims(): void {
@@ -491,6 +571,8 @@ export function AppView() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const composerTextRef = useRef<string>('');
   const [data, setData] = useState<BootstrapData | null>(null);
+  const [extMenuOpen, setExtMenuOpen] = useState(false);
+  const slashRegistry = useMemo(createHostSlashCommandRegistry, []);
   const latestDataForProxyRef = useRef<BootstrapData | null>(null);
   latestDataForProxyRef.current = data;
   const [tab, setTab] = useState<TabKey>('chat');
@@ -1500,7 +1582,7 @@ export function AppView() {
     text: string,
     label: string,
   ): Promise<{ jsonText?: string; uploadId?: string } | null> {
-    const CHUNK_SIZE = 384 * 1024;
+    const CHUNK_SIZE = 180 * 1024;
     if (text.length <= CHUNK_SIZE) {
       return { jsonText: text };
     }
@@ -1820,6 +1902,113 @@ export function AppView() {
       }
     });
     return saved;
+  }
+
+  async function importManagedExtensions(fileList: FileList) {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('导入托管扩展失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+    try {
+      const zipFile = files.find((f) => /\.zip$/i.test(f.name));
+      if (zipFile) {
+        const buf = await zipFile.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i += 0x8000) {
+          bin += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+        }
+        const b64 = btoa(bin);
+        const staged = await stageUploadText(b64, `扩展包 ${zipFile.name}`);
+        if (!staged) return;
+        const res = await callAppTool(app, 'story_app_managed_extension', {
+          action: 'installZip',
+          filename: zipFile.name,
+          ...(staged.uploadId ? { uploadId: staged.uploadId } : { zipBase64: staged.jsonText }),
+        });
+        const sc = res?.structuredContent as {
+          ok?: boolean;
+          installed?: ManagedExtensionInfo;
+          warning?: string;
+          extensions?: ManagedExtensionInfo[];
+        } | undefined;
+        if (res?.isError || !sc?.ok) {
+          const msg = (res?.content ?? []).map((c) => ('text' in c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join(' ');
+          throw new Error(msg || '扩展包安装失败');
+        }
+        if (sc.extensions) {
+          setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+        }
+        setStatusMsg(
+          sc.warning
+            ? `已导入扩展「${sc.installed?.displayName ?? zipFile.name}」（默认关闭）· 提示：${sc.warning}`
+            : `已导入托管扩展「${sc.installed?.displayName ?? zipFile.name}」（默认关闭，请手动启用）`,
+        );
+        return;
+      }
+
+      const fileEntries: Array<{ name: string; content: string; encoding: 'utf8' }> = [];
+      for (const f of files) {
+        fileEntries.push({
+          name: (f as File & { webkitRelativePath?: string }).webkitRelativePath || f.name,
+          content: await f.text(),
+          encoding: 'utf8',
+        });
+      }
+      const payloadJson = JSON.stringify(fileEntries);
+      const staged = await stageUploadText(payloadJson, `扩展文件 (${files.length})`);
+      if (!staged) return;
+      const res = await callAppTool(app, 'story_app_managed_extension', {
+        action: 'installFiles',
+        filename: files[0]?.name || 'custom-extension',
+        ...(staged.uploadId ? { uploadId: staged.uploadId } : { files: fileEntries }),
+      });
+      const sc = res?.structuredContent as {
+        ok?: boolean;
+        installed?: ManagedExtensionInfo;
+        warning?: string;
+        extensions?: ManagedExtensionInfo[];
+      } | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? []).map((c) => ('text' in c && typeof c.text === 'string' ? c.text : '')).filter(Boolean).join(' ');
+        throw new Error(msg || '扩展文件安装失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      setStatusMsg(
+        sc.warning
+          ? `已导入扩展「${sc.installed?.displayName ?? files[0].name}」（默认关闭）· 提示：${sc.warning}`
+          : `已导入托管扩展「${sc.installed?.displayName ?? files[0].name}」（默认关闭，请手动启用）`,
+      );
+    } catch (err) {
+      setStatusMsg(`导入托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function deleteManagedExtension(id: string) {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      clearManagedExtAttempted(id);
+      const res = await callAppTool(app, 'story_app_managed_extension', { action: 'delete', id });
+      const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
+      if (!res?.isError && sc?.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+        setManagedExtErrors((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setStatusMsg(`已移除托管扩展 ${id}（刷新侧栏后完全卸载）`);
+      }
+    } catch (err) {
+      setStatusMsg(`移除托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
 
   function stageRegexImport(target: RegexTarget, fileName: string, jsonText: string, raw: unknown) {
@@ -2478,6 +2667,12 @@ export function AppView() {
       substituteParamsExtended: (s: unknown) => String(s ?? ''),
       renderExtensionTemplateAsync: async (..._args: unknown[]) => '<div></div>',
       t: hostTranslateTag,
+      registerSlashCommand: slashRegistry.registerSlashCommand,
+      SlashCommandParser: slashRegistry.SlashCommandParser,
+      SlashCommand: slashRegistry.SlashCommand,
+      SlashCommandArgument: slashRegistry.SlashCommandArgument,
+      SlashCommandNamedArgument: slashRegistry.SlashCommandNamedArgument,
+      ARGUMENT_TYPE: slashRegistry.ARGUMENT_TYPE,
     };
   };
   const contextReader = useRef(readContext);
@@ -2490,6 +2685,8 @@ export function AppView() {
       event_types?: typeof ST_EVENT_TYPES;
       tavern_events?: typeof ST_EVENT_TYPES;
       AutoCardUpdaterAPI?: Record<string, unknown>;
+      SlashCommandParser?: unknown;
+      SlashCommand?: unknown;
     };
     const previous = host.SillyTavern;
     const originalFetch = window.fetch;
@@ -2503,11 +2700,15 @@ export function AppView() {
       'unregisterFunctionTool', 'canPerformToolCalls',
       'uuidv4', 'isMobile', 'POPUP_TYPE', 'callGenericPopup', 'reloadCurrentChat',
       'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
+      'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
+      'SlashCommandArgument', 'SlashCommandNamedArgument', 'ARGUMENT_TYPE',
     ] as const) Object.defineProperty(api, key, { get: () => contextReader.current()[key] });
     host.SillyTavern = api;
     host.extension_settings = extensionSettingsRef.current;
     host.event_types = ST_EVENT_TYPES;
     host.tavern_events = ST_EVENT_TYPES;
+    if (!host.SlashCommandParser) host.SlashCommandParser = slashRegistry.SlashCommandParser;
+    if (!host.SlashCommand) host.SlashCommand = slashRegistry.SlashCommand;
     if (!host.AutoCardUpdaterAPI || (host.AutoCardUpdaterAPI as { __tavernInAgyBridge?: boolean }).__tavernInAgyBridge) {
       host.AutoCardUpdaterAPI = createAutoCardUpdaterBridge({
         getApp: () => appRef.current,
@@ -3593,6 +3794,7 @@ export function AppView() {
         </dialog>
       )}
       <div id="form_sheld" style={{ display: 'contents' }} />
+      {data.config.allowHostDomHelperMount && <div id="sheld" style={{ display: 'contents' }} />}
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
@@ -4015,12 +4217,66 @@ export function AppView() {
             {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
               const isEditing = editingTurnId === t.turnId;
               const depth = arr.length - 1 - idx;
+              const userDisplayName = t.userName || data.config.legacyUserName || data.config.userName || 'User';
+              const displayRegexList = data.activeDisplayRegexScripts ?? [];
+              const userText = t.userMessage ?? '';
+              const userRegexHit =
+                includeUserFull &&
+                enableRegexBeautify &&
+                userText.length > 0 &&
+                displayRegexList.length > 0 &&
+                applyRegexScripts(userText, displayRegexList, {
+                  placement: 1,
+                  target: 'display',
+                  depth,
+                  macroCtx: {
+                    char: activeCard?.name ?? '角色',
+                    user: userDisplayName,
+                    vars: {},
+                    statData: floorStatMap.get(t.turnId) ?? data.statData ?? {},
+                  },
+                }) !== userText;
               return (
                 <React.Fragment key={t.turnId}>
                   {includeUserFull && (
                     <div className="user-bubble">
-                      <span className="muted">{t.userName || data.config.legacyUserName || data.config.userName || 'User'}：</span>
-                      {t.userMessage}
+                      <span className="muted">{userDisplayName}：</span>
+                      {userRegexHit ? (
+                        <FloorRenderer
+                          cardContext={floorCardContext}
+                          onApiProxy={handleApiProxy}
+                          onHelperControl={handleHelperControl}
+                          onExportFile={handleExportFile}
+                          narrative={userText}
+                          placement={1}
+                          messageId={t.index}
+                          depth={depth}
+                          regexScripts={displayRegexList}
+                          enableRegex={enableRegexBeautify}
+                          allowSandboxIframe={depth < Math.min(10, recent.fullEntries.length)}
+                          widgetsReady
+                          unknownTagMode="keep"
+                          charName={activeCard?.name ?? '角色'}
+                          userName={userDisplayName}
+                          statData={floorStatMap.get(t.turnId) ?? data.statData ?? {}}
+                          scopedVariables={activeScopedVars}
+                          storyTurns={turnsWithCachedStat}
+                          worldbookNames={frontend?.worldbookNames}
+                          charWorldbookName={activeCard?.charWorldbookName || frontend?.charWorldbookName}
+                          onSendMessage={sendTextToChat}
+                          onSetInput={(txt) => {
+                            composerTextRef.current = txt;
+                            setComposerText(txt);
+                            setStatusMsg('已将内容填入下方输入框');
+                          }}
+                          onUpdateStatData={handleSilentStatUpdate}
+                          onGetWorldbook={handleGetWorldbook}
+                          onReplaceWorldbook={handleReplaceWorldbook}
+                          onMutateMessages={handleMutateMessages}
+                        />
+                      ) : (
+                        t.userMessage
+                      )}
                     </div>
                   )}
                   {!t.userOnly && <div className="story-paper">
@@ -4167,7 +4423,7 @@ export function AppView() {
         {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
         {panelScope && (
           <div key={panelScope} id="chat" className="st-compat-chat-host">
-            <div className="mes" {...{ is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
+            <div className="mes" {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
               <div className="mes_block">
                 <div className="mes_text" hidden>
                   {extractLatestImageUrls(panelNarrative)
@@ -4181,8 +4437,20 @@ export function AppView() {
       </div>}
       {tab === 'chat' && (
         <>
-          <div className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
-            <div className="script-shortcuts">
+          <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
+            <div id="qr--bar" className="script-shortcuts">
+              {data.config.allowHostDomHelperMount && (
+                <button
+                  type="button"
+                  id="extensionsMenuButton"
+                  className="btn btn-xs"
+                  title="打开宿主扩展菜单 (#extensionsMenu)"
+                  aria-expanded={extMenuOpen}
+                  onClick={() => setExtMenuOpen((v) => !v)}
+                >
+                  🧩 扩展菜单
+                </button>
+              )}
               {frontend?.helperScripts.flatMap(script => {
                 if (!script.enabled || script.button?.enabled === false || !script.id) return [];
                 const id = script.id;
@@ -4198,6 +4466,24 @@ export function AppView() {
                 ));
               })}
             </div>
+            {data.config.allowHostDomHelperMount && (
+              <div
+                id="extensionsMenu"
+                hidden={!extMenuOpen}
+                style={{
+                  display: extMenuOpen ? 'flex' : 'none',
+                  flexDirection: 'column',
+                  gap: 4,
+                  padding: '6px 8px',
+                  marginBottom: 4,
+                  borderRadius: 6,
+                  border: '1px solid var(--border, rgba(128,128,128,.25))',
+                  background: 'var(--bg-card, rgba(0,0,0,.06))',
+                  maxHeight: 220,
+                  overflowY: 'auto',
+                }}
+              />
+            )}
             {generationReceipt?.scope === proxyScope && (
               <details className="muted">
                 <summary>最近一次副模型返回 · {generationReceipt.status ? `HTTP ${generationReceipt.status}` : '转发工具未返回'} · {generationReceipt.time}</summary>
@@ -5845,6 +6131,9 @@ export function AppView() {
                 hostMountEnabled={Boolean(data.config.allowHostDomHelperMount)}
                 loadedIds={loadedManagedExtIds}
                 errors={managedExtErrors}
+                busy={regexBusy || Boolean(data.panelPreview)}
+                onImportFiles={importManagedExtensions}
+                onDelete={deleteManagedExtension}
                 onToggle={async (id, enabled) => {
                   const app = appRef.current;
                   if (!app) return;
@@ -5869,6 +6158,12 @@ export function AppView() {
                   }
                 }}
               />
+              {data.config.allowHostDomHelperMount && (
+                <>
+                  <div id="extensions_settings" />
+                  <div id="extensions_settings2" />
+                </>
+              )}
 
               {!companionMode ? (
                 <>

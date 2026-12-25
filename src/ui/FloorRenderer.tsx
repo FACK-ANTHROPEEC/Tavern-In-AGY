@@ -32,6 +32,8 @@ interface FloorRendererProps {
   onExportFile?: SandboxExportHandler;
   narrative: string;
   displayNarrative?: string;
+  /** SillyTavern regex placement id: 1 = User Input, 2 = AI Output (default 2). */
+  placement?: 1 | 2;
   messageId: number;
   depth: number;
   regexScripts: RegexScript[];
@@ -451,6 +453,7 @@ export function FloorRenderer({
   onExportFile,
   narrative,
   displayNarrative,
+  placement = 2,
   messageId,
   depth,
   regexScripts,
@@ -481,6 +484,9 @@ export function FloorRenderer({
   onMutateMessages,
 }: FloorRendererProps) {
   const { cleanNarrative, resolvedSummary } = useMemo(() => {
+    if (placement === 1) {
+      return { cleanNarrative: narrative, resolvedSummary: '' };
+    }
     const healed = closeDanglingCotTags(narrative);
     const extracted = extractMemorySummary(healed);
     const displayText = enableRegex && displayNarrative !== undefined && displayNarrative !== narrative
@@ -491,7 +497,7 @@ export function FloorRenderer({
       cleanNarrative: cleaned,
       resolvedSummary: (memorySummary && memorySummary.trim()) || extracted.summary || '',
     };
-  }, [narrative, displayNarrative, enableRegex, memorySummary]);
+  }, [narrative, displayNarrative, enableRegex, memorySummary, placement]);
 
   const { segments, readsVariables } = useMemo(() => {
     if (!enableRegex) {
@@ -503,10 +509,10 @@ export function FloorRenderer({
     const afterRegex =
       regexScripts.length > 0
         ? applyRegexScripts(cleanNarrative, regexScripts, {
-            placement: 2,
+            placement,
             target: 'display',
             depth,
-            supplyMissingStatusPlaceholder: messageId > 0,
+            supplyMissingStatusPlaceholder: placement === 2 && messageId > 0,
             macroCtx: {
               char: charName,
               user: userName,
@@ -522,8 +528,12 @@ export function FloorRenderer({
     // 2. Generic post-regex fallback: unwrap prose containers (<content>/<narrative>),
     //    clean unconsumed empty placeholders (<StatusPlaceHolderImpl/>), and handle ANY
     //    unseen custom XML tag not matched by regexes according to unknownTagMode.
-    const afterGenericFallback = foldUnknownCustomTags(afterRegex, unknownTagMode, displayNarrative !== undefined);
-    if (unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
+    const afterGenericFallback = foldUnknownCustomTags(
+      afterRegex,
+      placement === 1 ? 'keep' : unknownTagMode,
+      placement === 2 && displayNarrative !== undefined,
+    );
+    if (placement === 2 && unknownTagMode !== 'keep' && /<[A-Z][\w:-]*\s*\/>/.test(afterRegex) && !/<[A-Z][\w:-]*\s*\/>/.test(afterGenericFallback)) {
       const stripped = afterRegex.match(/<[A-Z][\w:-]*\s*\/>/g);
       if (stripped && stripped.length > 0) {
         console.debug('[FloorRenderer] Unconsumed custom placeholder stripped:', stripped.join(', '));
@@ -532,20 +542,22 @@ export function FloorRenderer({
 
     // 3. Deterministic 3-way split (text / static html / CSS+JS sandboxed widget)
     return { segments: splitFloorSegments(afterGenericFallback), readsVariables };
-  }, [cleanNarrative, displayNarrative, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+  }, [cleanNarrative, displayNarrative, placement, messageId, depth, regexScripts, enableRegex, unknownTagMode, charName, userName, statData]);
+
+  const effectiveBeautifierScripts = placement === 2 ? proseBeautifierScripts : undefined;
 
   useEffect(() => {
     if (allowSandboxIframe && !widgetsReady && (readsVariables || segments.some(seg =>
-      seg.kind === 'widget' || (seg.kind === 'text' && enableRegex && proseBeautifierScripts?.length)))) {
+      seg.kind === 'widget' || (seg.kind === 'text' && enableRegex && effectiveBeautifierScripts?.length)))) {
       onActivateWidgets?.();
     }
-  }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, proseBeautifierScripts, onActivateWidgets]);
+  }, [allowSandboxIframe, widgetsReady, readsVariables, segments, enableRegex, effectiveBeautifierScripts, onActivateWidgets]);
 
   return (
     <div className="floor-segments">
       {segments.map((seg, idx) => {
         if (seg.kind === 'text') {
-          if (allowSandboxIframe && widgetsReady && enableRegex && proseBeautifierScripts && proseBeautifierScripts.length > 0) {
+          if (allowSandboxIframe && widgetsReady && enableRegex && effectiveBeautifierScripts && effectiveBeautifierScripts.length > 0) {
             return (
               <SandboxedProseBlock
                 cardContext={cardContext}
@@ -554,7 +566,7 @@ export function FloorRenderer({
                 onExportFile={onExportFile}
                 key={`prose-${idx}`}
                 proseText={seg.content}
-                scripts={proseBeautifierScripts}
+                scripts={effectiveBeautifierScripts}
                 messageId={messageId}
                 rawNarrative={cleanNarrative}
                 charName={charName}

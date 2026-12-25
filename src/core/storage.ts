@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import zlib from 'node:zlib';
 import { readUserPersonas } from './user-personas.js';
 import {
   extractTavernHelperScripts,
@@ -1061,6 +1062,251 @@ export class TavernStorage {
     const js = fs.readFileSync(path.resolve(dir, info.jsFile), 'utf8');
     const css = info.cssFile ? fs.readFileSync(path.resolve(dir, info.cssFile), 'utf8') : '';
     return { info, js, css };
+  }
+
+  private sanitizeManagedExtId(raw: string): string {
+    const cleaned = String(raw || '')
+      .replace(/\.(?:zip|js|mjs|css|json)$/i, '')
+      .replace(/[^a-zA-Z0-9_\-\.]+/g, '-')
+      .replace(/\.{2,}/g, '-')
+      .replace(/^[-._]+|[-._]+$/g, '')
+      .slice(0, 64);
+    return cleaned || `st-ext-${Date.now()}`;
+  }
+
+  /**
+   * Minimal pure-Node ZIP reader supporting Store (method 0) and Deflate (method 8)
+   * with strict path-traversal and 30 MB total decompressed size limits.
+   */
+  private extractZipEntriesSafe(zipBuf: Buffer): Array<{ relPath: string; data: Buffer }> {
+    const MAX_TOTAL_BYTES = 30 * 1024 * 1024;
+    const MAX_FILES = 600;
+    let eocdOffset = -1;
+    const minOffset = Math.max(0, zipBuf.length - 65557);
+    for (let i = zipBuf.length - 22; i >= minOffset; i -= 1) {
+      if (zipBuf.readUInt32LE(i) === 0x06054b50) {
+        eocdOffset = i;
+        break;
+      }
+    }
+    if (eocdOffset < 0) {
+      throw new Error('无效的 ZIP 扩展压缩包（未找到目录尾）');
+    }
+    const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
+    const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
+    if (cdOffset + cdSize > zipBuf.length) {
+      throw new Error('ZIP 目录索引越界');
+    }
+
+    const entries: Array<{ relPath: string; data: Buffer }> = [];
+    let cursor = cdOffset;
+    let totalBytes = 0;
+    while (cursor < cdOffset + cdSize) {
+      if (cursor + 46 > zipBuf.length || zipBuf.readUInt32LE(cursor) !== 0x02014b50) break;
+      const compression = zipBuf.readUInt16LE(cursor + 10);
+      const compSize = zipBuf.readUInt32LE(cursor + 20);
+      const uncompSize = zipBuf.readUInt32LE(cursor + 24);
+      const nameLen = zipBuf.readUInt16LE(cursor + 28);
+      const extraLen = zipBuf.readUInt16LE(cursor + 30);
+      const commentLen = zipBuf.readUInt16LE(cursor + 32);
+      const localHeaderOffset = zipBuf.readUInt32LE(cursor + 42);
+      const rawName = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+      cursor += 46 + nameLen + extraLen + commentLen;
+
+      if (!rawName || rawName.endsWith('/')) continue;
+      const parts = rawName.split('/').filter(Boolean);
+      if (
+        rawName.startsWith('/') ||
+        /^[A-Za-z]:/.test(rawName) ||
+        parts.some((p) => p === '.' || p === '..' || p === '__MACOSX' || p === '.git')
+      ) {
+        continue;
+      }
+      if (entries.length >= MAX_FILES) {
+        throw new Error(`ZIP 扩展包文件数量超过上限 (${MAX_FILES})`);
+      }
+      if (uncompSize > MAX_TOTAL_BYTES || totalBytes + uncompSize > MAX_TOTAL_BYTES) {
+        throw new Error('ZIP 扩展包解压体积超过 30 MB 安全上限');
+      }
+      if (localHeaderOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+        throw new Error(`ZIP 条目损坏: ${rawName}`);
+      }
+      const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
+      const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
+      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+      const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
+      let data: Buffer;
+      if (compression === 0) {
+        data = Buffer.from(compSlice);
+      } else if (compression === 8) {
+        data = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_TOTAL_BYTES - totalBytes + 1 });
+      } else {
+        throw new Error(`暂不支持的 ZIP 压缩算法 (${compression}): ${rawName}`);
+      }
+      totalBytes += data.byteLength;
+      if (totalBytes > MAX_TOTAL_BYTES) {
+        throw new Error('ZIP 扩展包解压体积超过 30 MB 安全上限');
+      }
+      entries.push({ relPath: parts.join('/'), data });
+    }
+    return entries;
+  }
+
+  installManagedExtensionZip(zipBase64: string, filename = 'extension.zip'): { info: ManagedExtensionInfo; warning?: string } {
+    const cleanB64 = String(zipBase64 || '').replace(/^data:[^;]+;base64,/, '');
+    const zipBuf = Buffer.from(cleanB64, 'base64');
+    if (zipBuf.byteLength === 0) throw new Error('扩展压缩包内容为空');
+    if (zipBuf.byteLength > 25 * 1024 * 1024) throw new Error('扩展压缩包超过 25 MB 上限');
+
+    const rawEntries = this.extractZipEntriesSafe(zipBuf);
+    if (rawEntries.length === 0) throw new Error('压缩包中未发现可安装的扩展文件');
+
+    const manifestCandidates = rawEntries
+      .filter((e) => e.relPath === 'manifest.json' || e.relPath.endsWith('/manifest.json'))
+      .sort((a, b) => a.relPath.split('/').length - b.relPath.split('/').length);
+
+    let rootPrefix = '';
+    if (manifestCandidates.length > 0) {
+      const mRel = manifestCandidates[0].relPath;
+      rootPrefix = mRel === 'manifest.json' ? '' : mRel.slice(0, mRel.length - 'manifest.json'.length);
+    } else {
+      const firstSegs = new Set(rawEntries.map((e) => e.relPath.split('/')[0]));
+      if (firstSegs.size === 1 && rawEntries.every((e) => e.relPath.includes('/'))) {
+        rootPrefix = `${[...firstSegs][0]}/`;
+      }
+    }
+
+    const scopedFiles: Array<{ relPath: string; data: Buffer }> = [];
+    for (const e of rawEntries) {
+      if (rootPrefix && !e.relPath.startsWith(rootPrefix)) continue;
+      const stripped = rootPrefix ? e.relPath.slice(rootPrefix.length) : e.relPath;
+      if (!stripped) continue;
+      scopedFiles.push({ relPath: stripped, data: e.data });
+    }
+
+    return this.writeManagedExtensionBundle(scopedFiles, filename);
+  }
+
+  installManagedExtensionFiles(
+    files: Array<{ name: string; content: string; encoding?: 'utf8' | 'base64' }>,
+    fallbackName = 'custom-extension',
+  ): { info: ManagedExtensionInfo; warning?: string } {
+    if (!Array.isArray(files) || files.length === 0) {
+      throw new Error('请选择至少一个扩展文件（.js / manifest.json / .css）');
+    }
+    const scopedFiles: Array<{ relPath: string; data: Buffer }> = [];
+    for (const f of files) {
+      const cleanRel = String(f.name || '')
+        .replace(/\\/g, '/')
+        .split('/')
+        .filter((p) => p && p !== '.' && p !== '..')
+        .join('/');
+      if (!cleanRel) continue;
+      const data = f.encoding === 'base64'
+        ? Buffer.from(String(f.content || '').replace(/^data:[^;]+;base64,/, ''), 'base64')
+        : Buffer.from(String(f.content || ''), 'utf8');
+      scopedFiles.push({ relPath: cleanRel, data });
+    }
+    return this.writeManagedExtensionBundle(scopedFiles, fallbackName);
+  }
+
+  private writeManagedExtensionBundle(
+    files: Array<{ relPath: string; data: Buffer }>,
+    fallbackName: string,
+  ): { info: ManagedExtensionInfo; warning?: string } {
+    const manifestEntry = files.find((f) => f.relPath === 'manifest.json');
+    let manifest: Record<string, unknown> | null = null;
+    if (manifestEntry) {
+      try {
+        manifest = JSON.parse(manifestEntry.data.toString('utf8')) as Record<string, unknown>;
+      } catch {
+        throw new Error('manifest.json 解析失败，请检查 JSON 语法');
+      }
+    }
+    if (!manifest) {
+      const jsFile = files.find((f) => /\.(?:js|mjs)$/i.test(f.relPath));
+      if (!jsFile) throw new Error('扩展包缺少 manifest.json 且未找到 .js 入口脚本');
+      const cssFile = files.find((f) => /\.css$/i.test(f.relPath));
+      const baseName = fallbackName.replace(/\.(?:zip|js|mjs|json)$/i, '') || 'Imported Extension';
+      manifest = {
+        display_name: baseName,
+        version: '1.0.0',
+        js: jsFile.relPath,
+        ...(cssFile ? { css: cssFile.relPath } : {}),
+      };
+      files.push({ relPath: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
+    }
+
+    const jsClean = typeof manifest.js === 'string' ? manifest.js.split('?')[0].replace(/^(?:\.\/|\/)+/, '') : '';
+    if (!jsClean || !files.some((f) => f.relPath === jsClean)) {
+      throw new Error(`manifest.json 指定的入口脚本不存在: ${jsClean || '(空)'}`);
+    }
+
+    const baseIdHint =
+      (typeof manifest.id === 'string' && manifest.id.trim()) ||
+      fallbackName.replace(/\.(?:zip|js|mjs|json)$/i, '') ||
+      String(manifest.display_name || 'st-extension');
+    const extId = this.sanitizeManagedExtId(baseIdHint);
+
+    const baseDir = this.subPath('managed-extensions');
+    fs.mkdirSync(baseDir, { recursive: true });
+    const targetDir = path.resolve(baseDir, extId);
+    if (!targetDir.startsWith(path.resolve(baseDir) + path.sep)) {
+      throw new Error('非法的扩展 ID');
+    }
+    const stagingDir = path.resolve(baseDir, `.tmp-${extId}-${Date.now()}`);
+    fs.mkdirSync(stagingDir, { recursive: true });
+    try {
+      for (const f of files) {
+        const dest = path.resolve(stagingDir, f.relPath);
+        if (!dest.startsWith(stagingDir + path.sep)) continue;
+        fs.mkdirSync(path.dirname(dest), { recursive: true });
+        fs.writeFileSync(dest, f.data);
+      }
+      if (fs.existsSync(targetDir)) {
+        fs.rmSync(targetDir, { recursive: true, force: true });
+      }
+      fs.renameSync(stagingDir, targetDir);
+    } catch (err) {
+      try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
+      throw err;
+    }
+
+    const cfgMap = this.getConfig().managedExtensions ?? {};
+    if (!(extId in cfgMap)) {
+      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: false } } });
+    }
+
+    const info = this.listManagedExtensions().find((item) => item.id === extId);
+    if (!info) throw new Error('扩展写入完成但校验失败');
+
+    const entryJsText = fs.readFileSync(path.resolve(targetDir, info.jsFile), 'utf8');
+    const hasLocalRelativeImports = /(?:from\s+|import\s*\(\s*)['"]\.\/(?!scripts\/|script\.js)[^'"]+\.(?:js|mjs)['"]/i.test(entryJsText);
+    const warning = hasLocalRelativeImports
+      ? '该扩展为多文件未打包源码，侧栏内直接加载可能存在相对子模块限制；建议使用单文件 bundle 构建版。'
+      : undefined;
+
+    return { info, warning };
+  }
+
+  deleteManagedExtension(id: string): boolean {
+    const safeExtId = id.replace(/[^a-zA-Z0-9_\-\.]/g, '');
+    if (!safeExtId || safeExtId.includes('..')) return false;
+    const baseDir = path.resolve(this.subPath('managed-extensions'));
+    const targetDir = path.resolve(baseDir, safeExtId);
+    if (!targetDir.startsWith(baseDir + path.sep)) return false;
+    let deleted = false;
+    if (fs.existsSync(targetDir)) {
+      fs.rmSync(targetDir, { recursive: true, force: true });
+      deleted = true;
+    }
+    const cfgMap = { ...(this.getConfig().managedExtensions ?? {}) };
+    if (safeExtId in cfgMap) {
+      delete cfgMap[safeExtId];
+      this.saveConfig({ managedExtensions: cfgMap });
+      deleted = true;
+    }
+    return deleted;
   }
 
   private listCollection<T>(folder: string): T[] {

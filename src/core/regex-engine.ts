@@ -488,8 +488,9 @@ export function sanitizeStaticHtml(html: string): string {
     .replace(/<(script|iframe|object|embed)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, '')
     .replace(/<(script|iframe|object|embed)\b[^>]*\/?>/gi, '')
     .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (full, css: string) => {
-      if (/@import|javascript:|expression\s*\(/i.test(css)) return '';
-      return full;
+      if (/javascript:|expression\s*\(/i.test(css)) return '';
+      const stripped = css.replace(/@import\b[^;]*(?:;|$)/gi, '').trim();
+      return stripped ? `<style>${stripped}</style>` : '';
     })
     .replace(/[\s/]+on[a-z]+\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi, '')
     .replace(/(?:href|src|xlink:href|formaction|action)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/gi, (full, d?: string, s?: string, u?: string) => {
@@ -597,11 +598,12 @@ function isLightweightInlineStyleOnly(html: string): boolean {
   const styleBlocks = html.match(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi);
   if (!styleBlocks || styleBlocks.length === 0) return false;
   for (const block of styleBlocks) {
-    if (block.length > 350) return false;
+    if (block.length > 2500) return false;
     const inner = block.replace(/^<style\b[^>]*>|<\/style\s*>$/gi, '');
-    if (/@import|javascript:|expression\s*\(/i.test(inner)) return false;
+    if (/javascript:|expression\s*\(/i.test(inner)) return false;
+    const innerNoImport = inner.replace(/@import\b[^;]*(?:;|$)/gi, '');
     // Reject global page-level or bare element selectors that could leak into the host reader UI
-    const strippedCss = stripAtRulesForSelectorCheck(inner.replace(/\/\*[\s\S]*?\*\//g, ''));
+    const strippedCss = stripAtRulesForSelectorCheck(innerNoImport.replace(/\/\*[\s\S]*?\*\//g, ''));
     const selectorRe = /(?:^|\})\s*([^{}@]+)\{/g;
     let selMatch: RegExpExecArray | null;
     while ((selMatch = selectorRe.exec(strippedCss)) !== null) {
@@ -837,6 +839,33 @@ export function splitFloorSegments(input: string): FloorSegment[] {
   return segments;
 }
 
+const INLINE_STYLED_HTML_RE = /<(?:span|img|font|mark|ruby)\b[^>]+>/i;
+
+function pushInlineHtmlOrText(segments: FloorSegment[], para: string): void {
+  if (!INLINE_STYLED_HTML_RE.test(para)) {
+    segments.push({ kind: 'text', content: para });
+    return;
+  }
+  const lines = para.split(/\r?\n/);
+  const textLines: string[] = [];
+  const flushLines = () => {
+    if (textLines.length > 0) {
+      segments.push({ kind: 'text', content: textLines.join('\n') });
+      textLines.length = 0;
+    }
+  };
+  for (const line of lines) {
+    if (INLINE_STYLED_HTML_RE.test(line)) {
+      flushLines();
+      const sanitized = sanitizeStaticHtml(line.trim());
+      if (sanitized) segments.push({ kind: 'html', html: sanitized });
+    } else if (line.trim()) {
+      textLines.push(line);
+    }
+  }
+  flushLines();
+}
+
 function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
   if (needsSandboxWidget(chunk)) {
     // Preserve leading plain prose before the first styled/interactive HTML block so prose stays Warm Ink Serif
@@ -845,7 +874,7 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       const leading = chunk.slice(0, firstHtmlTag).trim();
       const htmlPart = chunk.slice(firstHtmlTag).trim();
       if (leading) {
-        segments.push({ kind: 'text', content: leading });
+        pushTextOrHtml(segments, leading);
       }
       if (htmlPart) {
         segments.push({ kind: 'widget', html: htmlPart, title: extractHtmlTitle(htmlPart) });
@@ -855,10 +884,10 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
     segments.push({ kind: 'widget', html: chunk, title: extractHtmlTitle(chunk) });
     return;
   }
-  // If chunk contains inline lightweight HTML wrapper tags like <div style=...> or <table>,
-  // split on blank lines (preserving multi-line open HTML containers) so surrounding plain prose
-  // paragraphs stay `kind: 'text'` and keep Warm Ink Serif Markdown rendering.
-  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk)) {
+  // If chunk contains inline lightweight HTML wrapper tags like <div style=...>, <table>, or inline
+  // styled beautifier tags (<span style=...>, <img src=...>, <font color=...>), split on blank lines
+  // (preserving multi-line open HTML containers) so surrounding plain prose stays `kind: 'text'`.
+  if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(chunk) || INLINE_STYLED_HTML_RE.test(chunk)) {
     const rawParas = chunk.split(/\n{2,}/);
     const mergedParas: string[] = [];
     for (const p of rawParas) {
@@ -881,6 +910,9 @@ function pushTextOrHtml(segments: FloorSegment[], chunk: string): void {
       if (/<(div|section|blockquote|table|aside|article|figure|hr|style)\b/i.test(para)) {
         flushText();
         segments.push({ kind: 'html', html: sanitizeStaticHtml(para) });
+      } else if (INLINE_STYLED_HTML_RE.test(para)) {
+        flushText();
+        pushInlineHtmlOrText(segments, para);
       } else {
         textBuf.push(para);
       }

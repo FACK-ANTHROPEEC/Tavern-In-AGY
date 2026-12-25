@@ -20,6 +20,8 @@ import {
 } from '../src/core/rewrite-engine.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
+import { applyRegexScripts, splitFloorSegments } from '../src/core/regex-engine.js';
+import { isHelperScriptImportJson, parseHelperScriptImportJson } from '../src/core/tavern-helper-compat.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import {
   createAutoCardUpdaterBridge,
@@ -886,5 +888,76 @@ describe('SillyTavern full compatibility upgrades', () => {
       await serverModule.server.close();
       vi.unstubAllEnvs();
     }
+  });
+
+  it('renders inline beautifier regexes (bilingual >350B style, AC8 span+webp avatars, placement=1 user panels) and imports ST extensions (.zip / .js) & nested helper exports', () => {
+    // 1. Bilingual inline <style> (>350B) interleaved with prose stays inline `html` without swallowing prose
+    const bilingualStyle = `<style>.bi-b{display:inline-flex;flex-direction:column;align-items:center}.bi-o{font-size:13px}.bi-t{font-size:11px}@keyframes bi-in{from{opacity:0}to{opacity:1}}${'/*pad*/'.repeat(80)}</style>`;
+    expect(bilingualStyle.length).toBeGreaterThan(600);
+    const bilingualOutput = [
+      '前一段正常正文。',
+      `<div class="bi-b"><span class="bi-o">Hello</span><span class="bi-t">你好</span></div>\n${bilingualStyle}`,
+      '后一段正常正文。',
+    ].join('\n\n');
+    const biSegs = splitFloorSegments(bilingualOutput);
+    expect(biSegs.map((s) => s.kind)).toEqual(['text', 'html', 'text']);
+
+    // 2. Inline <span style="..."><img src="data:image/webp;base64,..."> radio portrait lines render as sanitized HTML
+    const ac8Sample = [
+      '雷达屏幕上闪过微光。',
+      '<span style="display:inline-flex;gap:8px;"><img src="data:image/webp;base64,UklGRg=="><span>巴克斯塔：收到！</span></span>',
+      '引擎再度轰鸣。',
+    ].join('\n');
+    const ac8Segs = splitFloorSegments(ac8Sample);
+    expect(ac8Segs.map((s) => s.kind)).toEqual(['text', 'html', 'text']);
+    expect(ac8Segs[1].kind === 'html' && ac8Segs[1].html).toContain('data:image/webp;base64,UklGRg==');
+
+    // 3. placement=1 user-message beautifier regex transforms user input cleanly
+    const userMsg = '以下是用户输入：\n<recall>记忆</recall>';
+    const userOut = applyRegexScripts(
+      userMsg,
+      [{
+        scriptName: '用户面板',
+        findRegex: '/以下是用户([\\s\\S]*)$/m',
+        replaceString: '<div class="ctx-panel">$1</div>',
+        placement: [1],
+        disabled: false,
+        markdownOnly: true,
+        promptOnly: false,
+        runOnEdit: true,
+        substituteRegex: 0,
+        minDepth: null,
+        maxDepth: null,
+      }],
+      { placement: 1, target: 'display', depth: 0 },
+    );
+    expect(userOut).toContain('<div class="ctx-panel">');
+
+    // 4. Nested ST tavern_helper export ({ script: { scripts: [...] } }) is accepted by isHelperScriptImportJson
+    const nestedStHelper = { script: { scripts: [{ name: '测试全局助手', content: 'console.log(1);', enabled: true }] } };
+    expect(isHelperScriptImportJson(nestedStHelper)).toBe(true);
+    expect(parseHelperScriptImportJson(nestedStHelper)[0]?.name).toBe('测试全局助手');
+
+    // 5. Managed native ST extension install (raw files + delete + internal import rewriting)
+    const dir = makeTempDir('tavern-ext-install-');
+    const storage = new TavernStorage(dir);
+    const installed = storage.installManagedExtensionFiles(
+      [
+        { name: 'manifest.json', content: JSON.stringify({ display_name: 'Demo ST Ext', version: '1.2.0', js: 'index.js', css: 'style.css' }) },
+        { name: 'index.js', content: 'import { getContext } from "../../../extensions.js"; export const base = new URL("../", import.meta.url).href; console.log(getContext);' },
+        { name: 'style.css', content: '.demo{color:red}' },
+      ],
+      'demo-st-ext',
+    );
+    expect(installed.info.id).toBe('demo-st-ext');
+    expect(installed.info.enabled).toBe(false);
+    const assets = storage.getManagedExtensionAssets('demo-st-ext');
+    expect(assets?.js).toContain('extensions.js');
+    const rewritten = rewriteManagedExtensionModuleJs(assets!.js, installed.info, 'https://tavern.local');
+    expect(rewritten.patchedJs).not.toMatch(/from\s*["']\.\.\/\.\.\/\.\.\/extensions\.js["']/);
+    expect(rewritten.patchedJs).toContain('__TAVERN_ST_MODULE_STUB__');
+    expect(rewritten.patchedJs).toContain('__TAVERN_EXT_META_URL__');
+    expect(storage.deleteManagedExtension('demo-st-ext')).toBe(true);
+    expect(storage.listManagedExtensions()).toHaveLength(0);
   });
 });
