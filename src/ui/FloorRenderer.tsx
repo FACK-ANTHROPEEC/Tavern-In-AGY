@@ -114,17 +114,39 @@ function useLazyIframeMount(eager: boolean) {
       setMounted(true);
       return;
     }
-    const observer = new IntersectionObserver(
-      (entries) => {
-        if (entries.some((entry) => entry.isIntersecting)) {
-          setMounted(true);
-          observer.disconnect();
-        }
-      },
-      { rootMargin: '400px 0px' },
-    );
-    observer.observe(el);
-    return () => observer.disconnect();
+    let observer: IntersectionObserver | null = null;
+    let cancelled = false;
+    let raf1 = 0;
+    let raf2 = 0;
+    const attach = () => {
+      if (cancelled) return;
+      observer = new IntersectionObserver(
+        (entries) => {
+          if (entries.some((entry) => entry.isIntersecting)) {
+            setMounted(true);
+            observer?.disconnect();
+          }
+        },
+        { rootMargin: '400px 0px' },
+      );
+      observer.observe(el);
+    };
+    // Wait two frames so initial scroll-to-bottom settles before observing off-screen floors.
+    if (typeof requestAnimationFrame === 'function') {
+      raf1 = requestAnimationFrame(() => {
+        raf2 = requestAnimationFrame(attach);
+      });
+    } else {
+      attach();
+    }
+    return () => {
+      cancelled = true;
+      if (typeof cancelAnimationFrame === 'function') {
+        if (raf1) cancelAnimationFrame(raf1);
+        if (raf2) cancelAnimationFrame(raf2);
+      }
+      observer?.disconnect();
+    };
   }, [mounted]);
 
   return { mounted, placeholderRef };

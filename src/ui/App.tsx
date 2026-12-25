@@ -1294,12 +1294,43 @@ export function AppView() {
     return () => { historyRequest.current = null; };
   }, [data?.storyTurns, data?.config.activeCardId, data?.activeChatSlot, data?.config.visibleFloorLimit]);
 
-  // Auto-scroll to bottom when new turns arrive or user sends a message
-  useEffect(() => {
-    if (tab === 'chat') {
+  // Auto-scroll to bottom: jump immediately on first load / tab switch so off-screen lazy iframes
+  // above the viewport are never swept by a long smooth scroll; smooth-scroll only for live turns.
+  const prevChatScrollRef = useRef<{ tab: typeof tab; lastTurnId?: string; pendingSend: boolean; hadData: boolean }>({
+    tab,
+    lastTurnId: undefined,
+    pendingSend: false,
+    hadData: false,
+  });
+  const latestTurnIdForScroll = data?.storyTurns?.[data.storyTurns.length - 1]?.turnId;
+  const hasRealChatData = Boolean(data && !data.panelPreview);
+  useLayoutEffect(() => {
+    const prev = prevChatScrollRef.current;
+    const isInitialOrTabEnter =
+      tab === 'chat' &&
+      hasRealChatData &&
+      (!prev.hadData || prev.tab !== 'chat');
+    const isPendingSendNow = Boolean(pendingSend);
+    const isLiveTurnUpdate =
+      tab === 'chat' &&
+      hasRealChatData &&
+      prev.hadData &&
+      prev.tab === 'chat' &&
+      (latestTurnIdForScroll !== prev.lastTurnId || (isPendingSendNow && !prev.pendingSend));
+
+    prevChatScrollRef.current = {
+      tab,
+      lastTurnId: latestTurnIdForScroll,
+      pendingSend: isPendingSendNow,
+      hadData: hasRealChatData,
+    };
+
+    if (isInitialOrTabEnter) {
+      chatEndRef.current?.scrollIntoView({ behavior: 'auto' });
+    } else if (isLiveTurnUpdate) {
       chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
     }
-  }, [data?.storyTurns?.[data.storyTurns.length - 1]?.turnId, pendingSend, tab]);
+  }, [latestTurnIdForScroll, pendingSend, tab, hasRealChatData]);
 
   // Adaptive auto-poll while waiting for a reply (2.5s for first 3 min, then 5s up to 20 min)
   useEffect(() => {
@@ -2807,7 +2838,7 @@ export function AppView() {
     };
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
 
-  const hostMountEnabled = !companionMode && Boolean(data) && data!.config.allowHostDomHelperMount !== false;
+  const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   const hostDomModulePatchEnabled = hostMountEnabled;
   const userDisplayRegexScripts = useMemo(
     () =>

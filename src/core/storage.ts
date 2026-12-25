@@ -295,18 +295,20 @@ function buildCardSummaryRecord(card: CharacterCard): CardSummaryRecord {
   return {
     id: card.id,
     name: card.name,
-    scenarioPreview: (card.scenario ?? '').slice(0, 120),
+    scenarioPreview: typeof card.scenario === 'string' ? card.scenario.slice(0, 120) : '',
     tags: Array.isArray(card.tags) ? card.tags : [],
     avatar: card.avatar,
-    avatarSize: card.avatarDataUrl?.length ?? 0,
+    avatarSize: typeof card.avatarDataUrl === 'string' ? card.avatarDataUrl.length : 0,
     hasEmbeddedLorebook: Boolean(card.embeddedLorebook),
     embeddedLorebookName: card.embeddedLorebook?.name,
     charWorldbookName:
       (typeof card.customExtensions?.world === 'string' && card.customExtensions.world) ||
       card.embeddedLorebook?.name,
-    embeddedLorebookCount: card.embeddedLorebook?.entries.length ?? 0,
+    embeddedLorebookCount: Array.isArray(card.embeddedLorebook?.entries) ? card.embeddedLorebook.entries.length : 0,
     hasFrontendHtml: Boolean(
-      card.regexScripts?.some((r) => !r.disabled && /<!doctype|<html|<style|<div|<script/i.test(r.replaceString)),
+      card.regexScripts?.some(
+        (r) => !r.disabled && typeof r.replaceString === 'string' && /<!doctype|<html|<style|<div|<script/i.test(r.replaceString),
+      ),
     ),
     hasHelperScripts: Boolean(card.tavernHelperScripts?.some((s) => s.enabled)),
     importedAt: card.importedAt,
@@ -317,7 +319,6 @@ function buildCardSummaryRecord(card: CharacterCard): CardSummaryRecord {
 export class TavernStorage {
   readonly rootDir: string;
   private readonly jsonCache = new Map<string, { mtimeMs: number; size: number; data: unknown }>();
-  private cardIndexCache: Record<string, CardIndexDiskEntry> | null = null;
 
   constructor(dataDir?: string) {
     this.rootDir = resolveDataDir(dataDir);
@@ -404,24 +405,23 @@ export class TavernStorage {
 
   // --- Character Cards ---
   private loadCardIndexEntries(): Record<string, CardIndexDiskEntry> {
-    if (this.cardIndexCache) return this.cardIndexCache;
     const indexPath = this.subPath(CARD_INDEX_FILENAME);
-    const disk = readJsonSafe<CardIndexDiskFile>(indexPath);
+    const disk = this.readJsonCached<CardIndexDiskFile>(indexPath);
     if (disk && disk.version === CARD_INDEX_VERSION && disk.entries && typeof disk.entries === 'object') {
-      this.cardIndexCache = { ...disk.entries };
-    } else {
-      this.cardIndexCache = {};
+      return { ...disk.entries };
     }
-    return this.cardIndexCache;
+    return {};
   }
 
   private persistCardIndexEntries(entries: Record<string, CardIndexDiskEntry>): void {
-    this.cardIndexCache = entries;
+    const indexPath = this.subPath(CARD_INDEX_FILENAME);
     try {
       const payload: CardIndexDiskFile = { version: CARD_INDEX_VERSION, entries };
-      writeJsonAtomic(this.subPath(CARD_INDEX_FILENAME), payload);
+      writeJsonAtomic(indexPath, payload);
     } catch {
       // Best-effort cache write; never fail reads on read-only or transient disk errors.
+    } finally {
+      this.invalidateCache(indexPath);
     }
   }
 

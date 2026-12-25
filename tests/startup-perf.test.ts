@@ -116,20 +116,36 @@ describe('startup performance: stat-validated card summary index', () => {
     // deleteCard removes entry from index
     expect(storage3.deleteCard('alpha')).toBe(true);
     expect(storage3.listCardSummaries().map((s) => s.id)).toEqual(['beta']);
+
+    // Multi-process index safety: another TavernStorage saving a card must not be clobbered
+    // when the original TavernStorage saves a different card.
+    const storageOther = new TavernStorage(dir);
+    storageOther.saveCard(makeCard('gamma', { name: 'Gamma From Other Process' }));
+    storage3.saveCard(makeCard('delta', { name: 'Delta From Original Process' }));
+    const diskIndex = JSON.parse(fs.readFileSync(path.join(dir, '.card-index.json'), 'utf8')) as {
+      entries: Record<string, { summary: { id: string } }>;
+    };
+    expect(Object.keys(diskIndex.entries).sort()).toEqual(['beta.json', 'delta.json', 'gamma.json']);
   });
 });
 
 describe('startup performance: lazy floor iframes & non-blocking panel open guards', () => {
   const root = path.resolve(__dirname, '..');
   const floorSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'FloorRenderer.tsx'), 'utf8');
+  const appSrc = fs.readFileSync(path.join(root, 'src', 'ui', 'App.tsx'), 'utf8');
   const mcpSrc = fs.readFileSync(path.join(root, 'src', 'agy', 'mcp-server.ts'), 'utf8');
 
-  it('lazily mounts off-screen floor iframes while keeping the latest 2 floors eager', () => {
+  it('lazily mounts off-screen floor iframes while keeping the latest 2 floors eager and deferring observer past initial scroll', () => {
     expect(floorSrc).toContain('function useLazyIframeMount(eager: boolean)');
     expect(floorSrc).toContain("rootMargin: '400px 0px'");
     expect(floorSrc).toContain('eager={depth < 2}');
+    expect(floorSrc).toContain('requestAnimationFrame');
     expect(floorSrc).toMatch(/mounted\s+\?\s+buildSandboxedSrcDoc\(/);
     expect(floorSrc).toMatch(/mounted\s+\?\s+buildProseBeautifierSrcDoc\(/);
+    // Initial chat load / tab switch uses instant scroll so smooth scroll doesn't sweep off-screen lazy iframes,
+    // and hostMountEnabled waits until !data.panelPreview so #extensionsMenu DOM is actually mounted first.
+    expect(appSrc).toContain("chatEndRef.current?.scrollIntoView({ behavior: 'auto' })");
+    expect(appSrc).toContain('!data!.panelPreview && data!.config.allowHostDomHelperMount !== false');
   });
 
   it('prewarms heavy subsystems non-blocking in story_open_panel and stat-caches loadAppHtml', () => {
