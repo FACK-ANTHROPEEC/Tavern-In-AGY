@@ -69,7 +69,7 @@ import {
 } from './world-info';
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
-import { callAppTool } from './app-rpc';
+import { callAppTool, type AppRpcClient } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { applyRegexScripts } from '../core/regex-engine';
@@ -477,6 +477,144 @@ interface BootstrapData {
 }
 
 const UI_VERSION = '0.14.3';
+
+export const UPLOAD_CHUNK_SIZE = 64 * 1024;
+export const UPLOAD_CHUNK_CONCURRENCY = 4;
+export const CHAT_HISTORY_IMPORT_TIMEOUT_MS = 600_000;
+
+export function normalizeAppToolTimeout(timeout?: number): { timeout: number } | undefined {
+  return typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0
+    ? { timeout }
+    : undefined;
+}
+
+export function resolveImportedChatTurnCount(
+  ok: Pick<BootstrapData, 'activeChatSlot' | 'chatSlots' | 'storyTurns'>,
+): number {
+  const activeSlotId = ok.activeChatSlot || 'default';
+  const activeSlot = ok.chatSlots?.find((slot) => slot.slotId === activeSlotId);
+  return activeSlot?.turnCount ?? ok.storyTurns?.length ?? 0;
+}
+
+/**
+ * Splits a string into UTF-16 index ranges of at most `chunkSize` code units without
+ * splitting valid UTF-16 surrogate pairs across chunk boundaries (which would otherwise be
+ * corrupted to U+FFFD by UTF-8 JSON intermediaries such as Go's `encoding/json`).
+ */
+export function buildUploadChunkRanges(
+  text: string,
+  chunkSize = UPLOAD_CHUNK_SIZE,
+): Array<[number, number]> {
+  const safeSize = Math.max(1, Math.floor(chunkSize));
+  const ranges: Array<[number, number]> = [];
+  for (let offset = 0; offset < text.length; ) {
+    let end = Math.min(offset + safeSize, text.length);
+    if (end - offset > 1 && end < text.length) {
+      const lastCode = text.charCodeAt(end - 1);
+      const nextCode = text.charCodeAt(end);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    ranges.push([offset, end]);
+    offset = end;
+  }
+  return ranges;
+}
+
+export async function stageUploadTextWithApp(
+  app: AppRpcClient,
+  text: string,
+  label: string,
+  onStatus: (msg: string) => void,
+  opts?: { chunkSize?: number; concurrency?: number; uploadId?: string },
+): Promise<{ jsonText?: string; uploadId?: string } | null> {
+  const chunkSize = Math.max(1, Math.floor(opts?.chunkSize ?? UPLOAD_CHUNK_SIZE));
+  if (text.length <= chunkSize) {
+    return { jsonText: text };
+  }
+  const ranges = buildUploadChunkRanges(text, chunkSize);
+  const totalChunks = ranges.length;
+  const uploadId =
+    opts?.uploadId ?? `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const concurrency = Math.max(
+    1,
+    Math.min(Math.floor(opts?.concurrency ?? UPLOAD_CHUNK_CONCURRENCY), totalChunks),
+  );
+  let nextIndex = 0;
+  let completedChunks = 0;
+  let failureMessage: string | null = null;
+  // Track only currently in-flight chunk controllers: MCP SDK's Protocol.request never removes
+  // abort listeners on completion, so sharing a single AbortController across thousands of chunks
+  // leaks every chunk closure and blasts spurious `notifications/cancelled` frames on error.
+  const inFlightControllers = new Set<AbortController>();
+
+  const abortInFlight = () => {
+    for (const controller of inFlightControllers) {
+      controller.abort();
+    }
+    inFlightControllers.clear();
+  };
+
+  onStatus(`正在分片上传${label} (0/${totalChunks})...`);
+
+  const uploadWorker = async (): Promise<void> => {
+    while (!failureMessage) {
+      const chunkIndex = nextIndex++;
+      if (chunkIndex >= totalChunks) return;
+      const [start, end] = ranges[chunkIndex];
+      const slice = text.slice(start, end);
+      const chunkController = new AbortController();
+      inFlightControllers.add(chunkController);
+      try {
+        const res = await callAppTool(
+          app,
+          'story_app_upload_chunk',
+          {
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            data: slice,
+          },
+          { signal: chunkController.signal },
+        );
+        inFlightControllers.delete(chunkController);
+        if (res?.isError) {
+          const errText =
+            (res.content ?? [])
+              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+              .filter(Boolean)
+              .join(' ') || '分片上传失败';
+          if (!failureMessage) {
+            failureMessage = `上传失败: ${errText}`;
+            abortInFlight();
+          }
+          return;
+        }
+        completedChunks += 1;
+        if (!failureMessage) {
+          onStatus(`正在分片上传${label} (${completedChunks}/${totalChunks})...`);
+        }
+      } catch (err) {
+        inFlightControllers.delete(chunkController);
+        if (!failureMessage) {
+          failureMessage = `分片上传失败 (${chunkIndex + 1}/${totalChunks}): ${String(err)}`;
+          abortInFlight();
+        }
+        return;
+      } finally {
+        inFlightControllers.delete(chunkController);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => uploadWorker()));
+  if (failureMessage) {
+    onStatus(failureMessage);
+    return null;
+  }
+  return { uploadId };
+}
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -1504,7 +1642,7 @@ export function AppView() {
   }, [companionRelayActive]);
 
   async function callTool(
-    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
+    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean; timeout?: number },
   ): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) {
@@ -1526,7 +1664,8 @@ export function AppView() {
       if (isPresetMutation) {
         invalidatePresetFullCache();
       }
-      const res = await callAppTool(app, name, args);
+      const callOptions = normalizeAppToolTimeout(options?.timeout);
+      const res = await callAppTool(app, name, args, callOptions);
       if (isPresetMutation) {
         invalidatePresetFullCache();
       }
@@ -1617,39 +1756,15 @@ export function AppView() {
     text: string,
     label: string,
   ): Promise<{ jsonText?: string; uploadId?: string } | null> {
-    const CHUNK_SIZE = 180 * 1024;
-    if (text.length <= CHUNK_SIZE) {
+    if (text.length <= UPLOAD_CHUNK_SIZE) {
       return { jsonText: text };
     }
     const app = appRef.current;
-    if (!app) return null;
-    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const totalChunks = Math.ceil(text.length / CHUNK_SIZE);
-    for (let i = 0; i < totalChunks; i += 1) {
-      setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
-      const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-      try {
-        const res = await callAppTool(app, 'story_app_upload_chunk', {
-          uploadId,
-          chunkIndex: i,
-          totalChunks,
-          data: slice,
-        });
-        if (res?.isError) {
-          const errText =
-            (res.content ?? [])
-              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
-              .filter(Boolean)
-              .join(' ') || '分片上传失败';
-          setStatusMsg(`上传失败: ${errText}`);
-          return null;
-        }
-      } catch (err) {
-        setStatusMsg(`分片上传失败 (${i + 1}/${totalChunks}): ${String(err)}`);
-        return null;
-      }
+    if (!app) {
+      setStatusMsg('上传失败: 酒馆面板尚未连接');
+      return null;
     }
-    return { uploadId };
+    return stageUploadTextWithApp(app, text, label, setStatusMsg);
   }
 
   async function sendTextToChat(
@@ -2187,12 +2302,18 @@ export function AppView() {
       const text = await file.text();
       const staged = await stageUploadText(text, `聊天记录 ${file.name}`);
       if (!staged) return;
-      const ok = await callTool('story_app_import_chat_history', {
-        filename: file.name,
-        ...staged,
-      });
+      setStatusMsg(`正在导入并保存聊天记录 ${file.name}...`);
+      const ok = await callTool(
+        'story_app_import_chat_history',
+        {
+          filename: file.name,
+          ...staged,
+        },
+        { timeout: CHAT_HISTORY_IMPORT_TIMEOUT_MS },
+      );
       if (ok) {
-        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${ok.storyTurns?.length ?? 0} 轮）`);
+        const totalTurns = resolveImportedChatTurnCount(ok);
+        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${totalTurns} 轮）`);
       }
     } catch (err) {
       setStatusMsg(`导入聊天记录失败: ${err instanceof Error ? err.message : String(err)}`);

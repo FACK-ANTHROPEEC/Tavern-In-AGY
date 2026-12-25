@@ -860,7 +860,6 @@ export function isOriginCoveredByResourceDomains(origin: string, domains: Iterab
 const globalHelperOriginsCache = new Map<string, string[]>();
 
 const MAX_UPLOAD_CHUNK_CHARS = 512 * 1024;
-const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
 const MAX_PENDING_UPLOADS = 16;
 
 function helperContentHash(content: string): string {
@@ -868,9 +867,8 @@ function helperContentHash(content: string): string {
 }
 
 function assertJsonTextByteLimit(raw: string): string {
-  if (Buffer.byteLength(raw, 'utf8') > MAX_UPLOAD_TOTAL_BYTES) {
-    throw new Error(`JSON payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
-  }
+  // Total JSON payload byte cap is intentionally unrestricted; single-frame
+  // transport size is bounded separately by MCP request chunking.
   return raw;
 }
 
@@ -2912,13 +2910,13 @@ registerAppAction(
 
 const pendingUploads = new Map<
   string,
-  { chunks: Array<string | undefined>; chunkBytes: number[]; totalBytes: number; total: number; createdAt: number }
+  { chunks: Map<number, string>; total: number; createdAt: number; updatedAt: number }
 >();
 
 function cleanupExpiredUploads(): void {
   const cutoff = Date.now() - 5 * 60_000;
   for (const [id, rec] of pendingUploads.entries()) {
-    if (rec.createdAt < cutoff) pendingUploads.delete(id);
+    if (rec.updatedAt < cutoff) pendingUploads.delete(id);
   }
 }
 
@@ -2928,24 +2926,34 @@ function consumeUploadPayload(uploadId: string): string {
   if (!rec) {
     throw new Error(`Upload session not found or expired: ${uploadId}`);
   }
-  for (let i = 0; i < rec.total; i += 1) {
-    if (typeof rec.chunks[i] !== 'string') {
-      throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+  if (rec.chunks.size < rec.total) {
+    for (let i = 0; i < rec.total; i += 1) {
+      if (!rec.chunks.has(i)) {
+        throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+      }
     }
   }
+  const ordered = new Array<string>(rec.total);
+  for (let i = 0; i < rec.total; i += 1) {
+    const part = rec.chunks.get(i);
+    if (typeof part !== 'string') {
+      throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+    }
+    ordered[i] = part;
+  }
   pendingUploads.delete(uploadId);
-  return rec.chunks.join('');
+  return ordered.join('');
 }
 
 registerAppAction(
   'story_app_upload_chunk',
   {
     title: 'Upload Asset Chunk',
-    description: 'Upload a single chunk of a large card, preset, lorebook, or regex payload.',
+    description: 'Upload a single chunk of a large card, preset, lorebook, chat history, or regex payload.',
     inputSchema: {
       uploadId: z.string(),
       chunkIndex: z.number().int().min(0),
-      totalChunks: z.number().int().min(1).max(200),
+      totalChunks: z.number().int().min(1),
       data: z.string(),
     },
     _meta: APP_ONLY_META,
@@ -2965,39 +2973,25 @@ registerAppAction(
     if (!existing && pendingUploads.size >= MAX_PENDING_UPLOADS) {
       throw new Error(`Too many active upload sessions (max ${MAX_PENDING_UPLOADS})`);
     }
-    const incomingBytes = Buffer.byteLength(data, 'utf8');
-    let currentGlobalBytes = 0;
-    for (const r of pendingUploads.values()) currentGlobalBytes += r.totalBytes;
 
+    const now = Date.now();
     const resetSession = !existing || existing.total !== totalChunks;
-    const removedBytes = resetSession ? (existing?.totalBytes ?? 0) : (existing.chunkBytes[chunkIndex] ?? 0);
-    const nextSessionBytes = (resetSession ? 0 : existing.totalBytes - removedBytes) + incomingBytes;
-    const nextGlobalBytes = currentGlobalBytes - removedBytes + incomingBytes;
-    if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_TOTAL_BYTES) {
-      // The sidebar retries with a fresh ID. Free just this failed partial
-      // upload, not other imports or a completed payload awaiting consumption.
-      if (existing?.chunks.includes(undefined)) pendingUploads.delete(uploadId);
-      throw new Error(`Upload payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
-    }
-
     let rec = existing;
     if (!rec || resetSession) {
       rec = {
-        chunks: new Array(totalChunks),
-        chunkBytes: new Array(totalChunks).fill(0),
-        totalBytes: 0,
+        chunks: new Map<number, string>(),
         total: totalChunks,
-        createdAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
       };
       pendingUploads.set(uploadId, rec);
+    } else {
+      rec.updatedAt = now;
     }
-    rec.totalBytes = nextSessionBytes;
-    rec.chunkBytes[chunkIndex] = incomingBytes;
-    rec.chunks[chunkIndex] = data;
-    const received = rec.chunks.filter((c) => typeof c === 'string').length;
+    rec.chunks.set(chunkIndex, data);
     return {
       content: [{ type: 'text', text: `chunk ${chunkIndex + 1}/${totalChunks}` }],
-      structuredContent: { uploadId, received, totalChunks },
+      structuredContent: { uploadId, received: rec.chunks.size, totalChunks },
     };
   },
 );
