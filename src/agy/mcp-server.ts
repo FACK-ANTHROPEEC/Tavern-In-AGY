@@ -32,7 +32,7 @@ import type {
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.13.0';
+export const RUNTIME_VERSION = '0.14.0';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -300,7 +300,13 @@ const [
   { StoryLogStore, resolveStoryKey, storyTurnText },
   { applyMvuUpdates, computeMvuBlockSignature, extractInitVarFromLorebooks, extractInitVarFromText, mergeInitVarDefaults },
   { closeDanglingCotTags, resolveRegexScripts },
-  { applyRewriteText, compileRewritePlan, normalizeRewriteDocument, summarizeRewriteDocument },
+  {
+    applyRewriteText,
+    compileRewritePlan,
+    createDeterministicRewriteRng,
+    normalizeRewriteDocument,
+    summarizeRewriteDocument,
+  },
   { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors },
   {
     isChunkedRequestEnvelope,
@@ -6197,18 +6203,17 @@ registerAppAction(
       });
       storage.saveRewriteDocument(parsed);
       const summary = summarizeRewriteDocument(parsed, parsed.activePreset);
-      storage.saveConfig({
-        rewriteEngine: {
-          enabled: cfg.rewriteEngine?.enabled ?? true,
-          activePreset: summary.activePreset || cfg.rewriteEngine?.activePreset,
-          applyOnCommit: cfg.rewriteEngine?.applyOnCommit ?? true,
-          applyOnDisplay: cfg.rewriteEngine?.applyOnDisplay ?? false,
-          skipUserMessages: cfg.rewriteEngine?.skipUserMessages ?? true,
-        },
-      });
+      const nextRewrite = {
+        enabled: cfg.rewriteEngine?.enabled ?? false,
+        activePreset: summary.activePreset || cfg.rewriteEngine?.activePreset,
+        applyOnCommit: cfg.rewriteEngine?.applyOnCommit ?? true,
+        applyOnDisplay: cfg.rewriteEngine?.applyOnDisplay ?? false,
+        skipUserMessages: cfg.rewriteEngine?.skipUserMessages ?? true,
+      };
+      storage.saveConfig({ rewriteEngine: nextRewrite });
       return {
         content: [{ type: 'text', text: `imported rewrite rules (${summary.processorCount} processors)` }],
-        structuredContent: { ok: true, summary },
+        structuredContent: { ok: true, config: nextRewrite, summary },
       };
     }
     // applyLatestFloor / applyAllFloors
@@ -6225,9 +6230,19 @@ registerAppAction(
     const startIdx = action === 'applyLatestFloor' ? turns.length - 1 : 0;
     const nextTurns = turns.map((turn, idx) => {
       if (idx < startIdx || turn.userOnly) return turn;
-      const r1 = applyRewriteText(turn.narrative, plan);
-      const r2 = turn.displayNarrative ? applyRewriteText(turn.displayNarrative, plan) : null;
-      const hits = r1.replacements + (r2?.replacements ?? 0);
+      const seed = Math.floor(Math.random() * 0xffffffff) >>> 0;
+      const r1 = applyRewriteText(turn.narrative, plan, {
+        rng: createDeterministicRewriteRng(seed),
+      });
+      const r2 =
+        turn.displayNarrative === undefined
+          ? null
+          : turn.displayNarrative === turn.narrative
+            ? r1
+            : applyRewriteText(turn.displayNarrative, plan, {
+                rng: createDeterministicRewriteRng(seed),
+              });
+      const hits = Math.max(r1.replacements, r2?.replacements ?? 0);
       if (hits === 0) return turn;
       touchedFloors += 1;
       totalReplacements += hits;
@@ -6239,6 +6254,7 @@ registerAppAction(
     });
     if (touchedFloors > 0) {
       storyLog.replaceTurns(storyKey, nextTurns);
+      companionWebManager.notifyStateChanged();
     }
     return {
       content: [{ type: 'text', text: `已净化 ${touchedFloors} 层，替换 ${totalReplacements} 处` }],

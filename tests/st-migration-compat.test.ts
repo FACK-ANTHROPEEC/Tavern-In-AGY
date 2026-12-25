@@ -12,12 +12,15 @@ import {
   applyRewriteText,
   buildSimpleTargetPattern,
   compileRewritePlan,
+  createDeterministicRewriteRng,
   expandRandomMacros,
   normalizeRewriteDocument,
   summarizeRewriteDocument,
   VERIDIS_REWRITE_COMPAT_VERSION,
   type RewriteDocument,
 } from '../src/core/rewrite-engine.js';
+import { BLOCKED_COMPANION_ACTIONS } from '../src/agy/companion-web.js';
+import { commitStoryTurn } from '../src/agy/commit-turn.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
@@ -886,5 +889,129 @@ describe('SillyTavern full compatibility upgrades', () => {
       await serverModule.server.close();
       vi.unstubAllEnvs();
     }
+  });
+
+  it('blocks sibling-prefix directory escapes in managed extension manifests', () => {
+    const dir = makeTempDir('tavern-ext-escape-');
+    const storage = new TavernStorage(dir);
+    const extDir = path.join(dir, 'managed-extensions', 'foo');
+    const siblingEvilDir = path.join(dir, 'managed-extensions', 'foo-evil');
+    fs.mkdirSync(extDir, { recursive: true });
+    fs.mkdirSync(siblingEvilDir, { recursive: true });
+    fs.writeFileSync(path.join(siblingEvilDir, 'evil.js'), 'console.log("pwned");', 'utf8');
+    fs.writeFileSync(path.join(siblingEvilDir, 'evil.css'), 'body{}', 'utf8');
+    fs.writeFileSync(
+      path.join(extDir, 'manifest.json'),
+      JSON.stringify({
+        display_name: 'Prefix Escape Probe',
+        js: '../foo-evil/evil.js',
+        css: '../foo-evil/evil.css',
+      }),
+      'utf8',
+    );
+
+    expect(storage.listManagedExtensions()).toEqual([]);
+    expect(storage.getManagedExtensionAssets('foo')).toBeNull();
+  });
+
+  it('blocks newly added desktop-privileged ST actions on the remote Companion Web RPC endpoint', () => {
+    for (const action of [
+      'story_app_managed_extension',
+      'story_app_st_media',
+      'story_app_save_extension_settings',
+      'story_app_merge_card_attributes',
+    ]) {
+      expect(BLOCKED_COMPANION_ACTIONS.has(action)).toBe(true);
+    }
+  });
+
+  it('keeps random rewrite choices identical across narrative and displayNarrative on commit', async () => {
+    const dir = makeTempDir('tavern-rewrite-sync-');
+    const storage = new TavernStorage(dir);
+    const storyLog = new StoryLogStore(dir);
+    storage.saveConfig({
+      enabled: true,
+      rewriteEngine: { enabled: true, applyOnCommit: true, activePreset: 'default' },
+    });
+    storage.saveRewriteDocument(
+      normalizeRewriteDocument({
+        activePreset: 'default',
+        presets: {
+          default: {
+            rules: [
+              {
+                name: 'random-cliche',
+                enabled: true,
+                subRules: [
+                  {
+                    enabled: true,
+                    mode: 'text',
+                    targets: ['一丝不易察觉的'],
+                    replacements: ['{{random::轻微的::淡淡的::隐约的::细微的::微弱的::浅淡的}}'],
+                  },
+                ],
+              },
+            ],
+          },
+        },
+      }),
+    );
+
+    // Run multiple floors to rule out coincidental RNG collisions.
+    for (let i = 0; i < 6; i++) {
+      const res = await commitStoryTurn(
+        {
+          narrative:
+            '她眼底闪过一丝不易察觉的笑意，嘴角又浮起一丝不易察觉的弧度，连指尖都带着一丝不易察觉的颤意。' +
+            '\n<UpdateVariable>\n_.set("mood", "calm");\n</UpdateVariable>',
+        },
+        storage,
+        storyLog,
+      );
+      expect(res.ok).toBe(true);
+      if (!res.ok) continue;
+      expect(res.turn.displayNarrative).toBeDefined();
+      expect(res.turn.displayNarrative).toContain('<UpdateVariable>');
+      const displayWithoutMvu = res.turn.displayNarrative!.replace(/<UpdateVariable>[\s\S]*?<\/UpdateVariable>/gi, '').trim();
+      expect(displayWithoutMvu).toBe(res.turn.narrative.trim());
+      expect(res.turn.narrative).not.toContain('一丝不易察觉的');
+    }
+
+    // Verify deterministic RNG helper repeatability directly.
+    const rngA = createDeterministicRewriteRng(42);
+    const rngB = createDeterministicRewriteRng(42);
+    expect([rngA(), rngA(), rngA()]).toEqual([rngB(), rngB(), rngB()]);
+  });
+
+  it('still protects both <UpdateVariable> and trailing <update> blocks even when custom scopeTags omit them', () => {
+    const doc = normalizeRewriteDocument({
+      activePreset: 'custom',
+      presets: {
+        custom: {
+          scopeTagMode: 'protect',
+          scopeTags: [{ id: 'only-cot', startTag: '<cot>', endTag: '</cot>', enabled: true }],
+          rules: [
+            {
+              name: 'cliche',
+              enabled: true,
+              subRules: [
+                { enabled: true, mode: 'text', targets: ['嘴角勾起'], replacements: ['轻笑'] },
+              ],
+            },
+          ],
+        },
+      },
+    });
+    const plan = compileRewritePlan(doc, { presetName: 'custom' });
+    const sample = [
+      '她嘴角勾起，转身看向窗外。',
+      '<UpdateVariable>\n_.set("note", "嘴角勾起");\n</UpdateVariable>',
+      '<update>\n_.set("note2", "嘴角勾起");\n</update>',
+    ].join('\n');
+    const out = applyRewriteText(sample, plan);
+    expect(out.text).toContain('她轻笑，转身看向窗外。');
+    expect(out.text).toContain('<UpdateVariable>\n_.set("note", "嘴角勾起");\n</UpdateVariable>');
+    expect(out.text).toContain('<update>\n_.set("note2", "嘴角勾起");\n</update>');
+    expect(out.replacements).toBe(1);
   });
 });

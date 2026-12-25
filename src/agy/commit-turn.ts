@@ -3,7 +3,7 @@ import { clearTurnHandoff } from '../core/story-turn-handoff.js';
 import { applyMvuUpdates, computeMvuBlockSignature } from '../core/mvu-engine.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { closeDanglingCotTags } from '../core/regex-engine.js';
-import { applyRewriteText, compileRewritePlan } from '../core/rewrite-engine.js';
+import { applyRewriteText, compileRewritePlan, createDeterministicRewriteRng } from '../core/rewrite-engine.js';
 import { TavernStorage } from '../core/storage.js';
 import { StoryLogStore, resolveStoryKey, storyTurnText } from '../core/story-log.js';
 import {
@@ -174,10 +174,19 @@ export async function commitStoryTurn(
     if (rewriteDoc) {
       const plan = compileRewritePlan(rewriteDoc, { presetName: config.rewriteEngine.activePreset });
       if (plan.processors.length > 0) {
-        finalCleanedText = applyRewriteText(finalCleanedText, plan).text;
+        const seed = Math.floor(Math.random() * 0xffffffff) >>> 0;
+        const rewrittenCleaned = applyRewriteText(finalCleanedText, plan, {
+          rng: createDeterministicRewriteRng(seed),
+        }).text;
         if (finalDisplayText !== undefined) {
-          finalDisplayText = applyRewriteText(finalDisplayText, plan).text;
+          finalDisplayText =
+            finalDisplayText === finalCleanedText
+              ? rewrittenCleaned
+              : applyRewriteText(finalDisplayText, plan, {
+                  rng: createDeterministicRewriteRng(seed),
+                }).text;
         }
+        finalCleanedText = rewrittenCleaned;
       }
     }
   }

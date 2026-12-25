@@ -1020,22 +1020,39 @@ export class TavernStorage {
   }
 
   // --- Managed Native SillyTavern Third-Party Extensions (`managed-extensions/<id>/`) ---
+  private static isPathInsideDir(baseDir: string, targetPath: string): boolean {
+    const resolvedBase = path.resolve(baseDir);
+    const resolvedTarget = path.resolve(targetPath);
+    const rel = path.relative(resolvedBase, resolvedTarget);
+    return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
+  }
+
   listManagedExtensions(): ManagedExtensionInfo[] {
     const baseDir = this.subPath('managed-extensions');
     if (!fs.existsSync(baseDir)) return [];
     const cfgMap = this.getConfig().managedExtensions ?? {};
     const out: ManagedExtensionInfo[] = [];
     for (const entry of fs.readdirSync(baseDir).sort()) {
+      if (!entry || entry === '.' || entry === '..') continue;
       const dir = path.join(baseDir, entry);
+      if (!TavernStorage.isPathInsideDir(baseDir, dir)) continue;
       if (!fs.statSync(dir).isDirectory()) continue;
       const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
       if (!manifest || typeof manifest.js !== 'string') continue;
       const jsClean = manifest.js.split('?')[0];
       const jsPath = path.resolve(dir, jsClean);
-      if (!jsPath.startsWith(path.resolve(dir)) || !fs.existsSync(jsPath)) continue;
+      if (!TavernStorage.isPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) {
+        continue;
+      }
       const cssClean = typeof manifest.css === 'string' ? manifest.css.split('?')[0] : undefined;
       const cssPath = cssClean ? path.resolve(dir, cssClean) : undefined;
-      const validCss = cssPath && cssPath.startsWith(path.resolve(dir)) && fs.existsSync(cssPath) ? cssClean : undefined;
+      const validCss =
+        cssPath &&
+        TavernStorage.isPathInsideDir(dir, cssPath) &&
+        fs.existsSync(cssPath) &&
+        fs.statSync(cssPath).isFile()
+          ? cssClean
+          : undefined;
       const sizeBytes = fs.statSync(jsPath).size + (validCss && cssPath ? fs.statSync(cssPath).size : 0);
       out.push({
         id: entry,
@@ -1058,8 +1075,15 @@ export class TavernStorage {
     const info = this.listManagedExtensions().find((item) => item.id === safeExtId);
     if (!info) return null;
     const dir = this.subPath('managed-extensions', safeExtId);
-    const js = fs.readFileSync(path.resolve(dir, info.jsFile), 'utf8');
-    const css = info.cssFile ? fs.readFileSync(path.resolve(dir, info.cssFile), 'utf8') : '';
+    const jsPath = path.resolve(dir, info.jsFile);
+    if (!TavernStorage.isPathInsideDir(dir, jsPath)) return null;
+    const js = fs.readFileSync(jsPath, 'utf8');
+    let css = '';
+    if (info.cssFile) {
+      const cssPath = path.resolve(dir, info.cssFile);
+      if (!TavernStorage.isPathInsideDir(dir, cssPath)) return null;
+      css = fs.readFileSync(cssPath, 'utf8');
+    }
     return { info, js, css };
   }
 

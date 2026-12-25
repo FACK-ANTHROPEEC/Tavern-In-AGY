@@ -12,6 +12,7 @@ import {
   formatCompanionPairCode,
   normalizeCompanionPairCode,
 } from '../core/companion-crypto.js';
+import { MCP_REQUEST_CHUNK_ACTION, MCP_RESPONSE_CHUNK_ACTION } from '../core/mcp-response-chunker.js';
 import { renderQrSvg } from '../core/qr-svg.js';
 import type { TavernStorage } from '../core/storage.js';
 import {
@@ -51,6 +52,10 @@ export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_stage_director_input',
   'story_app_cancel_submission',
   'story_app_save_export',
+  'story_app_managed_extension',
+  'story_app_st_media',
+  'story_app_save_extension_settings',
+  'story_app_merge_card_attributes',
 ]);
 
 /** Sensitive top-level config fields that cannot be modified from a remote Companion client. */
@@ -59,6 +64,7 @@ const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'allowHostDomHelperMount',
   'companionWeb',
   'imBridge',
+  'managedExtensions',
 ]);
 
 interface CompanionSecretRecord {
@@ -956,7 +962,13 @@ export class CompanionWebManager {
             },
             'rpc:res',
           );
-          if (action !== 'story_app_bootstrap' && action !== 'story_app_card_avatars') {
+          if (
+            action !== 'story_app_bootstrap' &&
+            action !== 'story_app_card_avatars' &&
+            action !== MCP_REQUEST_CHUNK_ACTION &&
+            action !== MCP_RESPONSE_CHUNK_ACTION &&
+            action !== 'story_app_upload_chunk'
+          ) {
             this.notifyStateChanged();
           }
         } catch (err) {

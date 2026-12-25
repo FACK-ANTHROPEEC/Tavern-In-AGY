@@ -396,7 +396,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.13.0';
+const UI_VERSION = '0.14.0';
 
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
@@ -456,6 +456,8 @@ export function AppView() {
     variables: { global: {} },
   });
   const extSettingsHydratedRef = useRef<boolean>(false);
+  const extSettingsReadyRef = useRef<boolean>(false);
+  const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
   const companionPendingIdRef = useRef<string | null>(null);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
@@ -2340,8 +2342,13 @@ export function AppView() {
     await eventSource.emit(ST_EVENT_TYPES.WORLDINFO_UPDATED, name, fresh.entries);
   }
   const persistExtensionSettingsNow = useCallback(async () => {
+    if (companionMode) return;
     const app = appRef.current;
     if (!app) return;
+    if (!extSettingsReadyRef.current) {
+      extSettingsDirtyBeforeReadyRef.current = true;
+      return;
+    }
     try {
       const jsonText = JSON.stringify(extensionSettingsRef.current);
       if (jsonText.length <= 240_000) {
@@ -2363,7 +2370,7 @@ export function AppView() {
     } catch {
       // ignore transient save error
     }
-  }, []);
+  }, [companionMode]);
   const saveSettingsDebounced = useCallback(() => {
     if (extSettingsSaveTimerRef.current !== null) {
       window.clearTimeout(extSettingsSaveTimerRef.current);
@@ -2383,9 +2390,13 @@ export function AppView() {
         let offset: number | undefined = 0;
         const parts: string[] = [];
         let loaded: Record<string, unknown> | null = null;
+        let failed = false;
         while (offset !== undefined) {
           const res = await callAppTool(app, 'story_app_get_extension_settings', { offset });
-          if (res?.isError) break;
+          if (res?.isError) {
+            failed = true;
+            break;
+          }
           const sc = (res?.structuredContent ?? {}) as { settings?: Record<string, unknown>; chunk?: string; next?: number | null };
           if (sc.settings && typeof sc.settings === 'object') {
             loaded = sc.settings;
@@ -2394,20 +2405,47 @@ export function AppView() {
           if (typeof sc.chunk === 'string') parts.push(sc.chunk);
           offset = typeof sc.next === 'number' ? sc.next : undefined;
         }
+        if (failed) {
+          extSettingsHydratedRef.current = false;
+          return;
+        }
         if (!loaded && parts.length > 0) {
           loaded = JSON.parse(parts.join('')) as Record<string, unknown>;
         }
         if (loaded && typeof loaded === 'object') {
-          Object.assign(extensionSettingsRef.current, loaded);
+          const target = extensionSettingsRef.current;
+          for (const [k, v] of Object.entries(loaded)) {
+            if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+            const cur = target[k];
+            const isDefaultPlaceholder =
+              cur === undefined ||
+              (k === 'regex' && Array.isArray(cur) && cur.length === 0) ||
+              (k === 'regexBinding' && cur && typeof cur === 'object' && Object.keys(cur as Record<string, unknown>).length === 0) ||
+              (k === 'variables' &&
+                cur &&
+                typeof cur === 'object' &&
+                Object.keys(cur as Record<string, unknown>).length === 1 &&
+                (cur as { global?: unknown }).global &&
+                typeof (cur as { global?: unknown }).global === 'object' &&
+                Object.keys((cur as { global: Record<string, unknown> }).global).length === 0);
+            if (isDefaultPlaceholder) {
+              target[k] = v;
+            }
+          }
         }
         if (!Array.isArray(extensionSettingsRef.current.regex)) {
           extensionSettingsRef.current.regex = [];
         }
+        extSettingsReadyRef.current = true;
+        if (extSettingsDirtyBeforeReadyRef.current) {
+          extSettingsDirtyBeforeReadyRef.current = false;
+          void persistExtensionSettingsNow();
+        }
       } catch {
-        // keep default in-memory extensionSettings
+        extSettingsHydratedRef.current = false;
       }
     })();
-  }, [data]);
+  }, [data, persistExtensionSettingsNow]);
   const extensionSettings = extensionSettingsRef.current;
   const rowExtras = useMemo(() => new Map<string | object, Record<string, unknown>>(), [cardKey, slotKey]);
   const readContext = () => {
@@ -2559,8 +2597,19 @@ export function AppView() {
     window.fetch = createChatApiFetch(stFetch, handleApiProxy, document.baseURI);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
 
-    // Intercept inline `<script type="module">` dynamically appended by ST community scripts
-    // (e.g. SPreset `regex_bind/inject.js` `importFromModule`) and rewrite relative ST module imports.
+    return () => {
+      uninstallExportBridge();
+      if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
+      window.fetch = originalFetch;
+    };
+  }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
+
+  const hostDomModulePatchEnabled = Boolean(data?.config.allowHostDomHelperMount);
+  useLayoutEffect(() => {
+    if (!hostDomModulePatchEnabled) return;
+
+    // Opt-in only: intercept inline `<script type="module">` dynamically appended by ST community
+    // scripts (e.g. SPreset `regex_bind/inject.js` `importFromModule`) when host DOM mount is enabled.
     const guardDeferredScriptText = (el: HTMLScriptElement) => {
       const marker = el as HTMLScriptElement & { __tavernModuleTextGuarded__?: boolean };
       if (marker.__tavernModuleTextGuarded__) return;
@@ -2654,11 +2703,8 @@ export function AppView() {
       Node.prototype.insertBefore = origInsertBefore;
       Element.prototype.append = origElementAppend;
       Element.prototype.prepend = origElementPrepend;
-      uninstallExportBridge();
-      if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
-      window.fetch = originalFetch;
     };
-  }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
+  }, [hostDomModulePatchEnabled]);
 
   const enabledManagedExtSig = useMemo(
     () =>
@@ -5785,28 +5831,48 @@ export function AppView() {
                 onImportRules={async (jsonText, filename) => {
                   const app = appRef.current;
                   if (!app) return;
-                  const res = await callAppTool(app, 'story_app_rewrite_control', {
-                    action: 'importRules',
-                    jsonText,
-                  });
-                  const sc = res?.structuredContent as { summary?: RewriteSummary } | undefined;
-                  if (!res?.isError && sc?.summary) {
-                    setData((prev) => (prev ? { ...prev, rewriteSummary: sc.summary } : prev));
-                    setStatusMsg(`已导入词汇映射规则 ${filename}（${sc.summary.processorCount} 个处理器）`);
-                  } else {
-                    setStatusMsg('导入词汇映射规则失败，请确认文件为有效 JSON');
+                  try {
+                    const res = await callAppTool(app, 'story_app_rewrite_control', {
+                      action: 'importRules',
+                      jsonText,
+                    });
+                    const sc = res?.structuredContent as { config?: RewriteEngineSettings; summary?: RewriteSummary } | undefined;
+                    if (!res?.isError && sc?.summary) {
+                      setData((prev) =>
+                        prev
+                          ? {
+                              ...prev,
+                              config: { ...prev.config, rewriteEngine: sc.config ?? prev.config.rewriteEngine },
+                              rewriteSummary: sc.summary,
+                            }
+                          : prev,
+                      );
+                      setStatusMsg(`已导入词汇映射规则 ${filename}（${sc.summary.processorCount} 个处理器）`);
+                    } else {
+                      const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                      setStatusMsg(errText ? `导入词汇映射规则失败：${errText}` : '导入词汇映射规则失败，请确认文件为有效 JSON');
+                    }
+                  } catch (err) {
+                    setStatusMsg(`导入词汇映射规则失败：${err instanceof Error ? err.message : String(err)}`);
                   }
                 }}
                 onApplyNow={async (scope) => {
                   const app = appRef.current;
                   if (!app) return;
-                  const res = await callAppTool(app, 'story_app_rewrite_control', {
-                    action: scope === 'latest' ? 'applyLatestFloor' : 'applyAllFloors',
-                  });
-                  const sc = res?.structuredContent as { touchedFloors?: number; totalReplacements?: number } | undefined;
-                  if (!res?.isError && sc) {
-                    setStatusMsg(`词汇映射完成：净化 ${sc.touchedFloors ?? 0} 层，替换 ${sc.totalReplacements ?? 0} 处`);
-                    await callTool('story_app_bootstrap', {});
+                  try {
+                    const res = await callAppTool(app, 'story_app_rewrite_control', {
+                      action: scope === 'latest' ? 'applyLatestFloor' : 'applyAllFloors',
+                    });
+                    const sc = res?.structuredContent as { touchedFloors?: number; totalReplacements?: number } | undefined;
+                    if (!res?.isError && sc) {
+                      setStatusMsg(`词汇映射完成：净化 ${sc.touchedFloors ?? 0} 层，替换 ${sc.totalReplacements ?? 0} 处`);
+                      await callTool('story_app_bootstrap', {});
+                    } else {
+                      const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                      setStatusMsg(errText ? `词汇映射执行失败：${errText}` : '词汇映射执行失败');
+                    }
+                  } catch (err) {
+                    setStatusMsg(`词汇映射执行失败：${err instanceof Error ? err.message : String(err)}`);
                   }
                 }}
               />
@@ -5840,35 +5906,40 @@ export function AppView() {
                 </div>
               </div>
 
-              <ManagedExtensionsSettings
-                extensions={data.managedExtensions ?? []}
-                hostMountEnabled={Boolean(data.config.allowHostDomHelperMount)}
-                loadedIds={loadedManagedExtIds}
-                errors={managedExtErrors}
-                onToggle={async (id, enabled) => {
-                  const app = appRef.current;
-                  if (!app) return;
-                  clearManagedExtAttempted(id);
-                  if (!enabled) {
-                    setManagedExtErrors((prev) => {
-                      if (!(id in prev)) return prev;
-                      const next = { ...prev };
-                      delete next[id];
-                      return next;
+              {!companionMode && (
+                <ManagedExtensionsSettings
+                  extensions={data.managedExtensions ?? []}
+                  hostMountEnabled={Boolean(data.config.allowHostDomHelperMount)}
+                  loadedIds={loadedManagedExtIds}
+                  errors={managedExtErrors}
+                  onToggle={async (id, enabled) => {
+                    const app = appRef.current;
+                    if (!app) return;
+                    clearManagedExtAttempted(id);
+                    if (!enabled) {
+                      setManagedExtErrors((prev) => {
+                        if (!(id in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[id];
+                        return next;
+                      });
+                    }
+                    const res = await callAppTool(app, 'story_app_managed_extension', {
+                      action: 'toggle',
+                      id,
+                      enabled,
                     });
-                  }
-                  const res = await callAppTool(app, 'story_app_managed_extension', {
-                    action: 'toggle',
-                    id,
-                    enabled,
-                  });
-                  const sc = res?.structuredContent as { extensions?: ManagedExtensionInfo[] } | undefined;
-                  if (!res?.isError && sc?.extensions) {
-                    setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
-                    setStatusMsg(enabled ? `已启用托管扩展 ${id}` : `已关闭托管扩展 ${id}（刷新侧栏后完全卸载）`);
-                  }
-                }}
-              />
+                    const sc = res?.structuredContent as { extensions?: ManagedExtensionInfo[] } | undefined;
+                    if (!res?.isError && sc?.extensions) {
+                      setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+                      setStatusMsg(enabled ? `已启用托管扩展 ${id}` : `已关闭托管扩展 ${id}（刷新侧栏后完全卸载）`);
+                    } else {
+                      const errText = res?.content?.find((c) => c.type === 'text' && 'text' in c)?.text;
+                      setStatusMsg(errText ? `切换托管扩展失败：${errText}` : '切换托管扩展失败');
+                    }
+                  }}
+                />
+              )}
 
               {!companionMode ? (
                 <>

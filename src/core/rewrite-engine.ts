@@ -109,6 +109,7 @@ const REGEX_LITERAL_ALLOWED_FLAGS = new Set(['d', 'g', 'i', 'm', 's', 'u', 'v', 
 const RANDOM_MACRO_PATTERN = /\{\{random::([^{}]*)\}\}/g;
 const XML_COMMENT_PATTERN = /<!--[\s\S]*?-->/g;
 const HTML_FENCE_PATTERN = /```html\b[\s\S]*?```/gi;
+const MVU_UPDATE_BLOCK_PATTERN = /<(update(?:variable)?)(?:\s[^>]*)?>[\s\S]*?<\/\1>/gi;
 const LEADING_BLANK_LINES_PATTERN = /(?:[^\S\r\n]*\r?\n)+[^\S\r\n]*$/;
 const SCOPE_TAG_START_PATTERN = /^<([\p{L}\p{N}_:][\p{L}\p{N}\p{M}_.:~-]*)>$/u;
 
@@ -634,19 +635,9 @@ function collectProtectedInnerRanges(text: string, protectXmlComments: boolean):
     ranges.push({ start, end });
     idx = text.indexOf(literal, end);
   }
-  // Protect <update>...</update> blocks so MVU commands are never rewritten
-  const lower = text.toLowerCase();
-  let cur = 0;
-  while (cur < text.length) {
-    const open = lower.indexOf('<update', cur);
-    if (open === -1) break;
-    const gt = text.indexOf('>', open);
-    if (gt === -1) break;
-    const close = lower.indexOf('</update>', gt + 1);
-    if (close === -1) break;
-    ranges.push({ start: open, end: close + '</update>'.length });
-    cur = close + '</update>'.length;
-  }
+  // Protect <update>...</update> and <UpdateVariable>...</UpdateVariable> blocks with tag boundaries
+  // so an unclosed/mismatched tag name never aborts protection for subsequent MVU blocks.
+  ranges.push(...collectPatternRanges(text, MVU_UPDATE_BLOCK_PATTERN));
   // Veridis-Rewrite v3.6+ optional XML comment & ```html``` fence protection
   if (protectXmlComments) {
     ranges.push(...collectPatternRanges(text, XML_COMMENT_PATTERN));
@@ -751,6 +742,20 @@ function applyProcessorsToSegment(
     });
   }
   return { text, replacements };
+}
+
+/**
+ * Deterministic PRNG (Mulberry32) so paired narrative/displayNarrative rewrites
+ * on the same floor draw the exact same random replacement sequence.
+ */
+export function createDeterministicRewriteRng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
 }
 
 export function applyRewriteText(
