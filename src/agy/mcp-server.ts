@@ -6267,22 +6267,70 @@ registerAppAction(
   'story_app_managed_extension',
   {
     title: 'Manage Native ST Third-Party Extensions',
-    description: 'Lists, toggles, or loads paged JS/CSS bundles for managed native ST third-party extensions (e.g. st-yuzi-phone).',
+    description: 'Lists, installs (.zip or raw files), toggles, deletes, or loads paged JS/CSS bundles for managed native ST third-party extensions.',
     inputSchema: {
-      action: z.enum(['list', 'toggle', 'readAsset']),
+      action: z.enum(['list', 'toggle', 'readAsset', 'installZip', 'installFiles', 'delete']),
       id: z.string().optional(),
       enabled: z.boolean().optional(),
       assetKind: z.enum(['js', 'css']).optional(),
       offset: z.number().int().nonnegative().optional(),
       chunkSize: z.number().int().min(32768).max(262144).optional(),
+      filename: z.string().optional(),
+      zipBase64: z.string().optional(),
+      uploadId: z.string().optional(),
+      files: z
+        .array(
+          z.object({
+            name: z.string(),
+            content: z.string(),
+            encoding: z.enum(['utf8', 'base64']).optional(),
+          }),
+        )
+        .optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ action, id, enabled, assetKind, offset, chunkSize }) => {
+  async ({ action, id, enabled, assetKind, offset, chunkSize, filename, zipBase64, uploadId, files }) => {
     if (action === 'list') {
       return {
         content: [{ type: 'text', text: 'ok' }],
         structuredContent: { ok: true, extensions: storage.listManagedExtensions() },
+      };
+    }
+    if (action === 'installZip') {
+      const payload = uploadId ? consumeUploadPayload(uploadId) : (zipBase64 ?? '');
+      const { info, warning } = storage.installManagedExtensionZip(payload, filename || 'extension.zip');
+      return {
+        content: [{ type: 'text', text: `installed ${info.id}` }],
+        structuredContent: {
+          ok: true,
+          installed: info,
+          warning,
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'installFiles') {
+      const resolvedFiles = uploadId
+        ? (JSON.parse(consumeUploadPayload(uploadId)) as Array<{ name: string; content: string; encoding?: 'utf8' | 'base64' }>)
+        : (files ?? []);
+      const { info, warning } = storage.installManagedExtensionFiles(resolvedFiles, filename || 'custom-extension');
+      return {
+        content: [{ type: 'text', text: `installed ${info.id}` }],
+        structuredContent: {
+          ok: true,
+          installed: info,
+          warning,
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'delete') {
+      if (!id) throw new Error('缺少扩展 ID');
+      const deleted = storage.deleteManagedExtension(id);
+      return {
+        content: [{ type: 'text', text: deleted ? `deleted ${id}` : 'not found' }],
+        structuredContent: { ok: true, deleted, extensions: storage.listManagedExtensions() },
       };
     }
     if (action === 'toggle') {

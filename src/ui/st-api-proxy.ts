@@ -83,9 +83,11 @@ export function rewriteManagedExtensionModuleJs(
     `/scripts/extensions/third-party/${ext.id}/${cleanJsFile}`,
     origin,
   ).href;
+  const withMeta = jsText.replace(/\bimport\.meta\.url\b/g, '__TAVERN_EXT_META_URL__');
+  const rewrittenImports = rewriteStInternalModuleScript(withMeta);
   const patchedJs =
     `const __TAVERN_EXT_META_URL__ = ${JSON.stringify(syntheticMetaUrl)};\n` +
-    jsText.replace(/\bimport\.meta\.url\b/g, '__TAVERN_EXT_META_URL__');
+    (rewrittenImports ?? withMeta);
   return { syntheticMetaUrl, patchedJs };
 }
 
@@ -186,6 +188,7 @@ export function rewriteStInternalModuleScript(jsText: string): string | null {
     '  streamingProcessor: null,',
     '  promptManager: {',
     '    preparePrompt: (p) => p,',
+    '    setChatCompletion: () => {},',
     '    getPromptOrderForCharacter: () => [],',
     '    getActiveGroupCharacters: () => [],',
     '  },',
@@ -529,7 +532,28 @@ export function createStApiFetch(
       return Response.json({ ok: Boolean(sc.ok), deleted: Boolean(sc.deleted) });
     }
 
-    // 5. Graceful no-op responses for ST server-only plugin/extension endpoints
+    // 5. Graceful compatibility responses for ST server-only plugin/extension & settings endpoints
+    if (pathname === '/api/extensions/version') {
+      return Response.json({
+        currentBranchName: 'main',
+        currentCommitHash: 'tavern-in-agy',
+        isUpToDate: true,
+        remoteUrl: '',
+      });
+    }
+    if (pathname === '/api/settings/get' && method === 'POST') {
+      const extSettings =
+        typeof window !== 'undefined'
+          ? ((window as unknown as { extension_settings?: Record<string, unknown> }).extension_settings ?? {})
+          : {};
+      return Response.json({
+        settings: JSON.stringify({ extension_settings: extSettings }),
+      });
+    }
+    if (pathname === '/api/settings/save' && method === 'POST') {
+      deps.onAfterSaveChat?.();
+      return Response.json({ result: 'ok' });
+    }
     if (pathname === '/api/extensions/update' || pathname.startsWith('/api/plugins/') || pathname === '/api/characters/import' || pathname === '/api/characters/delete') {
       return Response.json({
         ok: false,
