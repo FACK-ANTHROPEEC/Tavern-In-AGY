@@ -1,9 +1,19 @@
-export interface RewriteScopeTag {
+export const VERIDIS_REWRITE_COMPAT_VERSION = '3.6.3';
+
+export type RewriteScopeTagMode = 'protect' | 'cleanse-inside';
+
+export interface RewriteScopeTagGroup {
   id: string;
+  name?: string;
+  enabled?: boolean;
+}
+
+export interface RewriteScopeTag {
+  id?: string;
   startTag: string;
-  endTag: string;
+  endTag?: string;
   label?: string;
-  enabled: boolean;
+  enabled?: boolean;
   groupId?: string;
   builtinKey?: string;
   builtin?: boolean;
@@ -27,8 +37,13 @@ export interface RewriteRuleGroup {
 
 export interface RewritePresetData {
   rules?: RewriteRuleGroup[];
-  scopeTagMode?: 'protect' | 'only' | string;
+  scopeTagMode?: 'protect' | 'cleanse-inside' | 'only' | string;
   scopeTags?: RewriteScopeTag[];
+  scopeTagGroups?: RewriteScopeTagGroup[];
+  aiRewrite?: {
+    protectXmlComments?: boolean;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -37,9 +52,15 @@ export interface RewriteDocument {
   defaultPreset?: string;
   presets?: Record<string, RewritePresetData | RewriteRuleGroup[]>;
   rules?: RewriteRuleGroup[];
-  scopeTagMode?: 'protect' | 'only' | string;
+  scopeTagMode?: 'protect' | 'cleanse-inside' | 'only' | string;
   scopeTags?: RewriteScopeTag[];
+  scopeTagGroups?: RewriteScopeTagGroup[];
+  scopeTagBuiltinDismissed?: string[];
   skipUserMessages?: boolean;
+  aiRewrite?: {
+    protectXmlComments?: boolean;
+    [key: string]: unknown;
+  };
   [key: string]: unknown;
 }
 
@@ -57,11 +78,24 @@ interface CompiledProcessor {
   targetEntries?: TextTargetEntry[];
 }
 
+interface NormalizedScopeTag {
+  id: string;
+  startTag: string;
+  endTag: string;
+  label?: string;
+  enabled: boolean;
+  groupId: string;
+  builtinKey?: string;
+  builtin?: boolean;
+}
+
 export interface CompiledRewritePlan {
+  compatVersion: string;
   presetName: string;
   processors: CompiledProcessor[];
-  scopeTagMode: 'protect' | 'only';
-  scopeTags: RewriteScopeTag[];
+  scopeTagMode: RewriteScopeTagMode;
+  scopeTags: NormalizedScopeTag[];
+  protectXmlComments: boolean;
   ruleGroupCount: number;
   subRuleCount: number;
   textTargetCount: number;
@@ -69,12 +103,19 @@ export interface CompiledRewritePlan {
   regexCount: number;
 }
 
+const DEFAULT_SCOPE_TAG_GROUP_ID = 'default';
 const SIMPLE_WILDCARD_STOP_CHARS = ',，。.!?！？；;\n';
 const REGEX_LITERAL_ALLOWED_FLAGS = new Set(['d', 'g', 'i', 'm', 's', 'u', 'v', 'y']);
-const DEFAULT_PROTECTED_TAGS: RewriteScopeTag[] = [
-  { id: 'builtin-update-var', startTag: '<UpdateVariable>', endTag: '</UpdateVariable>', label: 'MVU变量', enabled: true, builtin: true },
-  { id: 'builtin-think', startTag: '<think>', endTag: '</think>', label: 'COT思维链', enabled: true, builtin: true },
-  { id: 'builtin-thinking', startTag: '<thinking>', endTag: '</thinking>', label: 'COT思维链', enabled: true, builtin: true },
+const RANDOM_MACRO_PATTERN = /\{\{random::([^{}]*)\}\}/g;
+const XML_COMMENT_PATTERN = /<!--[\s\S]*?-->/g;
+const HTML_FENCE_PATTERN = /```html\b[\s\S]*?```/gi;
+const LEADING_BLANK_LINES_PATTERN = /(?:[^\S\r\n]*\r?\n)+[^\S\r\n]*$/;
+const SCOPE_TAG_START_PATTERN = /^<([\p{L}\p{N}_:][\p{L}\p{N}\p{M}_.:~-]*)>$/u;
+
+const DEFAULT_PROTECTED_TAGS: NormalizedScopeTag[] = [
+  { id: 'builtin-update-var', startTag: '<UpdateVariable>', endTag: '</UpdateVariable>', label: 'MVU变量', enabled: true, groupId: DEFAULT_SCOPE_TAG_GROUP_ID, builtinKey: '<UpdateVariable>', builtin: true },
+  { id: 'builtin-think', startTag: '<think>', endTag: '</think>', label: 'COT思维链', enabled: true, groupId: DEFAULT_SCOPE_TAG_GROUP_ID, builtinKey: '<think>', builtin: true },
+  { id: 'builtin-thinking', startTag: '<thinking>', endTag: '</thinking>', label: 'COT思维链', enabled: true, groupId: DEFAULT_SCOPE_TAG_GROUP_ID, builtinKey: '<thinking>', builtin: true },
 ];
 
 function escapeRegExpLiteral(value: string): string {
@@ -86,17 +127,76 @@ function buildSimpleWildcardPattern(): string {
   return `[^${escapedStops}]{0,15}?`;
 }
 
+/**
+ * Veridis-Rewrite v3.6.3 compatible simple-mode pattern compiler:
+ * - `*`: bounded non-punctuation wildcard (`[^,，。.!?！？；;\n]{0,15}?`)
+ * - `?`: optional quantifier for preceding atom (literal `\?` when following `*`, `?`, or at start)
+ * - `{a,b}` / `{a，b}`: escaped alternation group (metacharacters inside alternatives stay literal)
+ * - all other characters are escaped literally.
+ */
 export function buildSimpleTargetPattern(target: string): string {
-  return String(target ?? '')
-    .replace(/[.+^$()[\]\\]/g, '\\$&')
-    .replace(/\{([^}]+)\}/g, (match, group: string) => {
-      const alternatives = group
-        .split(/[,，]/)
-        .map((item) => item.trim())
-        .filter(Boolean);
-      return alternatives.length > 0 ? `(?:${alternatives.join('|')})` : match;
-    })
-    .replace(/\*/g, buildSimpleWildcardPattern());
+  const source = String(target ?? '');
+  let pattern = '';
+  let previousWasQuantifier = true;
+  for (let index = 0; index < source.length;) {
+    const char = source[index];
+    if (char === '*') {
+      pattern += buildSimpleWildcardPattern();
+      previousWasQuantifier = true;
+      index++;
+      continue;
+    }
+    if (char === '?') {
+      pattern += previousWasQuantifier ? '\\?' : '?';
+      previousWasQuantifier = false;
+      index++;
+      continue;
+    }
+    if (char === '{') {
+      const closeIndex = source.indexOf('}', index + 1);
+      if (closeIndex > index) {
+        const alternatives = source
+          .slice(index + 1, closeIndex)
+          .split(/[,，]/)
+          .map((item) => item.trim())
+          .filter(Boolean)
+          .map((item) => escapeRegExpLiteral(item));
+        if (alternatives.length > 0) {
+          pattern += `(?:${alternatives.join('|')})`;
+          previousWasQuantifier = false;
+          index = closeIndex + 1;
+          continue;
+        }
+      }
+    }
+    pattern += escapeRegExpLiteral(char);
+    previousWasQuantifier = false;
+    index++;
+  }
+  return pattern;
+}
+
+/**
+ * Expands SillyTavern / Veridis-Rewrite v3.6+ `{{random::a::b::c}}` macros
+ * independently within a replacement string.
+ */
+export function expandRandomMacros(text: string, rng: () => number = Math.random): string {
+  const source = String(text ?? '');
+  if (!source.includes('{{random::')) return source;
+  return source.replace(RANDOM_MACRO_PATTERN, (_whole, body: string) => {
+    const candidates = String(body)
+      .split('::')
+      .map((item) => item.trim())
+      .filter((item) => item.length > 0);
+    if (candidates.length === 0) return '';
+    if (candidates.length === 1) return candidates[0];
+    const idx = Math.floor(rng() * candidates.length);
+    return candidates[Math.max(0, Math.min(candidates.length - 1, idx))] ?? candidates[0];
+  });
+}
+
+export function normalizeScopeTagMode(raw: unknown): RewriteScopeTagMode {
+  return raw === 'cleanse-inside' || raw === 'only' ? 'cleanse-inside' : 'protect';
 }
 
 function findLastUnescapedSlash(text: string): number {
@@ -139,6 +239,142 @@ function compileRegexTarget(target: string): RegExp | null {
   }
 }
 
+function normalizeScopeTagEntry(tag: RewriteScopeTag, index: number): NormalizedScopeTag | null {
+  if (!tag || typeof tag !== 'object') return null;
+  let rawStart = String(tag.startTag ?? '').trim();
+  if (!rawStart) return null;
+  // Veridis-Rewrite v3.6+ migrates legacy typo `<horea>` -> `<horaeevent>`
+  if (rawStart === '<horea>') rawStart = '<horaeevent>';
+  let startTag = rawStart;
+  let endTag = String(tag.endTag ?? '').trim();
+  if (endTag === '</horea>') endTag = '</horaeevent>';
+  if (!endTag) {
+    const match = rawStart.match(SCOPE_TAG_START_PATTERN);
+    if (match) {
+      startTag = `<${match[1]}>`;
+      endTag = `</${match[1]}>`;
+    } else if (!rawStart.startsWith('<') && !rawStart.endsWith('>')) {
+      startTag = `<${rawStart}>`;
+      endTag = `</${rawStart}>`;
+    } else {
+      return null;
+    }
+  }
+  const groupId = String(tag.groupId || DEFAULT_SCOPE_TAG_GROUP_ID).trim() || DEFAULT_SCOPE_TAG_GROUP_ID;
+  const rawBuiltinKey = String(tag.builtinKey ?? '').trim();
+  const builtinKey = rawBuiltinKey === '<horea>' ? '<horaeevent>' : rawBuiltinKey || undefined;
+  return {
+    id: String(tag.id || `scope-tag-${index + 1}`),
+    startTag,
+    endTag,
+    label: typeof tag.label === 'string' ? tag.label : undefined,
+    enabled: tag.enabled !== false,
+    groupId,
+    builtinKey,
+    builtin: tag.builtin,
+  };
+}
+
+function getEffectiveScopeTags(
+  rawTags: RewriteScopeTag[] | undefined,
+  rawGroups: RewriteScopeTagGroup[] | undefined,
+  dismissedBuiltinKeys?: string[],
+): NormalizedScopeTag[] {
+  if (!Array.isArray(rawTags) || rawTags.length === 0) {
+    const dismissed = new Set((dismissedBuiltinKeys ?? []).map((k) => String(k).trim()));
+    return DEFAULT_PROTECTED_TAGS.filter((t) => !t.builtinKey || !dismissed.has(t.builtinKey));
+  }
+  const disabledGroups = new Set<string>();
+  if (Array.isArray(rawGroups)) {
+    for (const g of rawGroups) {
+      if (g && typeof g === 'object' && g.id && g.enabled === false) {
+        disabledGroups.add(String(g.id).trim());
+      }
+    }
+  }
+  const dismissed = new Set(
+    (dismissedBuiltinKeys ?? []).map((k) => (String(k).trim() === '<horea>' ? '<horaeevent>' : String(k).trim())),
+  );
+  const seen = new Set<string>();
+  const out: NormalizedScopeTag[] = [];
+  rawTags.forEach((raw, idx) => {
+    const entry = normalizeScopeTagEntry(raw, idx);
+    if (!entry || seen.has(entry.startTag)) return;
+    seen.add(entry.startTag);
+    if (entry.builtinKey && dismissed.has(entry.builtinKey)) return;
+    const effectivelyEnabled = entry.enabled && !disabledGroups.has(entry.groupId);
+    out.push({ ...entry, enabled: effectivelyEnabled });
+  });
+  return out;
+}
+
+function isRuleLikeObject(value: unknown): value is RewriteRuleGroup {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const obj = value as Record<string, unknown>;
+  return (
+    Array.isArray(obj.subRules) ||
+    Array.isArray(obj.targets) ||
+    (typeof obj.name === 'string' && ('enabled' in obj || 'subRules' in obj))
+  );
+}
+
+function extractStandaloneRuleList(payload: unknown): RewriteRuleGroup[] | null {
+  if (Array.isArray(payload)) {
+    return payload.filter(isRuleLikeObject);
+  }
+  if (!payload || typeof payload !== 'object') return null;
+  const obj = payload as Record<string, unknown>;
+  if ('__content__' in obj) return extractStandaloneRuleList(obj.__content__);
+  if ('content' in obj) return extractStandaloneRuleList(obj.content);
+  const numericKeys = Object.keys(obj)
+    .filter((key) => /^\d+$/.test(key))
+    .sort((a, b) => Number(a) - Number(b));
+  if (numericKeys.length > 0) {
+    const numericRules = numericKeys.map((k) => obj[k]).filter(isRuleLikeObject);
+    if (numericRules.length > 0) return numericRules;
+  }
+  return null;
+}
+
+/**
+ * Normalizes either a full Veridis-Rewrite v3.6.3 settings document OR a standalone
+ * preset export (`RuleGroup[]`, `{ __content__ }`, `{ content }`, numeric-keyed map)
+ * into a canonical `RewriteDocument`.
+ */
+export function normalizeRewriteDocument(
+  raw: unknown,
+  opts?: { existing?: RewriteDocument | null; presetName?: string },
+): RewriteDocument {
+  if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    const obj = raw as Record<string, unknown>;
+    const looksLikeFullDoc =
+      ('presets' in obj && obj.presets && typeof obj.presets === 'object' && !Array.isArray(obj.presets)) ||
+      Array.isArray(obj.rules) ||
+      'scopeTags' in obj ||
+      'scopeTagMode' in obj ||
+      'activePreset' in obj;
+    if (looksLikeFullDoc) {
+      return obj as RewriteDocument;
+    }
+  }
+  const standaloneRules = extractStandaloneRuleList(raw);
+  if (standaloneRules && standaloneRules.length > 0) {
+    const presetName = (opts?.presetName || '导入预设').trim() || '导入预设';
+    const base = opts?.existing && typeof opts.existing === 'object' ? { ...opts.existing } : {};
+    const nextPresets = {
+      ...(base.presets && typeof base.presets === 'object' && !Array.isArray(base.presets) ? base.presets : {}),
+      [presetName]: { rules: standaloneRules },
+    };
+    return {
+      ...base,
+      activePreset: presetName,
+      presets: nextPresets,
+      rules: standaloneRules,
+    };
+  }
+  throw new Error('词汇映射规则 JSON 格式无法识别（需为完整 Veridis-Rewrite 配置或独立规则预设）');
+}
+
 export function listRewritePresetNames(doc: RewriteDocument | null | undefined): string[] {
   if (!doc || typeof doc !== 'object') return [];
   if (!doc.presets || typeof doc.presets !== 'object' || Array.isArray(doc.presets)) return [];
@@ -148,39 +384,60 @@ export function listRewritePresetNames(doc: RewriteDocument | null | undefined):
 export function resolveRewriteRulesForPreset(
   doc: RewriteDocument | null | undefined,
   presetOverride?: string,
-): { presetName: string; rules: RewriteRuleGroup[]; scopeTagMode: 'protect' | 'only'; scopeTags: RewriteScopeTag[] } {
+): {
+  presetName: string;
+  rules: RewriteRuleGroup[];
+  scopeTagMode: RewriteScopeTagMode;
+  scopeTags: NormalizedScopeTag[];
+  protectXmlComments: boolean;
+} {
   if (!doc || typeof doc !== 'object') {
-    return { presetName: '', rules: [], scopeTagMode: 'protect', scopeTags: DEFAULT_PROTECTED_TAGS };
+    return {
+      presetName: '',
+      rules: [],
+      scopeTagMode: 'protect',
+      scopeTags: DEFAULT_PROTECTED_TAGS,
+      protectXmlComments: false,
+    };
   }
-  const presetName = (presetOverride?.trim() || doc.activePreset?.trim() || doc.defaultPreset?.trim() || '');
-  const presetEntry = presetName && doc.presets && typeof doc.presets === 'object'
-    ? doc.presets[presetName]
-    : undefined;
+  const presetName = presetOverride?.trim() || doc.activePreset?.trim() || doc.defaultPreset?.trim() || '';
+  const presetEntry =
+    presetName && doc.presets && typeof doc.presets === 'object' ? doc.presets[presetName] : undefined;
   let rules: RewriteRuleGroup[] = [];
   let scopeTagModeRaw = doc.scopeTagMode;
   let scopeTagsRaw = doc.scopeTags;
+  let scopeTagGroupsRaw = doc.scopeTagGroups;
+  let protectXmlComments = doc.aiRewrite?.protectXmlComments === true;
+
   if (Array.isArray(presetEntry)) {
     rules = presetEntry;
   } else if (presetEntry && typeof presetEntry === 'object') {
     if (Array.isArray(presetEntry.rules)) rules = presetEntry.rules;
     if (presetEntry.scopeTagMode) scopeTagModeRaw = presetEntry.scopeTagMode;
     if (Array.isArray(presetEntry.scopeTags) && presetEntry.scopeTags.length > 0) scopeTagsRaw = presetEntry.scopeTags;
+    if (Array.isArray(presetEntry.scopeTagGroups) && presetEntry.scopeTagGroups.length > 0) {
+      scopeTagGroupsRaw = presetEntry.scopeTagGroups;
+    }
+    if (typeof presetEntry.aiRewrite?.protectXmlComments === 'boolean') {
+      protectXmlComments = presetEntry.aiRewrite.protectXmlComments;
+    }
   }
   if (rules.length === 0 && Array.isArray(doc.rules)) {
     rules = doc.rules;
   }
-  const scopeTagMode: 'protect' | 'only' = scopeTagModeRaw === 'only' ? 'only' : 'protect';
-  const scopeTags = Array.isArray(scopeTagsRaw) && scopeTagsRaw.length > 0
-    ? scopeTagsRaw.filter((t): t is RewriteScopeTag => Boolean(t && typeof t === 'object' && t.startTag && t.endTag))
-    : DEFAULT_PROTECTED_TAGS;
-  return { presetName, rules, scopeTagMode, scopeTags };
+  const scopeTagMode = normalizeScopeTagMode(scopeTagModeRaw);
+  const scopeTags = getEffectiveScopeTags(scopeTagsRaw, scopeTagGroupsRaw, doc.scopeTagBuiltinDismissed);
+  return { presetName, rules, scopeTagMode, scopeTags, protectXmlComments };
 }
 
 export function compileRewritePlan(
   doc: RewriteDocument | null | undefined,
   opts?: { presetName?: string; includeAiFallback?: boolean },
 ): CompiledRewritePlan {
-  const { presetName, rules, scopeTagMode, scopeTags } = resolveRewriteRulesForPreset(doc, opts?.presetName);
+  const { presetName, rules, scopeTagMode, scopeTags, protectXmlComments } = resolveRewriteRulesForPreset(
+    doc,
+    opts?.presetName,
+  );
   const textTargets: string[] = [];
   const wordToReplacements: Record<string, string[]> = Object.create(null);
   const processors: CompiledProcessor[] = [];
@@ -200,7 +457,9 @@ export function compileRewritePlan(
       subRuleCount += 1;
 
       const mode = sub.mode || 'text';
-      const targets = Array.isArray(sub.targets) ? sub.targets.filter((t): t is string => typeof t === 'string' && t.length > 0) : [];
+      const targets = Array.isArray(sub.targets)
+        ? sub.targets.filter((t): t is string => typeof t === 'string' && t.length > 0)
+        : [];
       const replacements = Array.isArray(sub.replacements) ? sub.replacements.map((r) => String(r ?? '')) : [];
 
       if (mode === 'text') {
@@ -248,10 +507,12 @@ export function compileRewritePlan(
   }
 
   return {
+    compatVersion: VERIDIS_REWRITE_COMPAT_VERSION,
     presetName,
     processors,
     scopeTagMode,
     scopeTags,
+    protectXmlComments,
     ruleGroupCount,
     subRuleCount,
     textTargetCount: textTargets.length,
@@ -263,6 +524,14 @@ export function compileRewritePlan(
 interface Range {
   start: number;
   end: number;
+}
+
+interface ScopeRange {
+  start: number;
+  bodyStart: number;
+  bodyEnd: number;
+  end: number;
+  unclosed: boolean;
 }
 
 function mergeRanges(ranges: Range[]): Range[] {
@@ -281,41 +550,91 @@ function mergeRanges(ranges: Range[]): Range[] {
   return out;
 }
 
-function collectTagRanges(text: string, tags: RewriteScopeTag[]): Range[] {
-  const ranges: Range[] = [];
-  for (const tag of tags) {
-    if (!tag.enabled || !tag.startTag || !tag.endTag) continue;
-    const startLiteral = tag.startTag;
-    const endLiteral = tag.endTag;
-    const lowerText = text.toLowerCase();
-    const lowerStart = startLiteral.toLowerCase();
-    const lowerEnd = endLiteral.toLowerCase();
-    let cursor = 0;
-    while (cursor < text.length) {
-      const openIdx = lowerText.indexOf(lowerStart, cursor);
-      if (openIdx === -1) break;
-      const closeIdx = lowerText.indexOf(lowerEnd, openIdx + lowerStart.length);
-      if (closeIdx === -1) {
-        ranges.push({ start: openIdx, end: text.length });
-        break;
-      }
-      const end = closeIdx + lowerEnd.length;
-      ranges.push({ start: openIdx, end });
-      cursor = end;
+function findNextScopeTagMatch(
+  lowerText: string,
+  fromIndex: number,
+  enabledTags: Array<{ startLower: string; endLower: string; startLen: number; endLen: number }>,
+): { index: number; tag: { startLower: string; endLower: string; startLen: number; endLen: number } } | null {
+  let nextMatch: { index: number; tag: { startLower: string; endLower: string; startLen: number; endLen: number } } | null = null;
+  for (const tag of enabledTags) {
+    const idx = lowerText.indexOf(tag.startLower, fromIndex);
+    if (idx < 0) continue;
+    if (!nextMatch || idx < nextMatch.index || (idx === nextMatch.index && tag.startLen > nextMatch.tag.startLen)) {
+      nextMatch = { index: idx, tag };
     }
   }
-  return mergeRanges(ranges);
+  return nextMatch;
 }
 
-function collectPlaceholderRanges(text: string): Range[] {
+function collectScopeRanges(text: string, tags: NormalizedScopeTag[]): ScopeRange[] {
+  const enabledTags = tags
+    .filter((t) => t.enabled && t.startTag && t.endTag)
+    .map((t) => ({
+      startLower: t.startTag.toLowerCase(),
+      endLower: t.endTag.toLowerCase(),
+      startLen: t.startTag.length,
+      endLen: t.endTag.length,
+    }));
+  if (!text || enabledTags.length === 0) return [];
+
+  const lowerText = text.toLowerCase();
+  const ranges: ScopeRange[] = [];
+  let cursor = 0;
+  while (cursor < text.length) {
+    const nextMatch = findNextScopeTagMatch(lowerText, cursor, enabledTags);
+    if (!nextMatch) break;
+    const { index, tag } = nextMatch;
+    const bodyStart = index + tag.startLen;
+    const endIndex = lowerText.indexOf(tag.endLower, bodyStart);
+    if (endIndex < 0) {
+      ranges.push({
+        start: index,
+        bodyStart,
+        bodyEnd: bodyStart,
+        end: text.length,
+        unclosed: true,
+      });
+      break;
+    }
+    const end = endIndex + tag.endLen;
+    ranges.push({
+      start: index,
+      bodyStart,
+      bodyEnd: endIndex,
+      end,
+      unclosed: false,
+    });
+    cursor = end;
+  }
+  return ranges;
+}
+
+function collectPatternRanges(source: string, pattern: RegExp): Range[] {
+  const ranges: Range[] = [];
+  pattern.lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(source)) !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    ranges.push({ start, end });
+    if (match[0].length === 0) pattern.lastIndex += 1;
+  }
+  pattern.lastIndex = 0;
+  return ranges;
+}
+
+function collectProtectedInnerRanges(text: string, protectXmlComments: boolean): Range[] {
   const ranges: Range[] = [];
   const literal = '<StatusPlaceHolderImpl/>';
   let idx = text.indexOf(literal);
   while (idx >= 0) {
-    ranges.push({ start: idx, end: idx + literal.length });
-    idx = text.indexOf(literal, idx + literal.length);
+    const end = idx + literal.length;
+    const blankLines = LEADING_BLANK_LINES_PATTERN.exec(text.slice(0, idx));
+    const start = blankLines ? idx - blankLines[0].length : idx;
+    ranges.push({ start, end });
+    idx = text.indexOf(literal, end);
   }
-  // Also protect <update>...</update> blocks so MVU commands are never rewritten
+  // Protect <update>...</update> blocks so MVU commands are never rewritten
   const lower = text.toLowerCase();
   let cur = 0;
   while (cur < text.length) {
@@ -327,6 +646,11 @@ function collectPlaceholderRanges(text: string): Range[] {
     if (close === -1) break;
     ranges.push({ start: open, end: close + '</update>'.length });
     cur = close + '</update>'.length;
+  }
+  // Veridis-Rewrite v3.6+ optional XML comment & ```html``` fence protection
+  if (protectXmlComments) {
+    ranges.push(...collectPatternRanges(text, XML_COMMENT_PATTERN));
+    ranges.push(...collectPatternRanges(text, HTML_FENCE_PATTERN));
   }
   return mergeRanges(ranges);
 }
@@ -344,7 +668,10 @@ function renderRegexReplacementTemplate(template: string, captures: string[]): s
     const ch = template[i];
     if (ch === '\\') {
       const next = template[i + 1];
-      if (next === undefined) { out += '\\'; continue; }
+      if (next === undefined) {
+        out += '\\';
+        continue;
+      }
       if (next === 'n') out += '\n';
       else if (next === 'r') out += '\r';
       else if (next === 't') out += '\t';
@@ -373,6 +700,7 @@ function renderRegexReplacementTemplate(template: string, captures: string[]): s
 function applyProcessorsToSegment(
   segment: string,
   processors: CompiledProcessor[],
+  protectXmlComments: boolean,
   rng: () => number,
 ): { text: string; replacements: number } {
   if (!segment || processors.length === 0) return { text: segment, replacements: 0 };
@@ -380,7 +708,7 @@ function applyProcessorsToSegment(
   let replacements = 0;
   for (const proc of processors) {
     proc.regex.lastIndex = 0;
-    const protectedInner = collectPlaceholderRanges(text);
+    const protectedInner = collectProtectedInnerRanges(text, protectXmlComments);
     let delta = 0;
     text = text.replace(proc.regex, (match, ...args: unknown[]) => {
       const hasNamed = typeof args[args.length - 1] === 'object' && args[args.length - 1] !== null;
@@ -393,13 +721,16 @@ function applyProcessorsToSegment(
       }
       let nextVal = '';
       if (proc.kind === 'text') {
-        nextVal = pickCandidate(proc.replacerMap?.[match], rng);
+        nextVal = expandRandomMacros(pickCandidate(proc.replacerMap?.[match], rng), rng);
       } else if (proc.kind === 'simple') {
-        nextVal = pickCandidate(proc.replacements, rng);
+        nextVal = expandRandomMacros(pickCandidate(proc.replacements, rng), rng);
       } else {
         const trailing = hasNamed ? 3 : 2;
-        const captures = args.slice(0, Math.max(0, args.length - trailing)).map((x) => (typeof x === 'string' ? x : ''));
-        nextVal = renderRegexReplacementTemplate(pickCandidate(proc.replacements, rng), captures);
+        const captures = args
+          .slice(0, Math.max(0, args.length - trailing))
+          .map((x) => (typeof x === 'string' ? x : ''));
+        const rendered = renderRegexReplacementTemplate(pickCandidate(proc.replacements, rng), captures);
+        nextVal = expandRandomMacros(rendered, rng);
       }
       if (nextVal !== match) {
         replacements += 1;
@@ -408,7 +739,10 @@ function applyProcessorsToSegment(
           const s = rawOffset + delta;
           const e = s + match.length;
           for (const r of protectedInner) {
-            if (r.start >= e) { r.start += d; r.end += d; }
+            if (r.start >= e) {
+              r.start += d;
+              r.end += d;
+            }
           }
         }
         delta += d;
@@ -426,47 +760,52 @@ export function applyRewriteText(
 ): { text: string; replacements: number } {
   if (!input || plan.processors.length === 0) return { text: input, replacements: 0 };
   const rng = opts?.rng ?? Math.random;
-  const tagRanges = collectTagRanges(input, plan.scopeTags);
+  const enabledTags = plan.scopeTags.filter((t) => t.enabled);
+  const shouldCleanseInside = plan.scopeTagMode === 'cleanse-inside';
 
-  if (tagRanges.length === 0) {
-    if (plan.scopeTagMode === 'only') return { text: input, replacements: 0 };
-    return applyProcessorsToSegment(input, plan.processors, rng);
+  if (enabledTags.length === 0) {
+    if (shouldCleanseInside) return { text: input, replacements: 0 };
+    return applyProcessorsToSegment(input, plan.processors, plan.protectXmlComments, rng);
+  }
+
+  const scopeRanges = collectScopeRanges(input, enabledTags);
+  if (scopeRanges.length === 0) {
+    if (shouldCleanseInside) return { text: input, replacements: 0 };
+    return applyProcessorsToSegment(input, plan.processors, plan.protectXmlComments, rng);
   }
 
   let out = '';
   let cursor = 0;
   let totalReplacements = 0;
 
-  if (plan.scopeTagMode === 'only') {
-    for (const r of tagRanges) {
-      if (r.start > cursor) out += input.slice(cursor, r.start);
-      const inner = input.slice(r.start, r.end);
-      const res = applyProcessorsToSegment(inner, plan.processors, rng);
-      out += res.text;
-      totalReplacements += res.replacements;
-      cursor = r.end;
+  const appendSegment = (start: number, end: number, shouldTransform: boolean) => {
+    if (end <= start) return;
+    const seg = input.slice(start, end);
+    if (!shouldTransform) {
+      out += seg;
+      return;
     }
-    if (cursor < input.length) out += input.slice(cursor);
-    return { text: out, replacements: totalReplacements };
-  }
-
-  // 'protect' mode: skip tagRanges, rewrite everything outside
-  for (const r of tagRanges) {
-    if (r.start > cursor) {
-      const seg = input.slice(cursor, r.start);
-      const res = applyProcessorsToSegment(seg, plan.processors, rng);
-      out += res.text;
-      totalReplacements += res.replacements;
-    }
-    out += input.slice(r.start, r.end);
-    cursor = r.end;
-  }
-  if (cursor < input.length) {
-    const seg = input.slice(cursor);
-    const res = applyProcessorsToSegment(seg, plan.processors, rng);
+    const res = applyProcessorsToSegment(seg, plan.processors, plan.protectXmlComments, rng);
     out += res.text;
     totalReplacements += res.replacements;
+  };
+
+  for (const r of scopeRanges) {
+    if (r.start > cursor) appendSegment(cursor, r.start, !shouldCleanseInside);
+    // Opening tag delimiter is never transformed
+    appendSegment(r.start, r.bodyStart, false);
+    if (r.unclosed) {
+      // Unclosed scope tags are always protected to end-of-text (matches Veridis-Rewrite v3.6.3)
+      appendSegment(r.bodyStart, r.end, false);
+    } else {
+      appendSegment(r.bodyStart, r.bodyEnd, shouldCleanseInside);
+      // Closing tag delimiter is never transformed
+      appendSegment(r.bodyEnd, r.end, false);
+    }
+    cursor = r.end;
   }
+  if (cursor < input.length) appendSegment(cursor, input.length, !shouldCleanseInside);
+
   return { text: out, replacements: totalReplacements };
 }
 
@@ -474,11 +813,13 @@ export function summarizeRewriteDocument(doc: RewriteDocument | null | undefined
   const presets = listRewritePresetNames(doc);
   const plan = compileRewritePlan(doc, { presetName: activePresetOverride });
   return {
+    compatVersion: plan.compatVersion,
     hasDocument: Boolean(doc && (presets.length > 0 || (doc.rules?.length ?? 0) > 0)),
     activePreset: plan.presetName,
     presets,
     scopeTagMode: plan.scopeTagMode,
     scopeTagCount: plan.scopeTags.filter((t) => t.enabled).length,
+    protectXmlComments: plan.protectXmlComments,
     ruleGroupCount: plan.ruleGroupCount,
     subRuleCount: plan.subRuleCount,
     processorCount: plan.processors.length,

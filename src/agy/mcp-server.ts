@@ -300,7 +300,7 @@ const [
   { StoryLogStore, resolveStoryKey, storyTurnText },
   { applyMvuUpdates, computeMvuBlockSignature, extractInitVarFromLorebooks, extractInitVarFromText, mergeInitVarDefaults },
   { closeDanglingCotTags, resolveRegexScripts },
-  { applyRewriteText, compileRewritePlan, summarizeRewriteDocument },
+  { applyRewriteText, compileRewritePlan, normalizeRewriteDocument, summarizeRewriteDocument },
   { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors },
   {
     isChunkedRequestEnvelope,
@@ -6191,10 +6191,10 @@ registerAppAction(
     }
     if (action === 'importRules') {
       const raw = uploadId ? consumeUploadPayload(uploadId) : assertJsonTextByteLimit(jsonText ?? '');
-      const parsed = JSON.parse(raw) as RewriteDocument;
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('词汇映射规则 JSON 必须是对象');
-      }
+      const parsed = normalizeRewriteDocument(JSON.parse(raw), {
+        existing: storage.getRewriteDocument(),
+        presetName: activePreset,
+      });
       storage.saveRewriteDocument(parsed);
       const summary = summarizeRewriteDocument(parsed, parsed.activePreset);
       storage.saveConfig({

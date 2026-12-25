@@ -10,8 +10,12 @@ import { parseCharacterCardJson } from '../src/core/card-parser.js';
 import { parseSillyTavernChatJsonl } from '../src/core/st-chat-importer.js';
 import {
   applyRewriteText,
+  buildSimpleTargetPattern,
   compileRewritePlan,
+  expandRandomMacros,
+  normalizeRewriteDocument,
   summarizeRewriteDocument,
+  VERIDIS_REWRITE_COMPAT_VERSION,
   type RewriteDocument,
 } from '../src/core/rewrite-engine.js';
 import { TavernStorage } from '../src/core/storage.js';
@@ -223,6 +227,84 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(result.text).toContain('<StatusPlaceHolderImpl/>');
     expect(result.text).toContain('她点着点头，嘴角露出一丝微笑。');
     expect(result.replacements).toBeGreaterThanOrEqual(3);
+  });
+
+  it('matches Veridis-Rewrite v3.6.3 semantics: cleanse-inside, random macros, simple ?/{} escaping, scope groups, XML/HTML protection, and standalone preset import', () => {
+    expect(VERIDIS_REWRITE_COMPAT_VERSION).toBe('3.6.3');
+    expect(expandRandomMacros('{{random::轻声::低声}}说道{{random::。::……}}', () => 0.9)).toBe('低声说道……');
+    expect(expandRandomMacros('{{random::单项}}')).toBe('单项');
+
+    // v3.6.3 simple-mode `?` optional atom, literal `*?` guard, and `{a+b, c|d}` metacharacter escaping
+    const simpleOptional = new RegExp(buildSimpleTargetPattern('微?微一笑'), 'gmu');
+    expect('微微一笑'.match(simpleOptional)?.[0]).toBe('微微一笑');
+    expect('微一笑'.match(simpleOptional)?.[0]).toBe('微一笑');
+    const simpleEscaped = new RegExp(buildSimpleTargetPattern('{A+B, C|D}*?'), 'gmu');
+    expect('A+B你好?'.match(simpleEscaped)?.[0]).toBe('A+B你好?');
+    expect('AAAB你好?'.match(simpleEscaped)).toBeNull();
+
+    // cleanse-inside mode must only rewrite inside closed tag bodies without corrupting tag delimiters
+    const cleanseInsideDoc: RewriteDocument = {
+      activePreset: 'v363',
+      scopeTagMode: 'cleanse-inside',
+      scopeTagGroups: [
+        { id: 'grp-on', name: '启用组', enabled: true },
+        { id: 'grp-off', name: '关闭组', enabled: false },
+      ],
+      scopeTags: [
+        { id: 't1', startTag: '<story>', endTag: '</story>', enabled: true, groupId: 'grp-on' },
+        { id: 't2', startTag: '<horea>', enabled: true, groupId: 'grp-on' },
+        { id: 't3', startTag: '<ignored>', endTag: '</ignored>', enabled: true, groupId: 'grp-off' },
+      ],
+      aiRewrite: { protectXmlComments: true },
+      presets: {
+        v363: {
+          rules: [
+            {
+              name: 'v363组',
+              enabled: true,
+              subRules: [
+                {
+                  enabled: true,
+                  mode: 'text',
+                  rewriteMode: 'program',
+                  targets: ['story', '一抹'],
+                  replacements: ['{{random::一丝::一缕}}'],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    };
+    const summary = summarizeRewriteDocument(cleanseInsideDoc);
+    expect(summary.compatVersion).toBe('3.6.3');
+    expect(summary.scopeTagMode).toBe('cleanse-inside');
+    expect(summary.protectXmlComments).toBe(true);
+    expect(summary.scopeTagCount).toBe(2); // grp-off tag excluded
+
+    const plan = compileRewritePlan(cleanseInsideDoc);
+    expect(plan.scopeTags.some((t) => t.startTag === '<horaeevent>' && t.enabled)).toBe(true);
+    const bodyInput = [
+      '外部一抹不动。',
+      '<story>内部一抹<!-- 注释内一抹不动 -->```html\n<div>一抹</div>\n```</story>',
+      '<ignored>关闭分组内一抹不动</ignored>',
+      '<horaeevent>迁移标签内一抹要改</horaeevent>',
+      '<story>未闭合一抹应受保护',
+    ].join('\n');
+    const out = applyRewriteText(bodyInput, plan, { rng: () => 0 });
+    expect(out.text).toContain('外部一抹不动。');
+    expect(out.text).toContain('<story>内部一丝<!-- 注释内一抹不动 -->```html\n<div>一抹</div>\n```</story>');
+    expect(out.text).toContain('<ignored>关闭分组内一抹不动</ignored>');
+    expect(out.text).toContain('<horaeevent>迁移标签内一丝要改</horaeevent>');
+    expect(out.text).toContain('<story>未闭合一抹应受保护');
+
+    // Standalone v3.6.3 preset array & wrapped `__content__` imports normalize cleanly
+    const standalone = normalizeRewriteDocument(
+      { __content__: [{ name: '单预设导入', enabled: true, subRules: [{ enabled: true, mode: 'text', targets: ['旧词'], replacements: ['新词'] }] }] },
+      { presetName: '导入集' },
+    );
+    expect(summarizeRewriteDocument(standalone).activePreset).toBe('导入集');
+    expect(applyRewriteText('旧词测试', compileRewritePlan(standalone)).text).toBe('新词测试');
   });
 
   it('persists extension-settings.json, rewrite-rules.json, user-media, and managed extensions in TavernStorage', () => {

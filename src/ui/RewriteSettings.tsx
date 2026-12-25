@@ -2,11 +2,13 @@ import React, { useRef, useState } from 'react';
 import type { RewriteEngineSettings } from '../core/types';
 
 export interface RewriteSummary {
+  compatVersion?: string;
   hasDocument: boolean;
   activePreset: string;
   presets: string[];
-  scopeTagMode: 'protect' | 'only';
+  scopeTagMode: 'protect' | 'cleanse-inside' | 'only';
   scopeTagCount: number;
+  protectXmlComments?: boolean;
   ruleGroupCount: number;
   subRuleCount: number;
   processorCount: number;
@@ -43,7 +45,7 @@ export function RewriteSettings({
   return (
     <div className="card-box">
       <div className="row" style={{ justifyContent: 'space-between' }}>
-        <strong>✨ 词汇映射（Veridis-Rewrite 兼容引擎）</strong>
+        <strong>✨ 词汇映射（Veridis-Rewrite v{summary?.compatVersion || '3.6.3'} 兼容引擎）</strong>
         <label className="st-switch" title="启用词汇映射自动净化">
           <input
             type="checkbox"
@@ -67,7 +69,9 @@ export function RewriteSettings({
       {summary?.hasDocument ? (
         <div className="muted" style={{ marginTop: 6 }}>
           已加载规则集：<strong>{summary.ruleGroupCount}</strong> 组 / <strong>{summary.subRuleCount}</strong> 条子规则
-          （文本 {summary.textTargetCount} · 简易 {summary.simpleCount} · 正则 {summary.regexCount} · 保护标签 {summary.scopeTagCount} 个）
+          （文本 {summary.textTargetCount} · 简易 {summary.simpleCount} · 正则 {summary.regexCount} ·{' '}
+          {summary.scopeTagMode === 'cleanse-inside' || summary.scopeTagMode === 'only' ? '仅净化标签内' : '保护标签'}{' '}
+          {summary.scopeTagCount} 个{summary.protectXmlComments ? ' · 注释/HTML保护' : ''}）
         </div>
       ) : (
         <div className="muted" style={{ marginTop: 6 }}>
