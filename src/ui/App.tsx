@@ -53,7 +53,7 @@ import { ManagedExtensionsSettings } from './ManagedExtensionsSettings';
 import {
   createAutoCardUpdaterBridge,
   createStApiFetch,
-  linkManagedExtensionModuleGraph,
+  executeManagedExtensionModuleGraph,
   rewriteStInternalModuleScript,
 } from './st-api-proxy';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
@@ -747,31 +747,28 @@ export function AppView() {
   const managedExtLoadedRef = useRef<Set<string>>(new Set());
   const managedExtLoadingRef = useRef<Set<string>>(new Set());
   const managedExtAttemptedRef = useRef<Set<string>>(new Set());
-  const managedExtBlobUrlsRef = useRef<Map<string, string[]>>(new Map());
-  const revokeManagedExtBlobUrls = useCallback((extId?: string) => {
+  const managedExtGraphCleanupsRef = useRef<Map<string, () => void>>(new Map());
+  const managedExtMountedRef = useRef(true);
+  const disposeManagedExtGraphs = useCallback((extId?: string) => {
     if (!extId) {
-      for (const urls of managedExtBlobUrlsRef.current.values()) {
-        for (const u of urls) {
-          try {
-            URL.revokeObjectURL(u);
-          } catch {
-            // ignore
-          }
-        }
-      }
-      managedExtBlobUrlsRef.current.clear();
-      return;
-    }
-    const urls = managedExtBlobUrlsRef.current.get(extId);
-    if (urls) {
-      for (const u of urls) {
+      for (const cleanup of managedExtGraphCleanupsRef.current.values()) {
         try {
-          URL.revokeObjectURL(u);
+          cleanup();
         } catch {
           // ignore
         }
       }
-      managedExtBlobUrlsRef.current.delete(extId);
+      managedExtGraphCleanupsRef.current.clear();
+      return;
+    }
+    const cleanup = managedExtGraphCleanupsRef.current.get(extId);
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+      managedExtGraphCleanupsRef.current.delete(extId);
     }
   }, []);
   const removeManagedExtStyleTags = useCallback((extId?: string) => {
@@ -786,11 +783,13 @@ export function AppView() {
     });
   }, []);
   useEffect(() => {
+    managedExtMountedRef.current = true;
     return () => {
-      revokeManagedExtBlobUrls();
+      managedExtMountedRef.current = false;
+      disposeManagedExtGraphs();
       removeManagedExtStyleTags();
     };
-  }, [revokeManagedExtBlobUrls, removeManagedExtStyleTags]);
+  }, [disposeManagedExtGraphs, removeManagedExtStyleTags]);
   const clearManagedExtAttempted = useCallback((extId?: string) => {
     if (!extId) {
       managedExtAttemptedRef.current.clear();
@@ -2483,7 +2482,7 @@ export function AppView() {
     if (!app) return;
     try {
       clearManagedExtAttempted(id);
-      revokeManagedExtBlobUrls(id);
+      disposeManagedExtGraphs(id);
       removeManagedExtStyleTags(id);
       const res = await callAppTool(app, 'story_app_managed_extension', { action: 'delete', id });
       const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
@@ -3374,6 +3373,12 @@ export function AppView() {
       const elemHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
       const maybeRewrite = (val: unknown): string => {
         const str = val == null ? '' : String(val);
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return str;
+        }
         const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
         if (typeAttr !== 'module' || el.src || el.getAttribute?.('src')) return str;
         return rewriteStInternalModuleScript(str) ?? str;
@@ -3403,6 +3408,12 @@ export function AppView() {
     const patchInlineStModuleScriptsInNode = (node: Node | null | undefined): void => {
       if (!node) return;
       const patchOne = (el: HTMLScriptElement) => {
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return;
+        }
         if (el.src || el.getAttribute?.('src')) return;
         const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
         const raw = el.textContent || el.text || '';
@@ -3532,19 +3543,17 @@ export function AppView() {
               document.head.appendChild(style);
             }
           }
-          const linked = linkManagedExtensionModuleGraph(
+          disposeManagedExtGraphs(ext.id);
+          const executed = await executeManagedExtensionModuleGraph(
             { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
             sc.modules,
             window.location.origin,
           );
-          revokeManagedExtBlobUrls(ext.id);
-          managedExtBlobUrlsRef.current.set(ext.id, linked.blobUrls);
-          try {
-            await import(/* @vite-ignore */ linked.entryUrl);
-          } catch (importErr) {
-            revokeManagedExtBlobUrls(ext.id);
-            throw importErr;
+          if (!managedExtMountedRef.current) {
+            executed.dispose();
+            return;
           }
+          managedExtGraphCleanupsRef.current.set(ext.id, executed.dispose);
           managedExtLoadedRef.current.add(ext.id);
           setLoadedManagedExtIds((prev) => (prev.includes(ext.id) ? prev : [...prev, ext.id]));
           setManagedExtErrors((prev) => {
@@ -3565,7 +3574,7 @@ export function AppView() {
     hostMountEnabled,
     enabledManagedExtSig,
     clearManagedExtAttempted,
-    revokeManagedExtBlobUrls,
+    disposeManagedExtGraphs,
     removeManagedExtStyleTags,
     eventSource,
   ]);

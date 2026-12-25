@@ -1,7 +1,9 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -31,6 +33,8 @@ import {
 import { ManagedExtensionsSettings } from '../src/ui/ManagedExtensionsSettings.js';
 import {
   createStApiFetch,
+  disposeManagedExtensionGraph,
+  executeManagedExtensionModuleGraph,
   linkManagedExtensionModuleGraph,
 } from '../src/ui/st-api-proxy.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
@@ -1468,4 +1472,1002 @@ describe('managed ST extensions: MCP readModules/readFile & createStApiFetch sta
     expect(executed.result.subVal).toBe('SHORT_ROOT_OK');
     expect(executed.result.crlfStr).toContain("import { fake } from './missing.js'");
   });
+});
+
+describe('managed ST extensions: ES2024 inline-script export rewriter, lazy dynamic imports & UI overflow safety', () => {
+  it('rewrites all ES2024 top-level export forms strictly at braceDepth === 0, strips sourceMappingURL comments, and keeps dynamic imports strictly lazy', async () => {
+    const modules: Record<string, string> = {
+      'index.js': [
+        '// export const fakeInLineComment = 1;',
+        '/* export default "fakeInBlockComment"; */',
+        'const strGuard = "export const fakeInStr = 1; //# sourceMappingURL=keep-in-string.map";',
+        'const tmplGuard = `export default ${1 + 2} export const fakeInTmpl = 3;`;',
+        'const reGuard = /export const fakeInRegex/;',
+        'const objProp = { export: 1, nested() { return this.export; } };',
+        'const dotRead = objProp.export + (objProp?.export ?? 0);',
+        'import*as depNs from"./dep.js";',
+        'import { "kebab-exp" as kebabFromDep } from "./dep.js";',
+        'export const single = 10;',
+        'export const multiA = 1, multiB = (x, y) => ({ x, y }), multiC = /a,b/g;',
+        'export let uninitLet, initLet = 2;',
+        'export var { a: renamedA, b = 3, nested: [arrFirst, , [arrDeep, ...arrRest] = [4, 5, 6]], ["comp-k"]: compVal, ...objRest } = { a: 10, nested: [7, 8, [9, 10, 11]], "comp-k": 12, extra: 13 };',
+        'export const{minA,minB}={minA:100,minB:200};',
+        'export let[minArr0,,...minArrRest]=[1,2,3,4];',
+        'export function syncFn() { return single; }',
+        'export async function asyncFn() { return initLet; }',
+        'export function* genFn() { yield 1; }',
+        'export async function* asyncGenFn() { yield 2; }',
+        'export class MyWidget { ok() { return true; } }',
+        'export * from "./dep.js";',
+        'export*as minStarNs from"./dep.js";',
+        'export { depVal as aliasedDepVal, default as depDefaultVal } from "./dep.js";',
+        'const locA = 55, locB = 66;',
+        'export{locA as minLocA,locB};',
+        'export default async () => ({ dotRead, strGuard, tmplGuard, reGuard: reGuard.source, kebabFromDep, depNs });',
+        'export async function loadLazy(name) {',
+        '  const m1 = await import("./lazy-only.js");',
+        '  const m2 = await import(`./locales/${name}.js`);',
+        '  return { m1, m2 };',
+        '}',
+        '//# sourceMappingURL=index.js.map',
+      ].join('\n'),
+      'dep.js': [
+        'export const depVal = "DEP_VAL";',
+        'const k = "KEBAB_VAL";',
+        'export { k as "kebab-exp" };',
+        'export default class extends Array {}',
+      ].join('\n'),
+      'lazy-only.js': 'export const lazyFlag = "LAZY_LOADED";',
+      'locales/en.js': 'export const locale = "EN";',
+      // Unrelated broken repo file (missing import + syntax error) must NEVER break boot!
+      'tests/broken.test.js': 'import { nope } from "./definitely-missing-dep.js";\nconst broken = {{{;',
+    };
+
+    const inlineLinked = linkManagedExtensionModuleGraph(
+      { id: 'es2024-check', jsFile: 'index.js' },
+      modules,
+      'https://tavern.local',
+      { urlMode: 'inline-script' },
+    );
+    try {
+      expect(inlineLinked.urlMode).toBe('inline-script');
+      expect(inlineLinked.blobUrls).toEqual([]);
+      expect(inlineLinked.eagerPostOrder).toEqual(['dep.js', 'index.js']);
+      expect(inlineLinked.rewrittenModules['lazy-only.js']).toBeUndefined();
+      expect(inlineLinked.rewrittenModules['locales/en.js']).toBeUndefined();
+      expect(inlineLinked.rewrittenModules['tests/broken.test.js']).toBeUndefined();
+
+      const indexCode = inlineLinked.rewrittenModules['index.js'];
+      const depCode = inlineLinked.rewrittenModules['dep.js'];
+
+      // Trailing sourceMappingURL comment stripped, string literal preserved, unique sourceURL appended
+      expect(indexCode).not.toContain('//# sourceMappingURL=index.js.map');
+      expect(indexCode).toContain('//# sourceMappingURL=keep-in-string.map');
+      expect(indexCode).toContain('//# sourceURL=tavern-ext://es2024-check/index.js?run=');
+
+      // Non-code and member-access `export` occurrences must remain intact
+      expect(indexCode).toContain('const objProp = { export: 1');
+      expect(indexCode).toContain('objProp.export + (objProp?.export ?? 0)');
+      expect(indexCode).toContain('fakeInStr = 1');
+
+      // Verify live getters were registered for every top-level export (including destructuring & multi-declarators)
+      for (const expectedExport of [
+        'single',
+        'multiA',
+        'multiB',
+        'multiC',
+        'uninitLet',
+        'initLet',
+        'renamedA',
+        'b',
+        'arrFirst',
+        'arrDeep',
+        'arrRest',
+        'compVal',
+        'objRest',
+        'minA',
+        'minB',
+        'minArr0',
+        'minArrRest',
+        'syncFn',
+        'asyncFn',
+        'genFn',
+        'asyncGenFn',
+        'MyWidget',
+        'minStarNs',
+        'aliasedDepVal',
+        'depDefaultVal',
+        'minLocA',
+        'locB',
+        'default',
+        'loadLazy',
+      ]) {
+        expect(indexCode, `missing getter for ${expectedExport}`).toContain(
+          `__TAVERN_EXPORT_GET__(${JSON.stringify(expectedExport)},`,
+        );
+      }
+
+      // Property key names (`a`, `nested`) in `{ a: renamedA, nested: [...] }` must NOT be exported
+      expect(indexCode).not.toContain('__TAVERN_EXPORT_GET__("a",');
+      expect(indexCode).not.toContain('__TAVERN_EXPORT_GET__("nested",');
+
+      // Anonymous subclass `export default class extends Array {}` must get synthetic class name
+      expect(depCode).toContain('class __tavern_default_export__ extends Array {}');
+      expect(depCode).toContain('__TAVERN_EXPORT_GET__("default", () => __tavern_default_export__)');
+      expect(depCode).toContain('__TAVERN_EXPORT_GET__("kebab-exp", () => k)');
+
+      // Rewritten modules must have valid JS syntax (no stray `export`/`import` declarations inside `try {}`)
+      expect(() => new Function(`async () => {\n${depCode}\n}`)).not.toThrow();
+      expect(() => new Function(`async () => {\n${indexCode}\n}`)).not.toThrow();
+    } finally {
+      disposeManagedExtensionGraph(inlineLinked.graphId);
+    }
+
+    // Also verify Node `data` mode stays strictly lazy with `tests/broken.test.js` present and memoizes lazy imports
+    let lazyEvalCount = 0;
+    const g = globalThis as unknown as { __tavernNodeLazyCounter__?: () => number };
+    g.__tavernNodeLazyCounter__ = () => ++lazyEvalCount;
+    const nodeExec = await executeManagedExtensionModuleGraph(
+      { id: 'node-lazy-check', jsFile: 'index.js' },
+      {
+        'index.js': [
+          'export const booted = true;',
+          'export async function loadTwice(lang) {',
+          '  const [a, b] = await Promise.all([import("./lazy.js"), import("./lazy.js")]);',
+          '  const l1 = await import(`./locales/${lang}.js`);',
+          '  const l2 = await import(`./locales/${lang}.js`);',
+          '  return { sameLazy: a === b, count: a.count, sameLocale: l1 === l2, title: l1.title };',
+          '}',
+        ].join('\n'),
+        'lazy.js': 'export const count = globalThis.__tavernNodeLazyCounter__();',
+        'locales/zh.js': 'export const title = "中文界面";',
+        'tests/broken.test.js': 'import "./nonexistent.js"; const broken = {{{;',
+      },
+      'https://tavern.local',
+    );
+    try {
+      expect(nodeExec.urlMode).toBe('data');
+      expect(nodeExec.namespace.booted).toBe(true);
+      expect(lazyEvalCount).toBe(0);
+      const loadTwice = nodeExec.namespace.loadTwice as (lang: string) => Promise<Record<string, unknown>>;
+      const lazyRes = await loadTwice('zh');
+      expect(lazyRes).toEqual({
+        sameLazy: true,
+        count: 1,
+        sameLocale: true,
+        title: '中文界面',
+      });
+      expect(lazyEvalCount).toBe(1);
+    } finally {
+      nodeExec.dispose();
+      delete g.__tavernNodeLazyCounter__;
+    }
+
+    // Verify ManagedExtensionsSettings applies word-break / overflow-wrap styles to long unbreakable error URLs
+    const longUrlErr = `TypeError: Failed to fetch dynamically imported module: blob:https://aaaaaaaaaaaa.scf.usercontent.goog/${'f'.repeat(160)}`;
+    const errMarkup = renderToStaticMarkup(
+      React.createElement(ManagedExtensionsSettings, {
+        extensions: [
+          {
+            id: 'yuzi-demo',
+            displayName: 'Yuzi Phone',
+            version: '1.0.0',
+            jsFile: 'dist/yuzi-phone.bundle.js',
+            enabled: true,
+            sizeBytes: 2048000,
+          },
+        ],
+        hostMountEnabled: true,
+        loadedIds: [],
+        errors: { 'yuzi-demo': longUrlErr },
+        onToggle: async () => {},
+      }),
+    );
+    expect(errMarkup).toContain('overflow-wrap:anywhere');
+    expect(errMarkup).toContain('word-break:break-word');
+    expect(errMarkup).toContain('max-width:100%');
+    expect(errMarkup).toContain('min-width:0');
+  });
+
+  it('guards $import/Unicode identifiers, keyword-named member ASI, prefix ++/-- ASI, float/exponent destructuring keys, and ES2022 quoted re-export names in both inline-script and data modes', async () => {
+    const modules: Record<string, string> = {
+      'index.js': [
+        'function $import(v) { return `DOLLAR_${v}`; }',
+        'function foo$import(v) { return `FOO_DOLLAR_${v}`; }',
+        'function 中文import(v) { return `CJK_${v}`; }',
+        'const obj = { import: { meta: { url: "OBJ_META_URL" } } };',
+        'const urlHolder = { import: { meta: { url$foo: "SUFFIX_OK" } } };',
+        'const map = new Map();',
+        'export const del = map.delete',
+        'let privateA = 1, privateB = 2',
+        'let counter = 0;',
+        'function sideFn() { return 1; }',
+        'export const beforeIncStmt = 1',
+        '++counter, sideFn()',
+        'const numObj = { "0.5": "HALF", "100": "HUNDRED", tail: "TAIL" };',
+        'export const { .5: half, 1e+2: hundred, tail } = numObj;',
+        'const arg = "val";',
+        'export const guardResults = {',
+        '  r1: $import(arg),',
+        '  r2: foo$import(arg),',
+        '  r3: 中文import(arg),',
+        '  r4: $import("./sub.js"),',
+        '  r5: obj.import.meta.url,',
+        '  r6: urlHolder.import.meta.url$foo,',
+        '  sum: privateA + privateB + counter,',
+        '};',
+        'export { "kebab-in" as "kebab-out" } from "./sub.js";',
+        'export * as "ns-kebab" from "./sub.js";',
+      ].join('\n'),
+      'sub.js': 'const k = "KEBAB_OK"; export { k as "kebab-in" }; export const subVal = 7;',
+    };
+
+    // 1. Check inline-script compilation output
+    const inlineLinked = linkManagedExtensionModuleGraph(
+      { id: 'adv-syntax-guard', jsFile: 'index.js' },
+      modules,
+      'https://tavern.local',
+      { urlMode: 'inline-script' },
+    );
+    try {
+      const code = inlineLinked.rewrittenModules['index.js'];
+      expect(code).not.toContain('__TAVERN_DYN_IMPORT__');
+      expect(code).toContain('r5: obj.import.meta.url,');
+      expect(code).toContain('r6: urlHolder.import.meta.url$foo,');
+      expect(code).not.toContain('__TAVERN_EXPORT_GET__("privateB",');
+      expect(code).not.toContain('__TAVERN_EXPORT_GET__("sideFn",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("del",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("beforeIncStmt",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("half",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("hundred",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("tail",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("kebab-out",');
+      expect(code).toContain('__TAVERN_EXPORT_GET__("ns-kebab",');
+      expect(() => new Function(`async () => {\n${code}\n}`)).not.toThrow();
+    } finally {
+      disposeManagedExtensionGraph(inlineLinked.graphId);
+    }
+
+    // 2. Execute in Node `data` mode to verify runtime parity (including cyclic quoted re-exports)
+    const nodeExec = await executeManagedExtensionModuleGraph(
+      { id: 'adv-syntax-data', jsFile: 'index.js' },
+      modules,
+      'https://tavern.local',
+    );
+    try {
+      expect(nodeExec.namespace.guardResults).toEqual({
+        r1: 'DOLLAR_val',
+        r2: 'FOO_DOLLAR_val',
+        r3: 'CJK_val',
+        r4: 'DOLLAR_./sub.js',
+        r5: 'OBJ_META_URL',
+        r6: 'SUFFIX_OK',
+        sum: 4,
+      });
+      expect(nodeExec.namespace.half).toBe('HALF');
+      expect(nodeExec.namespace.hundred).toBe('HUNDRED');
+      expect(nodeExec.namespace.tail).toBe('TAIL');
+      expect(nodeExec.namespace['kebab-out']).toBe('KEBAB_OK');
+      expect((nodeExec.namespace['ns-kebab'] as Record<string, unknown>).subVal).toBe(7);
+      expect('privateB' in nodeExec.namespace).toBe(false);
+      expect('sideFn' in nodeExec.namespace).toBe(false);
+    } finally {
+      nodeExec.dispose();
+    }
+  });
+});
+
+function findLocalChromeBinary(): string | null {
+  const candidates: string[] = [];
+  if (process.env.CHROME_PATH) candidates.push(process.env.CHROME_PATH);
+  if (process.platform === 'win32') {
+    const pf = process.env.ProgramFiles || 'C:\\Program Files';
+    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
+    const localApp = process.env.LocalAppData || '';
+    candidates.push(
+      path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      ...(localApp ? [path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+    );
+  } else if (process.platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+    );
+  } else {
+    candidates.push(
+      '/usr/bin/google-chrome',
+      '/usr/bin/chromium',
+      '/usr/bin/chromium-browser',
+    );
+  }
+  for (const bin of candidates) {
+    if (bin && fs.existsSync(bin)) return bin;
+  }
+  return null;
+}
+
+describe('managed ST extensions: real headless Chrome strict-CSP E2E', () => {
+  const chromeBin = findLocalChromeBinary();
+  const itWithChrome = chromeBin ? it : it.skip;
+
+  itWithChrome(
+    'executes yuzi-like bundle (with blob: theme import), full ES2024 multi-file ESM graph with cycles & lazy imports, and error/SyntaxError cases under exact Antigravity strict CSP',
+    async () => {
+      const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+      const esbuild = await import('esbuild');
+      const bundled = await esbuild.build({
+        stdin: {
+          contents: [
+            "export { executeManagedExtensionModuleGraph } from './src/ui/st-api-proxy.ts';",
+            "export { installWindowExportBridge } from './src/ui/export-bridge.ts';",
+          ].join('\n'),
+          resolveDir: repoRoot,
+          loader: 'ts',
+        },
+        bundle: true,
+        write: false,
+        format: 'esm',
+        platform: 'browser',
+      });
+      const runtimeJs = bundled.outputFiles[0].text.replace(/<\/script/gi, '<\\/script');
+      const uiStylesCss = fs
+        .readFileSync(path.join(repoRoot, 'src', 'ui', 'styles.css'), 'utf8')
+        .replace(/<\/style/gi, '<\\/style');
+      const narrowUiMarkup = renderToStaticMarkup(
+        React.createElement(ManagedExtensionsSettings, {
+          extensions: [
+            {
+              id: 'yuzi-phone',
+              displayName: 'Yuzi Phone',
+              version: '1.0.0',
+              jsFile: 'dist/yuzi-phone.bundle.js',
+              enabled: true,
+              sizeBytes: 2048000,
+              repoUrl: 'https://github.com/Alice/st-yuzi-phone',
+              commitSha: '1234567890abcdef',
+            },
+          ],
+          hostMountEnabled: true,
+          loadedIds: [],
+          errors: {
+            'yuzi-phone': `TypeError: Failed to fetch dynamically imported module: blob:https://aaaaaaaaaaaa.scf.usercontent.goog/${'f'.repeat(180)}`,
+          },
+          onToggle: async () => {},
+          onInstallUrl: async () => true,
+          onCheckUpdates: async () => {},
+          onUpdateExtension: async () => {},
+          onDelete: async () => {},
+        }),
+      );
+
+      const strictCsp =
+        "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data: blob:; media-src data: blob:;";
+
+      const e2eFixtures = {
+        narrowUiMarkup,
+        yuziModules: {
+          'dist/yuzi-phone.bundle.js': [
+            'const hi = { E_OK: 0 }, se = { name: "YuziLogger" };',
+            'const meta = import.meta.url;',
+            'const hostMod = await import("../../../script.js");',
+            'async function loadCustomTheme(code) {',
+            '  const importer = (s) => import(s);',
+            '  const blob = new Blob([code], { type: "text/javascript" });',
+            '  const url = URL.createObjectURL(blob);',
+            '  try { return await importer(url); } finally { URL.revokeObjectURL(url); }',
+            '}',
+            'const themeMod = await loadCustomTheme(`export const themeId = "cyber-yuzi"; export default function() { return "THEME_READY"; }`);',
+            'export{hi as ErrorCodes,se as Logger,meta as bundleMeta,hostMod,themeMod};',
+            '//# sourceMappingURL=yuzi-phone.bundle.js.map',
+          ].join('\n'),
+        },
+        multiModules: {
+          'index.js': [
+            'import*as vars from"./src/vars.js";',
+            'import { count, inc } from "./src/live.js";',
+            'import * as liveNs from "./src/live.js";',
+            'import defExpr from "./src/def-expr.js";',
+            'import defNull from "./src/def-null.js";',
+            'import defAnonFn from "./src/def-anon-fn.js";',
+            'import DefAnonSub from "./src/def-anon-class.js";',
+            'import { runCycle, EXTRA_FROM_A } from "./src/cyc-b.js";',
+            'import * as barrel from "./src/barrel.js";',
+            'export const beforeInc = liveNs.count;',
+            'inc();',
+            'export const afterInc = liveNs.count;',
+            'export const snapshotCount = count;',
+            'export const destructured = { renamed: vars.renamed, defVal: vars.defVal, arr2: vars.arr2, restLen: vars.rest.length, multi2: vars.multi2 };',
+            'export const defaults = { exprVal: defExpr.ok, isNull: defNull === null, anonFn: defAnonFn(), anonSub: new DefAnonSub().tag() };',
+            'export const cycleOut = { res: runCycle(), starExtra: EXTRA_FROM_A };',
+            'export const barrelOut = { a: barrel.renamed, nsVal: barrel.varsNs.multi2, liveAfter: barrel.liveCount };',
+            'export async function testLazy(lang) {',
+            '  const bootBefore = window.__lazyBootRuns;',
+            '  const [l1, l2] = await Promise.all([import("./src/lazy.js"), import("./src/lazy.js")]);',
+            '  const loc1 = await import(`./locales/${lang}.js`);',
+            '  const loc2 = await import(`./locales/${lang}.js`);',
+            '  return { bootBefore, bootAfter: window.__lazyBootRuns, sameLazy: l1 === l2, lazyVal: l1.lazyVal, sameLoc: loc1 === loc2, locTitle: loc1.TITLE };',
+            '}',
+          ].join('\n'),
+          'src/vars.js': [
+            'export const { x: renamed, defVal = 99 } = { x: "RENAMED_OK" }, [arr1, , arr2, ...rest] = [1, 2, 3, 4, 5], multi2 = "MULTI_OK";',
+            'export function helper() { return arr1; }',
+          ].join('\n'),
+          'src/live.js': [
+            'export let count = 1;',
+            'export function inc() { count += 1; }',
+          ].join('\n'),
+          'src/def-expr.js': 'export default { ok: "EXPR_OK" }',
+          'src/def-null.js': 'export default null;',
+          'src/def-anon-fn.js': 'export default function () { return "ANON_FN_OK"; }',
+          'src/def-anon-class.js':
+            'class Base { baseTag() { return "BASE"; } }\nexport default class extends Base { tag() { return this.baseTag() + "_SUB"; } }',
+          'src/cyc-a.js': [
+            'import { fromB } from "./cyc-b.js";',
+            'export const EXTRA_FROM_A = "STAR_CYC_A";',
+            'export default function () { return "CYC_DEFAULT_A"; }',
+            'export function valueA() { return "VAL_A|" + fromB(); }',
+          ].join('\n'),
+          'src/cyc-b.js': [
+            'import defaultA, { valueA } from "./cyc-a.js";',
+            'export * from "./cyc-a.js";',
+            'export function fromB() { return "B_" + defaultA(); }',
+            'export function runCycle() { return valueA(); }',
+          ].join('\n'),
+          'src/barrel.js': [
+            'export * from "./vars.js";',
+            'export * as varsNs from "./vars.js";',
+            'export { count as liveCount } from "./live.js";',
+          ].join('\n'),
+          'src/lazy.js': 'window.__lazyBootRuns += 1; export const lazyVal = "LAZY_V8_OK";',
+          'locales/zh-cn.js': 'export const TITLE = "玉子终端";',
+          'tests/broken.test.js': 'import { nope } from "./nonexistent.js"; const broken = {{{;',
+        },
+      };
+      const serializedFixtures = JSON.stringify(e2eFixtures).replace(/<\/script/gi, '<\\/script');
+
+      const testHtml = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<style>${uiStylesCss}</style>
+<script id="e2e-fixtures" type="application/json">${serializedFixtures}</script>
+<script type="module">
+${runtimeJs}
+
+const fixtures = JSON.parse(document.getElementById('e2e-fixtures').textContent);
+
+let activePhase = 'control';
+const controlCspViolations = [];
+const managedCspViolations = [];
+const unhandledRejections = [];
+
+window.addEventListener('unhandledrejection', (ev) => {
+  unhandledRejections.push(String(ev.reason?.message || ev.reason || 'unknown'));
+});
+
+document.addEventListener('securitypolicyviolation', (ev) => {
+  const rec = {
+    directive: ev.effectiveDirective || ev.violatedDirective,
+    blockedURI: ev.blockedURI,
+  };
+  if (activePhase === 'control') controlCspViolations.push(rec);
+  else managedCspViolations.push(rec);
+}, true);
+
+window.SillyTavern = {
+  getContext: () => ({
+    name2: 'Amiya',
+    characterId: 42,
+    getRequestHeaders: () => ({ 'X-CSP-Test': 'ok' }),
+    eventTypes: { APP_READY: 'app_ready' },
+  }),
+};
+
+const uninstallExportBridge = installWindowExportBridge(window, () => {});
+
+window.__E2E_RESULT__ = (async () => {
+  // 0. Control proof: raw native import(blobUrl) MUST be blocked by strict CSP
+  let rawBlobImportBlocked = false;
+  const rawBlobUrl = URL.createObjectURL(new Blob(['export const blocked = 1;'], { type: 'text/javascript' }));
+  try {
+    await import(rawBlobUrl);
+  } catch (err) {
+    rawBlobImportBlocked = true;
+  } finally {
+    URL.revokeObjectURL(rawBlobUrl);
+  }
+
+  // Wait one tick so control CSP violation event drains before switching phase
+  await new Promise((r) => setTimeout(r, 50));
+  activePhase = 'managed';
+
+  // 1. Scenario A: Yuzi-phone-like single bundle with minified export{}, import.meta.url,
+  //    dynamic import('../../../script.js'), sourceMappingURL, and internal blob: dynamic theme import
+  const yuziLike = await executeManagedExtensionModuleGraph(
+    { id: 'st-yuzi-sim', jsFile: 'dist/yuzi-phone.bundle.js' },
+    fixtures.yuziModules,
+    'https://tavern.local',
+  );
+  const scenarioA = {
+    urlMode: yuziLike.urlMode,
+    blobUrlsCount: yuziLike.blobUrls.length,
+    errorCodeOk: yuziLike.namespace.ErrorCodes?.E_OK === 0,
+    loggerName: yuziLike.namespace.Logger?.name,
+    bundleMeta: yuziLike.namespace.bundleMeta,
+    hostCharName: yuziLike.namespace.hostMod?.getContext?.()?.name2,
+    themeId: yuziLike.namespace.themeMod?.themeId,
+    themeDefault: yuziLike.namespace.themeMod?.default?.(),
+    remainingScripts: document.querySelectorAll('script[data-tavern-managed-ext-module="1"]').length,
+  };
+  yuziLike.dispose();
+
+  // 2. Scenario B: Full ES2024 multi-file ESM graph + live bindings + cycles + strictly lazy imports + broken unrelated file
+  window.__lazyBootRuns = 0;
+  const multi = await executeManagedExtensionModuleGraph(
+    { id: 'es2024-e2e', jsFile: 'index.js' },
+    fixtures.multiModules,
+    'https://tavern.local',
+  );
+  const lazyBeforeCall = window.__lazyBootRuns;
+  const lazyRes = await multi.namespace.testLazy('zh-cn');
+  const scenarioB = {
+    beforeInc: multi.namespace.beforeInc,
+    afterInc: multi.namespace.afterInc,
+    snapshotCount: multi.namespace.snapshotCount,
+    destructured: multi.namespace.destructured,
+    defaults: multi.namespace.defaults,
+    cycleOut: multi.namespace.cycleOut,
+    barrelOut: multi.namespace.barrelOut,
+    lazyBeforeCall,
+    lazyRes,
+    remainingScripts: document.querySelectorAll('script[data-tavern-managed-ext-module="1"]').length,
+  };
+  multi.dispose();
+
+  // 3. Scenario C: Error handling (sync throw, top-level await reject, compile-time SyntaxError) — zero hangs & clean DOM
+  const catchErr = async (fn) => {
+    try {
+      await fn();
+      return { rejected: false };
+    } catch (e) {
+      return { rejected: true, name: e?.name || '', message: e?.message || String(e) };
+    }
+  };
+  const syncErr = await catchErr(() =>
+    executeManagedExtensionModuleGraph(
+      { id: 'err-sync', jsFile: 'index.js' },
+      { 'index.js': 'throw new Error("SYNC_EXPLODE");' },
+      'https://tavern.local',
+    ),
+  );
+  const tlaErr = await catchErr(() =>
+    executeManagedExtensionModuleGraph(
+      { id: 'err-tla', jsFile: 'index.js' },
+      { 'index.js': 'await Promise.reject(new Error("TLA_EXPLODE"));' },
+      'https://tavern.local',
+    ),
+  );
+  const syntaxErr = await catchErr(() =>
+    executeManagedExtensionModuleGraph(
+      { id: 'err-syntax', jsFile: 'index.js' },
+      { 'index.js': 'const broken = (((;' },
+      'https://tavern.local',
+    ),
+  );
+  // Prove compile-start mutex & error listeners recover cleanly after a SyntaxError
+  const afterSyntaxOk = await executeManagedExtensionModuleGraph(
+    { id: 'after-syntax-ok', jsFile: 'index.js' },
+    { 'index.js': 'export const recovered = "RECOVERED_OK";' },
+    'https://tavern.local',
+  );
+  const recoveredVal = afterSyntaxOk.namespace.recovered;
+  afterSyntaxOk.dispose();
+  const scenarioC = {
+    syncErr,
+    tlaErr,
+    syntaxErr,
+    recoveredVal,
+    remainingScripts: document.querySelectorAll('script[data-tavern-managed-ext-module="1"]').length,
+  };
+
+  // 4. Scenario D: Adversarial CSP & graph regressions
+  //    (TLA dynamic->static cycle back to entry, 2-hop cycle, static data:/blob: import & export*,
+  //     blob:#fragment dynamic import, cyclic Map/object method binding, $import/ASI/float destructuring, falsy defaults)
+  const tlaCycle = await executeManagedExtensionModuleGraph(
+    { id: 'tla-dyn-cycle', jsFile: 'index.js' },
+    {
+      'index.js': [
+        'export const CONFIG = { theme: "dark" };',
+        'const mid = await import("./mid.js");',
+        'export const out = mid.fromLeaf();',
+      ].join('\\n'),
+      'mid.js': [
+        'const leaf = await import("./leaf.js");',
+        'export function fromLeaf() { return leaf.readRoot(); }',
+      ].join('\\n'),
+      'leaf.js': [
+        'import * as root from "./index.js";',
+        'export function readRoot() { return "LEAF_" + root.CONFIG.theme; }',
+      ].join('\\n'),
+    },
+    'https://tavern.local',
+  );
+  const tlaCycleOut = tlaCycle.namespace.out;
+  tlaCycle.dispose();
+
+  const staticBlobUrl = URL.createObjectURL(
+    new Blob(['export const fromStaticBlob = "STATIC_BLOB_OK";'], { type: 'text/javascript' }),
+  );
+  let staticDataBlobOut;
+  try {
+    const staticDataBlob = await executeManagedExtensionModuleGraph(
+      { id: 'static-data-blob', jsFile: 'index.js' },
+      {
+        'index.js': [
+          'import { fromData } from "data:text/javascript,export%20const%20fromData%20%3D%20%22STATIC_DATA_OK%22%3B";',
+          'import { fromStaticBlob } from ' + JSON.stringify(staticBlobUrl) + ';',
+          'import * as starData from "./star-data.js";',
+          'const fragUrl = URL.createObjectURL(new Blob(["export const fragVal = 77;"], { type: "text/javascript" }));',
+          'const dynImp = (s) => import(s);',
+          'const fragMod = await dynImp(fragUrl + "#v=1");',
+          'URL.revokeObjectURL(fragUrl);',
+          'export const out = { fromData, fromStaticBlob, starVal: starData.starDataVal, fragVal: fragMod.fragVal };',
+        ].join('\\n'),
+        'star-data.js':
+          'export * from "data:text/javascript,export%20const%20starDataVal%20%3D%20%22STAR_DATA_OK%22%3B";',
+      },
+      'https://tavern.local',
+    );
+    staticDataBlobOut = staticDataBlob.namespace.out;
+    staticDataBlob.dispose();
+  } finally {
+    URL.revokeObjectURL(staticBlobUrl);
+  }
+
+  const cyclicMap = await executeManagedExtensionModuleGraph(
+    { id: 'cyc-map', jsFile: 'a.js' },
+    {
+      'a.js': [
+        'import { mutate } from "./b.js";',
+        'export const myMap = new Map([["k1", "v1"]]);',
+        'export const store = { items: [], add(x) { this.items.push(x); return this.items.length; } };',
+        'export const out = mutate();',
+      ].join('\\n'),
+      'b.js': [
+        'import { myMap, store } from "./a.js";',
+        'export function mutate() {',
+        '  myMap.set("k2", "v2");',
+        '  const len = store.add("ok");',
+        '  return { mapVal: myMap.get("k2"), len, hasItems: "items" in store, keys: Object.keys(store).sort() };',
+        '}',
+      ].join('\\n'),
+    },
+    'https://tavern.local',
+  );
+  const cyclicMapOut = cyclicMap.namespace.out;
+  cyclicMap.dispose();
+
+  const syntaxGuards = await executeManagedExtensionModuleGraph(
+    { id: 'syntax-guards', jsFile: 'index.js' },
+    {
+      'index.js': [
+        'import defFalse from "./f.js";',
+        'import defZero from "./z.js";',
+        'import defEmpty from "./e.js";',
+        'import * as starNoDef from "./star-nodef.js";',
+        'function $import(v) { return "DOLLAR_" + v; }',
+        'const obj = { import: { meta: { url: "OBJ_META" } } };',
+        'const m = new Map();',
+        'export const del = m.delete',
+        'let p1 = 1, p2 = 2',
+        'let c = 0;',
+        'function side() { return 1; }',
+        'export const beforePP = 1',
+        '++c, side()',
+        'export const { .5: half, 1e+2: hundred, tail } = { "0.5": "H", "100": "C", tail: "T" };',
+        'const arg = "x";',
+        'export const out = { dollar: $import(arg), objMeta: obj.import.meta.url, defFalse, defZero, defEmpty, hasStarDef: "default" in starNoDef, half, hundred, tail, sum: p1 + p2 + c };',
+      ].join('\\n'),
+      'f.js': 'export default false;',
+      'z.js': 'export default 0;',
+      'e.js': 'export default "";',
+      'star-src.js': 'export const ok = 1; export default "NO_REEXPORT";',
+      'star-nodef.js': 'export * from "./star-src.js";',
+    },
+    'https://tavern.local',
+  );
+  const syntaxGuardOut = {
+    out: syntaxGuards.namespace.out,
+    leakedP2: 'p2' in syntaxGuards.namespace,
+    leakedSide: 'side' in syntaxGuards.namespace,
+  };
+  syntaxGuards.dispose();
+
+  const scenarioD = {
+    tlaCycleOut,
+    staticDataBlobOut,
+    cyclicMapOut,
+    syntaxGuardOut,
+    remainingScripts: document.querySelectorAll('script[data-tavern-managed-ext-module="1"]').length,
+  };
+
+  // 5. Scenario E: Real narrow-viewport (300px) DOM layout measurement for ManagedExtensionsSettings
+  const uiContainer = document.createElement('div');
+  uiContainer.style.width = '300px';
+  uiContainer.style.boxSizing = 'border-box';
+  uiContainer.style.overflowX = 'auto';
+  uiContainer.innerHTML = fixtures.narrowUiMarkup;
+  document.body.appendChild(uiContainer);
+  const cRect = uiContainer.getBoundingClientRect();
+  const cardRect = uiContainer.querySelector('.card-box').getBoundingClientRect();
+  const rowEl = uiContainer.querySelector('.st-prompt-row');
+  const rightRect = rowEl.querySelector('.st-prompt-right').getBoundingClientRect();
+  const headerMaxRightOverflow = Math.max(
+    ...Array.from(uiContainer.querySelectorAll('.card-box > .row button')).map((b) =>
+      Math.round(b.getBoundingClientRect().right - cRect.right),
+    ),
+  );
+  const scenarioE = {
+    noHorizontalScroll: uiContainer.scrollWidth <= uiContainer.clientWidth,
+    cardFits: Math.round(cardRect.right - cRect.right) <= 0,
+    rowFits: rowEl.scrollWidth <= rowEl.clientWidth,
+    rightButtonsFit: Math.round(rightRect.right - cRect.right) <= 0,
+    headerButtonsFit: headerMaxRightOverflow <= 0,
+  };
+  uiContainer.remove();
+
+  uninstallExportBridge();
+  return {
+    rawBlobImportBlocked,
+    controlCspCount: controlCspViolations.length,
+    managedCspViolations,
+    unhandledRejections,
+    scenarioA,
+    scenarioB,
+    scenarioC,
+    scenarioD,
+    scenarioE,
+  };
+})();
+</script>
+</head>
+<body></body>
+</html>`;
+
+      const server = http.createServer((_req, res) => {
+        res.writeHead(200, {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': strictCsp,
+        });
+        res.end(testHtml);
+      });
+
+      await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()));
+      const addr = server.address();
+      const port = typeof addr === 'object' && addr ? addr.port : 0;
+
+      const chrome = spawn(
+        chromeBin!,
+        [
+          '--headless=new',
+          '--disable-gpu',
+          '--no-sandbox',
+          '--remote-debugging-port=0',
+          'about:blank',
+        ],
+        { stdio: ['ignore', 'pipe', 'pipe'] },
+      );
+
+      let result: Record<string, unknown> | undefined;
+      try {
+        result = await new Promise<Record<string, unknown>>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Headless Chrome E2E timed out')), 30_000);
+          let stderr = '';
+          let connected = false;
+          chrome.on('error', (err) => {
+            clearTimeout(timeout);
+            reject(err);
+          });
+          chrome.stderr.on('data', async (chunk: Buffer) => {
+            stderr += chunk.toString('utf8');
+            const m = /DevTools listening on (ws:\/\/[^\s]+)/.exec(stderr);
+            if (!m || connected) return;
+            connected = true;
+            try {
+              const httpBase = m[1].replace(/^ws:/, 'http:').replace(/\/devtools\/.*/, '');
+              const targets = (await (await fetch(`${httpBase}/json/list`)).json()) as Array<{
+                type: string;
+                webSocketDebuggerUrl: string;
+              }>;
+              const pageTarget = targets.find((t) => t.type === 'page');
+              if (!pageTarget) throw new Error('No page target in headless Chrome');
+
+              const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
+              let seq = 0;
+              const pending = new Map<number, (msg: Record<string, unknown>) => void>();
+              ws.onmessage = (ev) => {
+                const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
+                const id = typeof msg.id === 'number' ? msg.id : 0;
+                if (id && pending.has(id)) {
+                  pending.get(id)!(msg);
+                  pending.delete(id);
+                }
+              };
+              const send = (method: string, params: Record<string, unknown> = {}) =>
+                new Promise<Record<string, unknown>>((res) => {
+                  const id = ++seq;
+                  pending.set(id, res);
+                  ws.send(JSON.stringify({ id, method, params }));
+                });
+
+              await new Promise<void>((res, rej) => {
+                ws.onopen = () => res();
+                ws.onerror = (e) => rej(new Error(`CDP WS error: ${String(e)}`));
+              });
+
+              await send('Page.enable');
+              await send('Runtime.enable');
+              await send('Page.navigate', { url: `http://127.0.0.1:${port}/e2e.html` });
+
+              for (let k = 0; k < 60; k += 1) {
+                const check = await send('Runtime.evaluate', {
+                  expression: 'Boolean(window.__E2E_RESULT__)',
+                  returnByValue: true,
+                });
+                const val = (check.result as { result?: { value?: boolean } } | undefined)?.result
+                  ?.value;
+                if (val) break;
+                await new Promise((r) => setTimeout(r, 100));
+              }
+
+              const evalRes = await send('Runtime.evaluate', {
+                expression: 'window.__E2E_RESULT__',
+                awaitPromise: true,
+                returnByValue: true,
+              });
+              ws.close();
+              clearTimeout(timeout);
+
+              const val = (
+                evalRes.result as {
+                  result?: { value?: Record<string, unknown> };
+                  exceptionDetails?: unknown;
+                }
+              );
+              if (val.exceptionDetails) {
+                reject(new Error(`Page exception: ${JSON.stringify(val.exceptionDetails)}`));
+                return;
+              }
+              resolve(val.result?.value ?? {});
+            } catch (err) {
+              clearTimeout(timeout);
+              reject(err);
+            }
+          });
+        });
+      } finally {
+        try {
+          chrome.kill();
+        } catch {
+          // ignore
+        }
+        server.close();
+      }
+
+      expect(result.rawBlobImportBlocked).toBe(true);
+      expect(result.managedCspViolations).toEqual([]);
+      expect(result.unhandledRejections).toEqual([]);
+
+      expect(result.scenarioA).toEqual({
+        urlMode: 'inline-script',
+        blobUrlsCount: 0,
+        errorCodeOk: true,
+        loggerName: 'YuziLogger',
+        bundleMeta: 'https://tavern.local/scripts/extensions/third-party/st-yuzi-sim/dist/yuzi-phone.bundle.js',
+        hostCharName: 'Amiya',
+        themeId: 'cyber-yuzi',
+        themeDefault: 'THEME_READY',
+        remainingScripts: 0,
+      });
+
+      expect(result.scenarioB).toEqual({
+        beforeInc: 1,
+        afterInc: 2,
+        snapshotCount: 1,
+        destructured: {
+          renamed: 'RENAMED_OK',
+          defVal: 99,
+          arr2: 3,
+          restLen: 2,
+          multi2: 'MULTI_OK',
+        },
+        defaults: {
+          exprVal: 'EXPR_OK',
+          isNull: true,
+          anonFn: 'ANON_FN_OK',
+          anonSub: 'BASE_SUB',
+        },
+        cycleOut: {
+          res: 'VAL_A|B_CYC_DEFAULT_A',
+          starExtra: 'STAR_CYC_A',
+        },
+        barrelOut: {
+          a: 'RENAMED_OK',
+          nsVal: 'MULTI_OK',
+          liveAfter: 2,
+        },
+        lazyBeforeCall: 0,
+        lazyRes: {
+          bootBefore: 0,
+          bootAfter: 1,
+          sameLazy: true,
+          lazyVal: 'LAZY_V8_OK',
+          sameLoc: true,
+          locTitle: '玉子终端',
+        },
+        remainingScripts: 0,
+      });
+
+      const scenarioC = result.scenarioC as {
+        syncErr: { rejected: boolean; message?: string };
+        tlaErr: { rejected: boolean; message?: string };
+        syntaxErr: { rejected: boolean; name?: string; message?: string };
+        recoveredVal: string;
+        remainingScripts: number;
+      };
+      expect(scenarioC.syncErr.rejected).toBe(true);
+      expect(scenarioC.syncErr.message).toContain('SYNC_EXPLODE');
+      expect(scenarioC.tlaErr.rejected).toBe(true);
+      expect(scenarioC.tlaErr.message).toContain('TLA_EXPLODE');
+      expect(scenarioC.syntaxErr.rejected).toBe(true);
+      expect(scenarioC.syntaxErr.name).toBe('SyntaxError');
+      expect(scenarioC.recoveredVal).toBe('RECOVERED_OK');
+      expect(scenarioC.remainingScripts).toBe(0);
+
+      expect(result.scenarioD).toEqual({
+        tlaCycleOut: 'LEAF_dark',
+        staticDataBlobOut: {
+          fromData: 'STATIC_DATA_OK',
+          fromStaticBlob: 'STATIC_BLOB_OK',
+          starVal: 'STAR_DATA_OK',
+          fragVal: 77,
+        },
+        cyclicMapOut: {
+          mapVal: 'v2',
+          len: 1,
+          hasItems: true,
+          keys: ['add', 'items'],
+        },
+        syntaxGuardOut: {
+          out: {
+            dollar: 'DOLLAR_x',
+            objMeta: 'OBJ_META',
+            defFalse: false,
+            defZero: 0,
+            defEmpty: '',
+            hasStarDef: false,
+            half: 'H',
+            hundred: 'C',
+            tail: 'T',
+            sum: 4,
+          },
+          leakedP2: false,
+          leakedSide: false,
+        },
+        remainingScripts: 0,
+      });
+
+      expect(result.scenarioE).toEqual({
+        noHorizontalScroll: true,
+        cardFits: true,
+        rowFits: true,
+        rightButtonsFit: true,
+        headerButtonsFit: true,
+      });
+    },
+    60_000,
+  );
 });

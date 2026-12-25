@@ -79,7 +79,7 @@ export function ManagedExtensionsSettings({
   };
 
   return (
-    <div className="card-box">
+    <div className="card-box" style={{ minWidth: 0, maxWidth: '100%' }}>
       <div className="row" style={{ justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
         <strong>📱 托管原生酒馆扩展（兼容挂载槽）</strong>
         <div className="row" style={{ gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
@@ -230,7 +230,7 @@ export function ManagedExtensionsSettings({
           暂无托管扩展。可点击右上角「🌐 按地址安装」粘贴 GitHub 仓库链接，或点击「+ 本地导入」上传 <code>.zip</code> / <code>.js</code>。
         </div>
       ) : (
-        <div className="st-prompt-list" style={{ marginTop: 8 }}>
+        <div className="st-prompt-list" style={{ marginTop: 8, minWidth: 0, maxWidth: '100%' }}>
           {extensions.map((ext) => {
             const isLoaded = loadedIds.includes(ext.id);
             const err = errors[ext.id];
@@ -246,9 +246,35 @@ export function ManagedExtensionsSettings({
               : null;
 
             return (
-              <div key={ext.id} className={`st-prompt-row${ext.enabled ? '' : ' disabled'}`}>
-                <div className="st-prompt-left" style={{ flexDirection: 'column', alignItems: 'flex-start', gap: 2 }}>
-                  <span className="st-prompt-name" style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+              <div
+                key={ext.id}
+                className={`st-prompt-row${ext.enabled ? '' : ' disabled'}`}
+                style={{ minWidth: 0, maxWidth: '100%' }}
+              >
+                <div
+                  className="st-prompt-left"
+                  style={{
+                    flexDirection: 'column',
+                    alignItems: 'flex-start',
+                    gap: 2,
+                    minWidth: 0,
+                    maxWidth: '100%',
+                    flex: '1 1 0%',
+                  }}
+                >
+                  <span
+                    className="st-prompt-name"
+                    style={{
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      alignItems: 'center',
+                      gap: 6,
+                      maxWidth: '100%',
+                      whiteSpace: 'normal',
+                      overflowWrap: 'anywhere',
+                      wordBreak: 'break-word',
+                    }}
+                  >
                     <span>{ext.displayName}</span>
                     <span className="muted">
                       v{cleanLocalVer} ({kb} KB{typeof ext.moduleCount === 'number' && ext.moduleCount > 0 ? ` · ${ext.moduleCount} 模块` : ''})
@@ -296,10 +322,32 @@ export function ManagedExtensionsSettings({
                     ) : null}
                   </span>
                   {ext.description && (
-                    <span className="muted" style={{ fontSize: 11 }}>{ext.description}</span>
+                    <span
+                      className="muted"
+                      style={{
+                        fontSize: 11,
+                        maxWidth: '100%',
+                        whiteSpace: 'normal',
+                        overflowWrap: 'anywhere',
+                        wordBreak: 'break-word',
+                      }}
+                    >
+                      {ext.description}
+                    </span>
                   )}
                   {err && (
-                    <span style={{ fontSize: 11, color: 'var(--ink-danger, #e53e3e)' }}>加载异常：{err}</span>
+                    <span
+                      style={{
+                        fontSize: 11,
+                        color: 'var(--ink-danger, #e53e3e)',
+                        overflowWrap: 'anywhere',
+                        wordBreak: 'break-word',
+                        maxWidth: '100%',
+                        whiteSpace: 'normal',
+                      }}
+                    >
+                      加载异常：{err}
+                    </span>
                   )}
                 </div>
                 <div className="st-prompt-right" style={{ gap: 6, flexWrap: 'wrap' }}>
