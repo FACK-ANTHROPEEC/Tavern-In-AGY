@@ -58,6 +58,7 @@ Before using, modifying, or distributing this project, please read and follow th
 - **Clean Main Chat, Immersive Reader**: The main Antigravity chat only shows a compact 1-line floor index, while prose, collapsible reasoning blocks, status panels, and interactive card widgets render inside the side pane.
 - **Customizable Typography**: Freely adjust **page zoom (80%–130%)**, **font size**, **line height**, and **centered book column width**.
 - **Full Turn Controls & Write Guards**: Send messages directly from the reader, edit floors, regenerate/rollback turns, or switch saves and cards. Destructive state actions are safely locked while a turn is generating.
+- **Reader shortcuts**: In a writable chat with an empty composer, ← / → cycle through openings or browse replies to the latest prompt. Press → on the last reply to request one more immediately. The original replay button still lets you edit the prompt before resending.
 - **User Personas**: Create, edit, and switch multiple player personas (`{{user}}` / `{{persona}}`) shared across your card library; changes take effect from the next turn without rewriting history.
 
 ### 🎬 2. Single-Window Director & Writer Scheduling

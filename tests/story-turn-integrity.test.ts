@@ -62,6 +62,45 @@ describe('turn and save integrity across the host hooks', () => {
     fs.rmSync(dataDir, {recursive: true, force: true});
   });
 
+  it('cycles saved replies with their snapshots and requests generation only past the last one', async () => {
+    const first = log.appendTurn('hero', { userMessage: 'look', narrative: 'one', statData: { n: 1 } });
+    const swipe = (turnId: string, direction: string) =>
+      call('story_app_swipe_reply', { cardId: 'hero', chatSlot: 'default', turnId, direction });
+    expect((await swipe(first.turnId, 'left')).swipe.changed).toBe(false);
+    const replay = await swipe(first.turnId, 'right');
+    expect(replay.swipe.prompt).toBe('look');
+    expect(replay.storyTurns).toEqual([]);
+    expect(replay.pendingSwipe).toBe(first.turnId);
+    const second = log.appendTurn('hero', { userMessage: 'look', narrative: 'two', statData: { n: 2 } });
+    const left = await swipe(second.turnId, 'left');
+    expect(left.statData.n).toBe(1);
+    expect(left.storyTurns.map((t: any) => t.narrative)).toEqual(['one']);
+    expect(left.swipe).toEqual({ changed: true, index: 0, count: 2 });
+    const right = await swipe(first.turnId, 'right');
+    expect(right.statData.n).toBe(2);
+    expect(right.swipe.prompt).toBeUndefined();
+    expect(right.storyTurns[0].turnId).toBe(second.turnId);
+    await swipe(second.turnId, 'left');
+    expect((await swipe(first.turnId, 'left')).storyTurns[0].turnId).toBe(second.turnId);
+    await swipe(second.turnId, 'right');
+    const restored = await call('story_app_swipe_reply', {
+      cardId: 'hero', chatSlot: 'default', turnId: null, direction: 'restore', restoreId: second.turnId,
+    });
+    expect(restored.storyTurns[0].turnId).toBe(second.turnId);
+    expect(restored.pendingSwipe).toBeUndefined();
+  });
+
+  it('rejects stale and busy reply swipes without removing a floor', async () => {
+    const first = log.appendTurn('hero', { userMessage: 'look', narrative: 'one' });
+    const args = { cardId: 'hero', chatSlot: 'default', turnId: first.turnId, direction: 'right' };
+    for (const stale of [{ cardId: 'other' }, { chatSlot: 'other' }, { turnId: 'other' }]) {
+      expect((await tool('story_app_swipe_reply', { ...args, ...stale })).isError).toBe(true);
+    }
+    await call('story_app_stage_director_input', { text: 'busy' });
+    expect((await tool('story_app_swipe_reply', args)).isError).toBe(true);
+    expect(log.readTurns('hero')).toEqual([first]);
+  });
+
   it('saves the original numeric selection even if the writer echoes its annotated prompt', async () => {
     await call('story_commit_turn', { narrative: '来到路口。', options: ['上山', '返回驿站'] });
     const prompt = pre('选2');

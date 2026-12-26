@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { App } from '@modelcontextprotocol/ext-apps';
+import { readerArrowAction } from './reader-arrows';
 import * as zod4 from 'zod4';
 import * as lodash from 'lodash-es';
 import * as jsYaml from 'js-yaml';
@@ -574,6 +575,8 @@ interface TavernConfig {
 }
 
 interface BootstrapData {
+  pendingSwipe?: string;
+  swipe?: { changed: boolean; prompt?: string; index?: number; count?: number };
   earlierFloorCount?: number;
   chatVariables?: Record<string, unknown>;
   statBeforePreview?: Record<string, unknown>;
@@ -1187,6 +1190,8 @@ export function AppView() {
     },
     [collectAvailableWorldbookNames],
   );
+  const swiping = useRef(false);
+  const selectingGreeting = useRef(false);
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
   const submissionIdRef = useRef<string | null>(null);
@@ -1739,6 +1744,7 @@ export function AppView() {
             : prev.storyTurns;
           return {
             ...prev,
+            pendingSwipe: sc.committedTurn ? undefined : prev.pendingSwipe,
             storyTurns: nextTurns.length > 200 ? nextTurns.slice(-200) : nextTurns,
             earlierFloorCount: prev.earlierFloorCount === undefined ? undefined : prev.earlierFloorCount + countStoryFloors(nextTurns.slice(0, -200)),
             statBeforePreview: undefined,
@@ -2231,10 +2237,11 @@ export function AppView() {
   async function sendTextToChat(
     rawText: string,
     origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string; helper?: boolean },
+    swipeBase?: BootstrapData,
   ) {
     const text = rawText.trim();
     if (!text) return false;
-    if (sendingRef.current || pendingSend) {
+    if (sendingRef.current || pendingSend || (swiping.current && !swipeBase)) {
       if (origin?.helper) setHelperNotice('上一轮仍在处理中，本次行动未发送。');
       return false;
     }
@@ -2260,7 +2267,7 @@ export function AppView() {
     if (composerRef.current) {
       composerRef.current.value = '';
     }
-    const currentTurns = data?.storyTurns ?? [];
+    const currentTurns = swipeBase?.storyTurns ?? data?.storyTurns ?? [];
     pendingBaseLastTurnIdRef.current = currentTurns[currentTurns.length - 1]?.turnId ?? null;
     pendingUserTextRef.current = text;
     let submissionId: string | null = null;
@@ -2292,7 +2299,7 @@ export function AppView() {
       if (frontend && frontend.helperScripts.length > 0 && runtimeReady && runtimeRef.current) {
         setStatusMsg('正在运行卡片战前脚本与副模型解析...');
         try {
-          injectedPrompts = await runtimeRef.current.prepareGeneration(text, 'normal');
+          injectedPrompts = await runtimeRef.current.prepareGeneration(text, swipeBase ? 'swipe' : 'normal');
         } catch {
           injectedPrompts = [];
         }
@@ -2348,16 +2355,19 @@ export function AppView() {
             content: [{ type: 'text' as const, text: outboundText }],
           };
       const delivery = await app.sendMessage(payload);
-      if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
+      if (delivery.isError) throw new Error('宿主未接收消息');
       return true;
     } catch (err) {
       if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
       if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
       setPendingSend(null);
-      composerTextRef.current = text;
-      setComposerText(text);
+      const restored = swipeBase && await restoreSwipe(swipeBase);
+      if (!restored) {
+        composerTextRef.current = text;
+        setComposerText(text);
+      }
       const errText = err instanceof Error ? err.message : String(err);
-      setStatusMsg(`发送失败: ${errText}`);
+      setStatusMsg(restored ? `发送失败，已恢复原回复（${errText}）` : `发送失败: ${errText}`);
       if (origin?.helper) setHelperNotice('发送未确认。' + errText + ' 请返回聊天核对后再试。');
       if (origin?.companionId) {
         void callAppTool(app, 'story_app_companion_report_result', {
@@ -2394,6 +2404,11 @@ export function AppView() {
       if (submissionIdRef.current !== submissionId) return;
       submissionIdRef.current = null;
       setPendingSend(null);
+      if (result.structuredContent.canceled && data?.pendingSwipe && await restoreSwipe(data)) {
+        emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+        setStatusMsg('已取消重 Roll，恢复原回复。');
+        return;
+      }
       if (result.structuredContent.canceled && !composerTextRef.current.trim()) {
         composerTextRef.current = pendingSend;
         setComposerText(pendingSend);
@@ -2408,7 +2423,7 @@ export function AppView() {
   }
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
-    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current) return;
+    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current || swiping.current) return;
     setRollingBack(true);
     try {
       const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
@@ -4465,7 +4480,7 @@ export function AppView() {
 
   const handleSelectGreeting = useCallback(
     async (targetIdx: number) => {
-      if (!Number.isFinite(targetIdx)) return;
+      if (!Number.isFinite(targetIdx) || selectingGreeting.current) return;
       const curData = latestDataForProxyRef.current;
       const curCard = curData?.config.activeCardId
         ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
@@ -4479,35 +4494,40 @@ export function AppView() {
       const prevIdx = Math.max(0, Math.min(greetings.length - 1, curCard.activeGreetingIndex ?? 0));
       const prevOpening = greetings[prevIdx] || curCard.firstMessage || '';
       const wrapped = ((Math.trunc(targetIdx) % greetings.length) + greetings.length) % greetings.length;
+      selectingGreeting.current = true;
       setJumpingGreeting(false);
       setEditingOpening(false);
-      const ok = await callToolRef.current?.('story_app_select_greeting', { index: wrapped });
-      if (ok) {
-        latestDataForProxyRef.current = ok;
-        const nextOpening = greetings[wrapped] || '';
-        const row0 = chatBufferRef.current[0] as
-          | { swipe_id?: number; mes?: string; message?: string }
-          | undefined;
-        if (row0) {
-          row0.swipe_id = wrapped;
-          row0.mes = nextOpening;
-          row0.message = nextOpening;
+      try {
+        const ok = await callToolRef.current?.('story_app_select_greeting', { index: wrapped });
+        if (ok) {
+          latestDataForProxyRef.current = ok;
+          const nextOpening = greetings[wrapped] || '';
+          const row0 = chatBufferRef.current[0] as
+            | { swipe_id?: number; mes?: string; message?: string }
+            | undefined;
+          if (row0) {
+            row0.swipe_id = wrapped;
+            row0.mes = nextOpening;
+            row0.message = nextOpening;
+          }
+          const updatedCard =
+            ok.cards.find((c) => c.id === ok.config.activeCardId) ?? {
+              ...curCard,
+              activeGreetingIndex: wrapped,
+            };
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+          emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [
+            {
+              input: prevOpening,
+              output: nextOpening,
+              character: updatedCard,
+            },
+          ]);
+          setStatusMsg(`已切换至第 ${wrapped + 1}/${greetings.length} 个开场白`);
         }
-        const updatedCard =
-          ok.cards.find((c) => c.id === ok.config.activeCardId) ?? {
-            ...curCard,
-            activeGreetingIndex: wrapped,
-          };
-        emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
-        emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
-        emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [
-          {
-            input: prevOpening,
-            output: nextOpening,
-            character: updatedCard,
-          },
-        ]);
-        setStatusMsg(`已切换至第 ${wrapped + 1}/${greetings.length} 个开场白`);
+      } finally {
+        selectingGreeting.current = false;
       }
     },
     [emitHostEvent],
@@ -5029,6 +5049,70 @@ export function AppView() {
     observer.observe(host, { childList: true });
     return () => observer.disconnect();
   }, [panelScope]);
+
+  const allGreetings = activeCard?.allGreetings?.length ? activeCard.allGreetings : [activeCard?.firstMessage ?? ''];
+  const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard?.activeGreetingIndex ?? 0));
+
+  function restoreSwipe(base: BootstrapData) {
+    if (!base.pendingSwipe) return;
+    return callTool('story_app_swipe_reply', {
+      cardId: base.config.activeCardId, chatSlot: base.activeChatSlot || 'default',
+      turnId: base.storyTurns.at(-1)?.turnId ?? null, direction: 'restore', restoreId: base.pendingSwipe,
+    });
+  }
+
+  async function swipeReply(direction: -1 | 1) {
+    if (!data || swiping.current || pendingSend || sendingRef.current) return;
+    swiping.current = true;
+    setRollingBack(true);
+    try {
+      if (data.pendingSwipe) {
+        if (await restoreSwipe(data)) setStatusMsg('已恢复原回复');
+        return;
+      }
+      const result = await callTool('story_app_swipe_reply', {
+        cardId: cardKey, chatSlot: slotKey, turnId: data.storyTurns.at(-1)?.turnId ?? null,
+        direction: direction === -1 ? 'left' : 'right',
+      });
+      if (!result?.swipe?.changed) return;
+      if (result.swipe.prompt) {
+        // A single trusted ArrowRight requests one new candidate, never a background retry.
+        await sendTextToChat(result.swipe.prompt, undefined, result);
+      } else {
+        emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [chatView.rows.length - 1]);
+        setStatusMsg(`已切换至第 ${(result.swipe.index ?? 0) + 1}/${result.swipe.count} 条回复`);
+      }
+    } finally {
+      swiping.current = false;
+      setRollingBack(false);
+    }
+  }
+
+  const readerArrowEnabled = Boolean(
+    tab === 'chat' && data && !data.panelPreview && activeCard && canMessage &&
+    !pendingSend && !rollingBack && !editingOpening && !editingTurnId && !jumpingGreeting,
+  );
+  const readerArrowHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
+  readerArrowHandlerRef.current = (event: KeyboardEvent) => {
+    if (!readerArrowEnabled || !data) return;
+    if (sendingRef.current || swiping.current || selectingGreeting.current || composerTextRef.current) return;
+    const latest = data.storyTurns.at(-1);
+    const restore = data.pendingSwipe;
+    const canCycle = Boolean(opening && !data.earlierFloorCount && allGreetings.length > 1);
+    const direction = readerArrowAction(event, composerRef.current);
+    if (!direction) return;
+    if (restore && direction !== -1) return;
+    if (!restore && (latest ? latest.userOnly : !canCycle)) return;
+    event.preventDefault();
+    if (latest || restore) void swipeReply(direction);
+    else void handleSelectGreeting(gIdx + direction);
+  };
+  useEffect(() => {
+    if (!readerArrowEnabled) return;
+    const onKeyDown = (event: KeyboardEvent) => readerArrowHandlerRef.current(event);
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [readerArrowEnabled]);
 
   if (companionMode && companionNeedsPair) {
     const submitPair = async (e: React.FormEvent) => {
@@ -6105,7 +6189,7 @@ export function AppView() {
                       : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
-                disabled={!canMessage}
+                disabled={!canMessage || rollingBack}
                 onChange={(e) => {
                   composerTextRef.current = e.target.value;
                   setComposerText(e.target.value);
@@ -6134,6 +6218,9 @@ export function AppView() {
 
             <div className="composer-toolbar">
               <div className="composer-toolbar-group">
+                {data.pendingSwipe && !pendingSend && !rollingBack && canMessage && (
+                  <button className="btn composer-tool-btn" onClick={() => void swipeReply(-1)}>← 恢复原回复</button>
+                )}
                 {activeCard && (data.chatSlots?.length ?? 0) > 0 && (
                   <select
                     className="input composer-tool-select"
