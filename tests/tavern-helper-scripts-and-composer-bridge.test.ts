@@ -832,4 +832,560 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     expect(await th.deletePreset('AltPresetV2')).toBe(true);
     expect(th.getPresetNames()).toEqual(['DefaultPreset']);
   });
+
+  it('supports synchronous getTavernRegexes with scopedRegexes, opt.type, script tree APIs, and SillyTavern direct properties', async () => {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-sync-regex-trees',
+      charName: '明日方舟',
+      userName: '博士',
+      charWorldbookName: 'MainBook',
+      worldbookNames: ['MainBook'],
+      scopedRegexes: {
+        global: [
+          { id: 'g-1', script_name: '全局默认正则', enabled: true, scope: 'global' },
+          { id: 'g-2', script_name: '全局禁用正则', enabled: false, scope: 'global' },
+        ],
+        preset: [{ id: 'p-1', script_name: '预设正则', enabled: true, scope: 'preset' }],
+        character: [{ id: 'c-1', script_name: '角色正则', enabled: true, scope: 'character' }],
+      },
+    });
+    const script = extractMainShimScript(srcDoc);
+
+    const listeners: Array<(evt: unknown) => void> = [];
+    const savedRegexes: Record<string, Array<Record<string, unknown>>> = {
+      global: [
+        { id: 'g-1', script_name: '全局默认正则', enabled: true, scope: 'global' },
+        { id: 'g-2', script_name: '全局禁用正则', enabled: false, scope: 'global' },
+      ],
+      preset: [{ id: 'p-1', script_name: '预设正则', enabled: true, scope: 'preset' }],
+      character: [{ id: 'c-1', script_name: '角色正则', enabled: true, scope: 'character' }],
+    };
+    const scriptTrees: Record<string, Array<Record<string, unknown>>> = {
+      global: [{ type: 'script', id: 'g-s1', name: 'GlobalHelper', content: 'console.log("g")', enabled: true }],
+      preset: [{ type: 'script', id: 'p-s1', name: 'PresetHelper', content: 'console.log("p")', enabled: true }],
+      character: [{ type: 'script', id: 'pm-1', name: '剧情管理器', content: '// v2.8', enabled: true }],
+    };
+    const controlCalls: Array<{ op: string; payload: Record<string, unknown> }> = [];
+
+    const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
+      controlCalls.push({ op, payload });
+      if (op === 'regexReplace') {
+        const sc = String(payload.scope || 'character');
+        savedRegexes[sc] = Array.isArray(payload.regexes) ? (payload.regexes as Array<Record<string, unknown>>) : [];
+        return { ok: true, data: { regexes: savedRegexes[sc] } };
+      }
+      if (op === 'scriptTreesGet') {
+        const tp = String(payload.type || 'character');
+        return { ok: true, data: { ok: true, type: tp, trees: scriptTrees[tp] ?? [] } };
+      }
+      if (op === 'scriptTreesReplace') {
+        const tp = String(payload.type || 'character');
+        scriptTrees[tp] = Array.isArray(payload.trees) ? (payload.trees as Array<Record<string, unknown>>) : [];
+        return { ok: true, data: { ok: true, changed: true, type: tp, trees: scriptTrees[tp] } };
+      }
+      return { ok: false, error: `unsupported ${op}` };
+    };
+
+    const hostCalls: string[] = [];
+    const parentContext = {
+      extensionSettings: { regex: [] },
+      saveSettingsDebounced() { hostCalls.push('saveSettingsDebounced'); },
+      async saveChat() { hostCalls.push('saveChat'); return true; },
+      async saveChatConditional() { hostCalls.push('saveChatConditional'); return true; },
+      async reloadCurrentChat() { hostCalls.push('reloadCurrentChat'); },
+      async getTokenCountAsync(text: unknown) { hostCalls.push(`tokens:${String(text)}`); return String(text).length * 2; },
+      async updateWorldInfoList() { hostCalls.push('updateWorldInfoList'); return ['MainBook', 'PlotBook']; },
+      chat: [{ name: '明日方舟', is_user: false, mes: 'g0', swipe_id: 0, swipes: ['g0', 'g1'] }],
+    };
+
+    const parentWindow: Record<string, unknown> = {
+      SillyTavern: { getContext: () => parentContext },
+      postMessage(msg: unknown) {
+        if (msg && typeof msg === 'object' && (msg as Record<string, unknown>).type === 'tavern:helperControl') {
+          replyToHelperControl(
+            {
+              postMessage(reply: unknown) {
+                for (const fn of listeners) fn({ source: parentWindow, data: reply });
+              },
+            } as unknown as Window,
+            msg as Record<string, unknown>,
+            controlHandler,
+          );
+        }
+      },
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (type === 'message') listeners.push(fn);
+      },
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      Event: class MockEvent {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    const ctx = vm.createContext({
+      ...sandboxWindow,
+      globalThis: sandboxWindow,
+      self: sandboxWindow,
+      parent: parentWindow,
+      document: sandboxWindow.document,
+    });
+    vm.runInContext(script, ctx);
+
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    const st = sandboxWindow.SillyTavern as Record<string, any>;
+
+    // 1. Synchronous getTavernRegexes with opt.type and .find()
+    const syncGlobal = th.getTavernRegexes({ type: 'global' });
+    expect(Array.isArray(syncGlobal)).toBe(true);
+    expect(syncGlobal.find((r: Record<string, unknown>) => r.script_name === '全局默认正则')).toMatchObject({
+      id: 'g-1',
+      enabled: true,
+    });
+    expect(th.getTavernRegexes({ type: 'global', enable_state: 'enabled' })).toHaveLength(1);
+    expect(th.getTavernRegexes({ type: 'char' })).toHaveLength(1);
+    expect(th.getTavernRegexes({ scope: 'all' })).toHaveLength(4);
+
+    // 2. updateTavernRegexesWith({ type: 'global' }) persists with scope:'global' and updates sync cache immediately
+    await th.updateTavernRegexesWith(
+      (list: Array<Record<string, unknown>>) => [
+        ...list,
+        { id: 'tri-tag', script_name: '三标签正则', enabled: true, scope: 'global', trim_strings: '' },
+      ],
+      { type: 'global' },
+    );
+    expect(controlCalls).toContainEqual(
+      expect.objectContaining({ op: 'regexReplace', payload: expect.objectContaining({ scope: 'global' }) }),
+    );
+    const afterUpdateGlobal = (sandboxWindow.getTavernRegexes as (opt: unknown) => Array<Record<string, unknown>>)({
+      type: 'global',
+    });
+    expect(Array.isArray(afterUpdateGlobal)).toBe(true);
+    expect(afterUpdateGlobal.find((r) => r.script_name === '三标签正则')).toMatchObject({ id: 'tri-tag', enabled: true });
+
+    // 3. Live sync messages update regex cache & worldbook names synchronously
+    for (const fn of listeners) {
+      fn({
+        source: parentWindow,
+        data: {
+          type: 'tavern:regexSync',
+          global: [{ id: 'g-sync', script_name: '同步正则', enabled: true, scope: 'global' }],
+        },
+      });
+      fn({
+        source: parentWindow,
+        data: {
+          type: 'tavern:worldbookNamesSync',
+          worldbookNames: ['MainBook', 'PlotBook'],
+          globalWorldbookNames: ['PlotBook'],
+        },
+      });
+    }
+    expect(th.getTavernRegexes({ type: 'global' }).map((r: any) => r.id)).toEqual(['g-sync']);
+    expect(th.getWorldbookNames()).toEqual(['MainBook', 'PlotBook']);
+    expect(th.getGlobalWorldbookNames()).toEqual(['PlotBook']);
+
+    // 4. getScriptTrees / replaceScriptTrees / updateScriptTreesWith
+    expect(typeof sandboxWindow.getScriptTrees).toBe('function');
+    expect(typeof sandboxWindow.replaceScriptTrees).toBe('function');
+    expect(typeof sandboxWindow.updateScriptTreesWith).toBe('function');
+    const charTrees = await th.getScriptTrees({ type: 'character' });
+    expect(charTrees).toEqual([{ type: 'script', id: 'pm-1', name: '剧情管理器', content: '// v2.8', enabled: true }]);
+    await th.updateScriptTreesWith(
+      (trees: Array<Record<string, unknown>>) =>
+        trees.map((node) => (node.id === 'pm-1' ? { ...node, content: '// v2.9' } : node)),
+      { type: 'character' },
+    );
+    expect(scriptTrees.character[0].content).toBe('// v2.9');
+    expect((await th.getScriptTrees({ type: 'char' }))[0].content).toBe('// v2.9');
+
+    // 5. SillyTavern direct properties + getContext() delegation
+    for (const key of [
+      'saveChat',
+      'saveChatConditional',
+      'deleteLastMessage',
+      'executeSlashCommandsWithOptions',
+      'eventSource',
+      'eventTypes',
+      'getRequestHeaders',
+      'reloadCurrentChat',
+      'getTokenCountAsync',
+      'updateWorldInfoList',
+    ]) {
+      expect(st[key], `SillyTavern.${key} should be defined`).toBeDefined();
+    }
+    await st.saveChat();
+    await st.saveChatConditional();
+    await st.reloadCurrentChat();
+    expect(await st.getTokenCountAsync('abc')).toBe(6);
+    expect(await st.updateWorldInfoList()).toEqual(['MainBook', 'PlotBook']);
+    expect(await st.getContext().updateWorldInfoList()).toEqual(['MainBook', 'PlotBook']);
+    expect(hostCalls).toEqual([
+      'saveChat',
+      'saveChatConditional',
+      'reloadCurrentChat',
+      'tokens:abc',
+      'updateWorldInfoList',
+      'updateWorldInfoList',
+    ]);
+  });
+
+  it('supports synchronous getScriptTrees().filter() via __tavernGetScriptTreesSync, Pinia 4 __VUE_* globals, and dynamic SillyTavern method forwarding', async () => {
+    // Non-helperRuntime frames must NOT pollute card widgets with __VUE_* globals
+    const nonHelperDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-non-helper-vue',
+      charName: '明日方舟',
+      userName: '博士',
+      statData: {},
+    });
+    const nonHelperWin: Record<string, unknown> = {
+      parent: { postMessage() {} },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    nonHelperWin.window = nonHelperWin;
+    vm.runInContext(
+      extractMainShimScript(nonHelperDoc),
+      vm.createContext({ ...nonHelperWin, globalThis: nonHelperWin, self: nonHelperWin }),
+    );
+    expect(nonHelperWin.__VUE_PROD_DEVTOOLS__).toBeUndefined();
+
+    // helperRuntime frames expose Pinia 4 __VUE_* globals, sync getScriptTrees, and dynamic SillyTavern forwarding
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-sync-trees-st-forward',
+      charName: '明日方舟',
+      userName: '博士',
+      statData: {},
+      helperRuntime: true,
+    });
+    const script = extractMainShimScript(srcDoc);
+
+    const listeners: Array<(evt: unknown) => void> = [];
+    const syncTreeCache: Partial<Record<'global' | 'preset' | 'character', Array<Record<string, unknown>>>> = {
+      character: [
+        { type: 'script', id: 'ark-ui', name: 'ARK_UI v6.1.6', content: '// ark', enabled: true },
+        { type: 'script', id: 'pm-v28', name: '剧情管理器v2.8', content: '// v3.23', enabled: true },
+        { type: 'script', id: 'old-disabled', name: '旧脚本', content: '// off', enabled: false },
+      ],
+    };
+    const popupCalls: Array<{ content: unknown; type?: number; inputValue?: string }> = [];
+    const extWrites: Array<{ chid: unknown; key: string; val: unknown }> = [];
+
+    const parentContext = {
+      POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
+      POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null },
+      getWorldInfoNames() {
+        return ['明日方舟v0.6', '明日方舟剧情世界书'];
+      },
+      async callGenericPopup(content: unknown, type?: number, inputValue?: string) {
+        popupCalls.push({ content, type, inputValue });
+        if (type === 3) return `${inputValue ?? ''}-edited`;
+        return 1;
+      },
+      async writeExtensionField(chid: unknown, key: string, val: unknown) {
+        extWrites.push({ chid, key, val });
+      },
+      async writeExtensionFieldBulk(chid: unknown, fields: Record<string, unknown>) {
+        for (const [k, v] of Object.entries(fields)) extWrites.push({ chid, key: k, val: v });
+      },
+    };
+
+    const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
+      if (op === 'scriptTreesGet') {
+        const tp = String(payload.type || 'character') as 'global' | 'preset' | 'character';
+        return {
+          ok: true,
+          data: {
+            ok: true,
+            type: tp,
+            trees: syncTreeCache[tp] ?? [{ type: 'script', id: 'p-async', name: 'PresetAsync', enabled: true }],
+          },
+        };
+      }
+      if (op === 'scriptTreesReplace') {
+        const tp = String(payload.type || 'character') as 'global' | 'preset' | 'character';
+        const nextTrees = Array.isArray(payload.trees) ? (payload.trees as Array<Record<string, unknown>>) : [];
+        syncTreeCache[tp] = nextTrees;
+        return { ok: true, data: { ok: true, changed: true, type: tp, trees: nextTrees } };
+      }
+      return { ok: false, error: `unsupported ${op}` };
+    };
+
+    const parentWindow: Record<string, unknown> = {
+      origin: 'https://abc.scf.usercontent.goog',
+      SillyTavern: { getContext: () => parentContext },
+      __tavernGetScriptTreesSync(type: 'global' | 'preset' | 'character') {
+        return syncTreeCache[type] ? JSON.parse(JSON.stringify(syncTreeCache[type])) : undefined;
+      },
+      __tavernSetScriptTreesSync(type: 'global' | 'preset' | 'character', trees: Array<Record<string, unknown>>) {
+        syncTreeCache[type] = JSON.parse(JSON.stringify(trees));
+      },
+      postMessage(msg: unknown) {
+        if (msg && typeof msg === 'object' && (msg as Record<string, unknown>).type === 'tavern:helperControl') {
+          replyToHelperControl(
+            {
+              postMessage(reply: unknown) {
+                for (const fn of listeners) fn({ source: parentWindow, data: reply });
+              },
+            } as unknown as Window,
+            msg as Record<string, unknown>,
+            controlHandler,
+          );
+        }
+      },
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (type === 'message') listeners.push(fn);
+      },
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    vm.runInContext(
+      script,
+      vm.createContext({
+        ...sandboxWindow,
+        globalThis: sandboxWindow,
+        self: sandboxWindow,
+        parent: parentWindow,
+        document: sandboxWindow.document,
+      }),
+    );
+
+    // 1. Pinia 4 / Vue 3 runtime flags
+    expect(sandboxWindow.__VUE_PROD_DEVTOOLS__).toBe(true);
+    expect(sandboxWindow.__VUE_OPTIONS_API__).toBe(true);
+    expect(sandboxWindow.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__).toBe(false);
+
+    // 2. Synchronous getScriptTrees({ type: 'character' }).filter(...) + updateScriptTreesWith sync write-through
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    const rawSyncTrees = th.getScriptTrees({ type: 'character' });
+    expect(Array.isArray(rawSyncTrees)).toBe(true);
+    const enabledCharTrees = (sandboxWindow.getScriptTrees as (opt?: unknown) => Array<Record<string, unknown>>)({
+      type: 'character',
+    }).filter((node) => Boolean(node.enabled));
+    expect(enabledCharTrees.map((n) => n.id)).toEqual(['ark-ui', 'pm-v28']);
+
+    // Mutating returned array does not mutate host sync cache
+    rawSyncTrees[0].name = 'MUTATED';
+    expect(th.getScriptTrees({ type: 'character' })[0].name).toBe('ARK_UI v6.1.6');
+
+    await th.updateScriptTreesWith(
+      (trees: Array<Record<string, unknown>>) =>
+        trees.map((n) => (n.id === 'pm-v28' ? { ...n, content: '// v3.24' } : n)),
+      { type: 'character' },
+    );
+    expect(
+      th.getScriptTrees({ type: 'character' }).find((n: Record<string, unknown>) => n.id === 'pm-v28')?.content,
+    ).toBe('// v3.24');
+
+    // Uncached scope ('preset') falls back cleanly to async helperControl
+    const presetFallback = th.getScriptTrees({ type: 'preset' });
+    expect(typeof presetFallback?.then).toBe('function');
+    expect(await presetFallback).toEqual([{ type: 'script', id: 'p-async', name: 'PresetAsync', enabled: true }]);
+
+    // 3. Dynamic SillyTavern & SillyTavern.getContext() forwarding
+    const st = sandboxWindow.SillyTavern as Record<string, any>;
+    expect('getWorldInfoNames' in st).toBe(true);
+    expect('callGenericPopup' in st).toBe(true);
+    expect('POPUP_RESULT' in st).toBe(true);
+    expect(st.getWorldInfoNames()).toEqual(['明日方舟v0.6', '明日方舟剧情世界书']);
+    expect(st.getContext().getWorldInfoNames()).toEqual(['明日方舟v0.6', '明日方舟剧情世界书']);
+    expect(st.POPUP_RESULT).toEqual({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null });
+    expect(st.getContext().POPUP_RESULT).toEqual({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null });
+
+    expect(await st.callGenericPopup('确认更新世界书？', st.POPUP_TYPE.CONFIRM)).toBe(1);
+    expect(await st.getContext().callGenericPopup('输入备份标签', st.POPUP_TYPE.INPUT, 'v1.42')).toBe('v1.42-edited');
+    expect(popupCalls).toEqual([
+      { content: '确认更新世界书？', type: 2, inputValue: undefined },
+      { content: '输入备份标签', type: 3, inputValue: 'v1.42' },
+    ]);
+
+    await st.writeExtensionField(0, 'plot_mgr', { ver: '3.23' });
+    await st.getContext().writeExtensionFieldBulk(0, { extra_a: 1, extra_b: 2 });
+    expect(extWrites).toEqual([
+      { chid: 0, key: 'plot_mgr', val: { ver: '3.23' } },
+      { chid: 0, key: 'extra_a', val: 1 },
+      { chid: 0, key: 'extra_b', val: 2 },
+    ]);
+  });
+
+  it('supports updateScriptButtonsWith with sync & async updaters, per-script isolation, and host panel bridge forwarding', async () => {
+    const stageHtml = buildHelperScriptsStageHtml([
+      {
+        id: 'btn-script-a',
+        name: 'Button Script A',
+        button: { enabled: true, buttons: [{ name: '打开面板', visible: true }] },
+        content: `
+          const afterSync = updateScriptButtonsWith((btns) => [
+            ...btns,
+            { name: '检查更新', visible: true },
+          ]);
+          window.results.aAfterSync = afterSync;
+          const afterAsync = await TavernHelper.updateScriptButtonsWith(async (btns) => {
+            await Promise.resolve();
+            return btns.map((b) => (b.name === '打开面板' ? { ...b, visible: false } : b));
+          });
+          window.results.aAfterAsync = afterAsync;
+          window.results.aFinal = getScriptButtons();
+        `,
+      },
+      {
+        id: 'btn-script-b',
+        name: 'Button Script B',
+        button: { enabled: true, buttons: [{ name: '状态栏', visible: false }] },
+        content: `
+          window.results.bInitial = getScriptButtons();
+          window.results.bUpdated = await updateScriptButtonsWith(async (btns) => [
+            ...btns.map((b) => ({ ...b, visible: true })),
+            { name: 'B专属按钮', visible: true },
+          ]);
+        `,
+      },
+    ]);
+    const doc = buildSandboxedSrcDoc(stageHtml, {
+      widgetId: 'w-script-buttons-with',
+      charName: 'Alice',
+      userName: 'Master',
+      statData: {},
+      helperRuntime: true,
+    });
+    const scriptTags = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const posted: Array<Record<string, unknown>> = [];
+    const results: Record<string, unknown> = {};
+    const sandboxWindow: Record<string, unknown> = {
+      parent: {
+        postMessage(msg: Record<string, unknown>) {
+          posted.push(msg);
+        },
+      },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+      results,
+    };
+    sandboxWindow.window = sandboxWindow;
+    sandboxWindow.self = sandboxWindow;
+    const context = vm.createContext(sandboxWindow);
+    for (const code of scriptTags) vm.runInContext(code, context);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+    expect(results).toEqual({
+      aAfterSync: [
+        { name: '打开面板', visible: true },
+        { name: '检查更新', visible: true },
+      ],
+      aAfterAsync: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+      aFinal: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+      bInitial: [{ name: '状态栏', visible: false }],
+      bUpdated: [
+        { name: '状态栏', visible: true },
+        { name: 'B专属按钮', visible: true },
+      ],
+    });
+    expect(posted.filter((m) => m.type === 'tavern:scriptError')).toEqual([]);
+    const buttonSyncPosts = posted.filter((m) => m.type === 'tavern:scriptButtonsSync');
+    expect(buttonSyncPosts).toContainEqual({
+      widgetId: 'w-script-buttons-with',
+      type: 'tavern:scriptButtonsSync',
+      scriptId: 'btn-script-a',
+      buttons: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+    });
+    expect(buttonSyncPosts).toContainEqual({
+      widgetId: 'w-script-buttons-with',
+      type: 'tavern:scriptButtonsSync',
+      scriptId: 'btn-script-b',
+      buttons: [
+        { name: '状态栏', visible: true },
+        { name: 'B专属按钮', visible: true },
+      ],
+    });
+
+    // Verify installPanelBridge forwards updateScriptButtonsWith to the host window and cleans up
+    const fakeHostJQ = Object.assign(() => ({ off() {} }), {
+      noConflict: vi.fn(),
+      valHooks: {},
+      __tavernHostOwned: true,
+    });
+    const hostWin: Record<string, unknown> = { $: fakeHostJQ, jQuery: fakeHostJQ };
+    vi.stubGlobal('window', hostWin);
+    vi.stubGlobal('document', { nodeType: 9 });
+    try {
+      const cleanup = installPanelBridge({ contentWindow: sandboxWindow } as unknown as HTMLIFrameElement);
+      expect(typeof hostWin.updateScriptButtonsWith).toBe('function');
+      cleanup();
+      expect('updateScriptButtonsWith' in hostWin).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 });

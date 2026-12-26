@@ -294,7 +294,7 @@ const [
   { parsePresetJson },
   { isRegexSection, parseRegexImportJson },
   { convertTavernRegexList, fromTavernPreset, parseHelperScriptImportJson, toTavernPreset, toTavernRegex },
-  { withHelperScriptIds },
+  { normalizeScriptButtons, withHelperScriptIds },
   { readableMvuData },
   worldInfoMod,
   { parseLorebookJson, scanLorebooks },
@@ -1399,6 +1399,7 @@ export const server = new McpServer({
 export const TRUSTED_CONNECT_DOMAINS: readonly string[] = [
   'https://raw.githubusercontent.com',
   'https://objects.githubusercontent.com',
+  'https://release-assets.githubusercontent.com',
   'https://cdnjs.cloudflare.com',
   'https://cdn.jsdelivr.net',
   'https://testingcf.jsdelivr.net',
@@ -2716,14 +2717,18 @@ registerAppAction(
     description: 'Save the native worldbook document after checking its revision and any card binding.',
     inputSchema: {
       ...worldbookSelectorSchema,
-      revision: z.string(), jsonText: z.string().optional(), uploadId: z.string().optional(),
+      revision: z.string().optional(),
+      createIfMissing: z.boolean().optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ revision, jsonText, uploadId, ...selector }) => {
+  async ({ revision, createIfMissing, jsonText, uploadId, ...selector }) => {
     const embedded = resolveEmbeddedWorldInfoTarget(selector);
     if (embedded) {
       const { card, book, entry, index } = embedded;
+      if (!revision) throw new Error('保存内嵌世界书条目时须提供 revision');
       if (serializeEmbeddedWorldInfo(card.id, entry).revision !== revision) throw new Error('世界书条目已被其他操作修改，请重新读取');
       const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfoEntry>[2];
       const updated = applyNativeWorldInfoEntry(book, entry, document);
@@ -2736,14 +2741,45 @@ registerAppAction(
       return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: savedRevision } };
     }
     const { bookName, bookId, cardId } = selector;
-    const target = resolveWorldInfoTarget({ bookId, bookName, cardId });
+    const trimmedBookName = typeof bookName === 'string' ? bookName.trim() : undefined;
+    const target = resolveWorldInfoTarget({ bookId, bookName: trimmedBookName, cardId });
+    if (!target) {
+      if (createIfMissing === true && bookId === undefined && trimmedBookName) {
+        const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
+        const baseBook = parseLorebookJson({ name: trimmedBookName, entries: {} }, trimmedBookName);
+        const created = applyNativeWorldInfo(baseBook, document);
+        storage.saveLorebook(created);
+        syncAppResourceMetadata();
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: {
+            saved: true,
+            created: true,
+            bookId: created.id,
+            bookName: created.name,
+            revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(created))),
+            worldbookNames: listAvailableWorldbookNames(),
+          },
+        };
+      }
+      if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
+      throw new Error('找不到要保存的世界书');
+    }
     if (bookId === undefined && cardId === undefined) throw new Error('按名称保存世界书时须提供当前角色 ID');
-    if (!target) throw new Error('找不到要保存的世界书');
+    if (!revision) throw new Error('保存现有世界书时须提供 revision');
     if (worldInfoRevision(JSON.stringify(nativeWorldInfo(target.book))) !== revision) throw new Error('世界书已被其他操作修改，请重新预览');
     const document = parseJsonText(uploadId ? consumeUploadPayload(uploadId) : jsonText ?? '') as Parameters<typeof applyNativeWorldInfo>[1];
     const next = applyNativeWorldInfo(target.book, document);
     target.save(next);
-    return { content: [{ type: 'text', text: 'ok' }], structuredContent: { saved: true, revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))) } };
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: {
+        saved: true,
+        bookName: target.book.name,
+        revision: worldInfoRevision(JSON.stringify(nativeWorldInfo(next))),
+        worldbookNames: listAvailableWorldbookNames(),
+      },
+    };
   },
 );
 
@@ -2754,14 +2790,16 @@ registerAppAction(
     description: 'Persist worldbook entry updates triggered by JS-Slash-Runner worldbook APIs (replaceWorldbook / updateWorldbookWith / createWorldbookEntries / deleteWorldbookEntries).',
     inputSchema: {
       bookName: z.string(),
-      entries: z.array(z.record(z.string(), z.unknown())),
+      entries: z.array(z.record(z.string(), z.unknown())).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
       allowEmpty: z.boolean().optional(),
       cardId: z.string().optional(),
       receiptOnly: z.boolean().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ bookName, entries, allowEmpty, cardId, receiptOnly }) => {
+  async ({ bookName, entries, jsonText, uploadId, allowEmpty, cardId, receiptOnly }) => {
     const config = storage.getConfig();
     if (cardId !== undefined && (config.activeCardId ?? '') !== cardId) {
       return {
@@ -2769,11 +2807,23 @@ registerAppAction(
         content: [{ type: 'text', text: '角色已切换，已取消过期的世界书写入' }],
       };
     }
+    const rawEntries = uploadId
+      ? parseJsonText(consumeUploadPayload(uploadId))
+      : jsonText !== undefined
+        ? parseJsonText(jsonText)
+        : entries;
+    if (
+      !Array.isArray(rawEntries) ||
+      rawEntries.some((item) => !item || typeof item !== 'object' || Array.isArray(item))
+    ) {
+      throw new Error('世界书条目数据无效：entries 必须为对象数组');
+    }
+    const entryRecords = rawEntries as Record<string, unknown>[];
     const previous = findBoundWorldbook(bookName)?.book.entries ?? [];
     const byUid = new Map(previous.map(e => [e.uid, e]));
     const normalizedEntries = JSON.parse(
       JSON.stringify(
-        entries.map((e, idx) => {
+        entryRecords.map((e, idx) => {
           const normalized = normalizeSandboxEntryToLorebookEntry(e, idx);
           const prior = byUid.get(normalized.uid);
           return { ...prior, ...normalized };
@@ -3721,6 +3771,218 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'global helper script deleted' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+type ScriptTreeScope = 'global' | 'preset' | 'character';
+
+function getScopedHelperScriptsWithIds(type: ScriptTreeScope): Array<TavernHelperScript & { id: string }> {
+  const config = storage.getConfig();
+  const globalHelpers = storage.getGlobalHelperScripts();
+  const activePreset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+  const activeCard = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+  const presetHelpers = activePreset?.tavernHelperScripts ?? [];
+  const cardHelpers = activeCard?.tavernHelperScripts ?? [];
+  const combined = withHelperScriptIds([
+    ...globalHelpers,
+    ...presetHelpers,
+    ...cardHelpers,
+  ]);
+  if (type === 'global') {
+    return combined.slice(0, globalHelpers.length);
+  }
+  if (type === 'preset') {
+    return combined.slice(globalHelpers.length, globalHelpers.length + presetHelpers.length);
+  }
+  return combined.slice(globalHelpers.length + presetHelpers.length);
+}
+
+function toScriptTreeNode(s: TavernHelperScript & { id: string }): Record<string, unknown> {
+  return {
+    type: 'script',
+    id: s.id,
+    name: s.name,
+    content: s.content,
+    info: s.info ?? '',
+    enabled: s.enabled !== false,
+    button: s.button
+      ? { enabled: s.button.enabled !== false, buttons: normalizeScriptButtons(s.button.buttons) }
+      : { enabled: true, buttons: [] },
+    data: s.data && typeof s.data === 'object' && !Array.isArray(s.data) ? s.data : {},
+  };
+}
+
+function flattenScriptTreeNodes(rawTrees: unknown[]): TavernHelperScript[] {
+  const out: TavernHelperScript[] = [];
+  const walk = (nodes: unknown[], parentEnabled: boolean, depth: number): void => {
+    if (depth > 16 || !Array.isArray(nodes)) return;
+    for (const item of nodes) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+      const node = item as Record<string, unknown>;
+      const nodeEnabled = parentEnabled && node.enabled !== false;
+      if (node.type === 'folder') {
+        const children = Array.isArray(node.scripts)
+          ? node.scripts
+          : Array.isArray(node.children)
+            ? node.children
+            : [];
+        walk(children, nodeEnabled, depth + 1);
+        continue;
+      }
+      if (node.type !== 'script' && typeof node.content !== 'string') {
+        if (Array.isArray(node.scripts)) {
+          walk(node.scripts, nodeEnabled, depth + 1);
+        }
+        continue;
+      }
+      const content = typeof node.content === 'string' ? node.content : '';
+      const id = typeof node.id === 'string' && node.id.trim() ? node.id.trim() : undefined;
+      const name =
+        typeof node.name === 'string' && node.name.trim()
+          ? node.name
+          : id ?? `Unnamed Script ${out.length + 1}`;
+      const info = typeof node.info === 'string' ? node.info : undefined;
+      const rawButton =
+        node.button && typeof node.button === 'object' && !Array.isArray(node.button)
+          ? (node.button as Record<string, unknown>)
+          : undefined;
+      const button = rawButton
+        ? {
+            enabled: rawButton.enabled !== false,
+            buttons: normalizeScriptButtons(rawButton.buttons),
+          }
+        : undefined;
+      const data =
+        node.data && typeof node.data === 'object' && !Array.isArray(node.data)
+          ? (node.data as Record<string, unknown>)
+          : undefined;
+      out.push({
+        ...(id !== undefined ? { id } : {}),
+        name,
+        content,
+        enabled: nodeEnabled,
+        ...(info !== undefined ? { info } : {}),
+        ...(button ? { button } : {}),
+        ...(data && Object.keys(data).length > 0 ? { data } : {}),
+      });
+    }
+  };
+  walk(rawTrees, true, 0);
+  return out;
+}
+
+function canonicalizeHelperScriptsForCompare(list: readonly TavernHelperScript[]) {
+  return list.map((s) => ({
+    id: s.id ?? '',
+    name: s.name,
+    content: s.content,
+    enabled: s.enabled !== false,
+    info: s.info ?? '',
+    button: s.button
+      ? { enabled: s.button.enabled !== false, buttons: normalizeScriptButtons(s.button.buttons) }
+      : { enabled: true, buttons: [] },
+    data: s.data && typeof s.data === 'object' && !Array.isArray(s.data) ? s.data : {},
+  }));
+}
+
+registerAppAction(
+  'story_app_get_script_trees',
+  {
+    title: 'Get Script Trees',
+    description: 'Fetch TavernHelper script trees for global, preset, or character scope with sandbox-stable IDs.',
+    inputSchema: {
+      type: z.enum(['global', 'preset', 'character']),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ type }) => {
+    const trees = getScopedHelperScriptsWithIds(type).map(toScriptTreeNode);
+    return {
+      content: [{ type: 'text', text: 'ok' }],
+      structuredContent: { ok: true, type, trees },
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_replace_script_trees',
+  {
+    title: 'Replace Script Trees',
+    description: 'Replace TavernHelper scripts for global, preset, or character scope from ScriptTree nodes.',
+    inputSchema: {
+      type: z.enum(['global', 'preset', 'character']),
+      trees: z.array(z.record(z.string(), z.unknown())).optional(),
+      jsonText: z.string().optional(),
+      uploadId: z.string().optional(),
+      receiptOnly: z.boolean().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ type, trees, jsonText, uploadId, receiptOnly }) => {
+    const rawTrees = uploadId
+      ? parseJsonText(consumeUploadPayload(uploadId))
+      : jsonText !== undefined
+        ? parseJsonText(jsonText)
+        : trees;
+    if (!Array.isArray(rawTrees)) {
+      throw new Error('脚本树数据无效：trees 必须为数组');
+    }
+    const next = flattenScriptTreeNodes(rawTrees);
+    const existingWithIds = getScopedHelperScriptsWithIds(type);
+
+    let changed = false;
+    if (type === 'global') {
+      const existing = storage.getGlobalHelperScripts();
+      changed =
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existing), canonicalizeHelperScriptsForCompare(next)) &&
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existingWithIds), canonicalizeHelperScriptsForCompare(next));
+      if (changed) {
+        storage.saveGlobalHelperScripts(next);
+        syncAppResourceMetadata();
+      }
+    } else if (type === 'preset') {
+      const config = storage.getConfig();
+      const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+      if (!preset) {
+        throw new Error('当前未选择激活的预设，无法保存预设脚本');
+      }
+      const existing = preset.tavernHelperScripts ?? [];
+      changed =
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existing), canonicalizeHelperScriptsForCompare(next)) &&
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existingWithIds), canonicalizeHelperScriptsForCompare(next));
+      if (changed) {
+        storage.savePreset({ ...preset, tavernHelperScripts: next });
+        syncAppResourceMetadata();
+      }
+    } else {
+      const config = storage.getConfig();
+      const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+      if (!card) {
+        throw new Error('当前未选择激活的角色卡，无法保存角色脚本');
+      }
+      const existing = card.tavernHelperScripts ?? [];
+      changed =
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existing), canonicalizeHelperScriptsForCompare(next)) &&
+        !isDeepStrictEqual(canonicalizeHelperScriptsForCompare(existingWithIds), canonicalizeHelperScriptsForCompare(next));
+      if (changed) {
+        storage.saveCard({ ...card, tavernHelperScripts: next });
+        syncAppResourceMetadata();
+      }
+    }
+
+    const normalizedTrees = receiptOnly
+      ? undefined
+      : getScopedHelperScriptsWithIds(type).map(toScriptTreeNode);
+    return {
+      content: [{ type: 'text', text: changed ? 'script trees saved' : 'script trees unchanged' }],
+      structuredContent: {
+        ok: true,
+        changed,
+        type,
+        count: next.length,
+        ...(receiptOnly ? {} : { trees: normalizedTrees }),
+      },
     };
   },
 );

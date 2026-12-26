@@ -28,7 +28,10 @@ import { isHelperScriptImportJson, parseHelperScriptImportJson } from '../src/co
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import {
   createAutoCardUpdaterBridge,
+  createResilientPublicReadFetch,
   createStApiFetch,
+  PUBLIC_READONLY_RETRY_HOSTS,
+  resolveEffectiveHostBaseUrl,
   rewriteManagedExtensionModuleJs,
   rewriteStInternalModuleScript,
 } from '../src/ui/st-api-proxy.js';
@@ -1112,5 +1115,291 @@ describe('SillyTavern full compatibility upgrades', () => {
     expect(clean).not.toContain('@import');
     expect(clean).not.toContain('evil.example');
     expect(clean).toContain('.ok { color: #333; }');
+  });
+
+  it('returns world_names from /api/settings/get and HTTP 200 empty entries from /api/worldinfo/get for missing books', async () => {
+    const fakeOriginal = (async () => new Response('not-handled', { status: 404 })) as typeof fetch;
+    const books = new Map<string, Record<string, unknown>>([
+      ['ExistingBook', { entries: { '0': { uid: 0, comment: 'Entry0', content: 'hello' } } }],
+    ]);
+
+    const wrappedWithNames = createStApiFetch(
+      fakeOriginal,
+      {
+        getApp: () => null,
+        readWorldInfo: async (name) => (books.get(name) as any) ?? null,
+        saveWorldInfo: async (name, data) => {
+          books.set(name, data as unknown as Record<string, unknown>);
+        },
+        getWorldbookNames: () => Array.from(books.keys()),
+        getActiveCard: () => ({ id: 'ark', name: '明日方舟' }),
+        getChatSlots: () => [],
+        getChatBuffer: () => [],
+      },
+      'https://local.tavern/',
+    );
+
+    const settingsRes = await wrappedWithNames('/api/settings/get', { method: 'POST', body: '{}' });
+    expect(settingsRes.status).toBe(200);
+    const settingsJson = (await settingsRes.json()) as { settings: string; world_names: string[] };
+    expect(Array.isArray(settingsJson.world_names)).toBe(true);
+    expect(settingsJson.world_names).toEqual(['ExistingBook']);
+    expect(() => JSON.parse(settingsJson.settings)).not.toThrow();
+
+    // Missing book must return HTTP 200 { entries: {} } (matching native SillyTavern)
+    const missingWiRes = await wrappedWithNames('/api/worldinfo/get', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'NonExistentBook' }),
+    });
+    expect(missingWiRes.status).toBe(200);
+    expect(await missingWiRes.json()).toEqual({ entries: {} });
+
+    // Existing book still returns its entries payload
+    const foundWiRes = await wrappedWithNames('/api/worldinfo/get', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'ExistingBook' }),
+    });
+    expect(foundWiRes.status).toBe(200);
+    expect(await foundWiRes.json()).toEqual({
+      entries: { '0': { uid: 0, comment: 'Entry0', content: 'hello' } },
+    });
+
+    // Omitting getWorldbookNames still returns an empty array for world_names
+    const wrappedWithoutNames = createStApiFetch(
+      fakeOriginal,
+      {
+        getApp: () => null,
+        readWorldInfo: async () => null,
+        saveWorldInfo: async () => {},
+        getActiveCard: () => null,
+        getChatSlots: () => [],
+        getChatBuffer: () => [],
+      },
+      'https://local.tavern/',
+    );
+    const defaultSettingsRes = await wrappedWithoutNames('/api/settings/get', { method: 'POST', body: '{}' });
+    expect(defaultSettingsRes.status).toBe(200);
+    expect((await defaultSettingsRes.json()).world_names).toEqual([]);
+  });
+
+  it('resolves effective host base URL across about:srcdoc, scf.usercontent.goog origins, and null fallback', () => {
+    expect(resolveEffectiveHostBaseUrl('about:srcdoc', 'https://abc.scf.usercontent.goog')).toBe(
+      'https://abc.scf.usercontent.goog/',
+    );
+    expect(resolveEffectiveHostBaseUrl('about:srcdoc', 'null')).toBe('https://tavern.local/');
+    expect(resolveEffectiveHostBaseUrl('about:srcdoc', undefined)).toBe('https://tavern.local/');
+    expect(resolveEffectiveHostBaseUrl('', '')).toBe('https://tavern.local/');
+    expect(resolveEffectiveHostBaseUrl('http://127.0.0.1:43123/app/index.html', 'null')).toBe(
+      'http://127.0.0.1:43123/app/index.html',
+    );
+  });
+
+  it('routes full URLs and worldinfo/list, worldinfo/delete, and settings/get when createStApiFetch is initialized with about:srcdoc', async () => {
+    const passthroughUrls: string[] = [];
+    const fakeOriginal = (async (input: RequestInfo | URL) => {
+      passthroughUrls.push(String(input));
+      return new Response('passthrough', { status: 200 });
+    }) as typeof fetch;
+
+    const books = new Map<string, Record<string, unknown>>([
+      ['明日方舟剧情世界书', { entries: { '0': { uid: 0, comment: '年表', content: 'v1.4' } } }],
+      ['明日方舟v0.6', { entries: { '0': { uid: 0, comment: '干员', content: '阿米娅' } } }],
+    ]);
+    const deletedNames: string[] = [];
+
+    const stFetch = createStApiFetch(
+      fakeOriginal,
+      {
+        getApp: () => null,
+        readWorldInfo: async (name) => (books.get(name) as any) ?? null,
+        saveWorldInfo: async (name, data) => {
+          books.set(name, data as unknown as Record<string, unknown>);
+        },
+        deleteWorldInfo: async (name) => {
+          deletedNames.push(name);
+          return books.delete(name);
+        },
+        getWorldbookNames: () => Array.from(books.keys()),
+        getPresetNames: () => ['双马尾预设', '纯净写作预设'],
+        getActiveCard: () => ({ id: 'ark', name: '明日方舟' }),
+        getChatSlots: () => [],
+        getChatBuffer: () => [],
+      },
+      'about:srcdoc',
+    );
+
+    // Full synthetic https://tavern.local/api/* URLs route cleanly even with baseUrl = 'about:srcdoc'
+    const wiGetRes = await stFetch('https://tavern.local/api/worldinfo/get', {
+      method: 'POST',
+      body: JSON.stringify({ name: '明日方舟剧情世界书' }),
+    });
+    expect(wiGetRes.status).toBe(200);
+    expect(await wiGetRes.json()).toEqual({
+      entries: { '0': { uid: 0, comment: '年表', content: 'v1.4' } },
+    });
+
+    const wiListRes = await stFetch('https://tavern.local/api/worldinfo/list', {
+      method: 'POST',
+      body: '{}',
+    });
+    expect(wiListRes.status).toBe(200);
+    expect(await wiListRes.json()).toEqual([
+      { file_id: '明日方舟剧情世界书', name: '明日方舟剧情世界书', extensions: {} },
+      { file_id: '明日方舟v0.6', name: '明日方舟v0.6', extensions: {} },
+    ]);
+
+    const settingsRes = await stFetch('https://tavern.local/api/settings/get', {
+      method: 'POST',
+      body: '{}',
+    });
+    expect(settingsRes.status).toBe(200);
+    const settingsBody = (await settingsRes.json()) as {
+      settings: string;
+      world_names: string[];
+      openai_setting_names: string[];
+      enable_extensions: boolean;
+    };
+    expect(settingsBody.world_names).toEqual(['明日方舟剧情世界书', '明日方舟v0.6']);
+    expect(settingsBody.openai_setting_names).toEqual(['双马尾预设', '纯净写作预设']);
+    expect(settingsBody.enable_extensions).toBe(true);
+
+    const badDeleteRes = await stFetch('/api/worldinfo/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: '   ' }),
+    });
+    expect(badDeleteRes.status).toBe(400);
+
+    const okDeleteRes = await stFetch('https://tavern.local/api/worldinfo/delete', {
+      method: 'POST',
+      body: JSON.stringify({ name: '明日方舟v0.6' }),
+    });
+    expect(okDeleteRes.status).toBe(200);
+    expect(await okDeleteRes.text()).toBe('OK');
+    expect(deletedNames).toEqual(['明日方舟v0.6']);
+
+    // Also verify window.origin ('https://abc.scf.usercontent.goog') full URL routing when baseUrl = 'about:srcdoc'
+    vi.stubGlobal('window', { origin: 'https://abc.scf.usercontent.goog', extension_settings: { demo: 1 } });
+    try {
+      const scfListRes = await stFetch('https://abc.scf.usercontent.goog/api/worldinfo/list', {
+        method: 'POST',
+        body: '{}',
+      });
+      expect(scfListRes.status).toBe(200);
+      expect(await scfListRes.json()).toEqual([
+        { file_id: '明日方舟剧情世界书', name: '明日方舟剧情世界书', extensions: {} },
+      ]);
+
+      const scfGetRes = await stFetch('https://abc.scf.usercontent.goog/api/worldinfo/get', {
+        method: 'POST',
+        body: JSON.stringify({ name: '明日方舟剧情世界书' }),
+      });
+      expect(scfGetRes.status).toBe(200);
+      expect(await scfGetRes.json()).toEqual({
+        entries: { '0': { uid: 0, comment: '年表', content: 'v1.4' } },
+      });
+
+      // External CDN/GitHub URLs are passed straight through untouched
+      const extRes = await stFetch('https://raw.githubusercontent.com/org/repo/main/meta.json', {
+        method: 'GET',
+      });
+      expect(extRes.status).toBe(200);
+      expect(passthroughUrls).toEqual(['https://raw.githubusercontent.com/org/repo/main/meta.json']);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('retries transient 503 Backend.max_conn reached on trusted public GET/HEAD without retrying POST, 404, or untrusted hosts', async () => {
+    expect(PUBLIC_READONLY_RETRY_HOSTS).toContain('raw.githubusercontent.com');
+    expect(PUBLIC_READONLY_RETRY_HOSTS).toContain('api.github.com');
+
+    // 1. Transient 503 Backend.max_conn reached on raw.githubusercontent.com GET -> succeeds on retry
+    const seenCalls: Array<{ url: string; init?: RequestInit }> = [];
+    let rawAttempt = 0;
+    const resilientOk = createResilientPublicReadFetch(
+      (async (input: RequestInfo | URL, init?: RequestInit) => {
+        seenCalls.push({ url: String(input), init });
+        rawAttempt += 1;
+        if (rawAttempt === 1) {
+          return new Response('Error 503 Backend.max_conn reached', {
+            status: 503,
+            statusText: 'Backend.max_conn reached',
+          });
+        }
+        return Response.json({ version: '3.23', ok: true });
+      }) as typeof fetch,
+      { maxRetries: 2, delaysMs: [5, 10] },
+    );
+
+    const customInit: RequestInit = { method: 'GET', headers: { Accept: 'application/json' } };
+    const recovered = await resilientOk(
+      'https://raw.githubusercontent.com/Author/Repo/main/release.json',
+      customInit,
+    );
+    expect(recovered.status).toBe(200);
+    expect(await recovered.json()).toEqual({ version: '3.23', ok: true });
+    expect(seenCalls).toHaveLength(2);
+    expect(seenCalls[0].init).toBe(customInit);
+    expect(seenCalls[1].init).toBe(customInit);
+
+    // 2. Does NOT retry POST even on 503 to raw.githubusercontent.com
+    let postCalls = 0;
+    const resilientPost = createResilientPublicReadFetch(
+      (async () => {
+        postCalls += 1;
+        return new Response('503', { status: 503 });
+      }) as typeof fetch,
+      { maxRetries: 2, delaysMs: [5, 10] },
+    );
+    const postRes = await resilientPost('https://raw.githubusercontent.com/Author/Repo/main/release.json', {
+      method: 'POST',
+      body: '{}',
+    });
+    expect(postRes.status).toBe(503);
+    expect(postCalls).toBe(1);
+
+    // 3. Does NOT retry 404 on raw.githubusercontent.com
+    let notFoundCalls = 0;
+    const resilient404 = createResilientPublicReadFetch(
+      (async () => {
+        notFoundCalls += 1;
+        return new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+      { maxRetries: 2, delaysMs: [5, 10] },
+    );
+    const res404 = await resilient404('https://raw.githubusercontent.com/Author/Repo/main/missing.json');
+    expect(res404.status).toBe(404);
+    expect(notFoundCalls).toBe(1);
+
+    // 4. Does NOT retry untrusted hosts or non-HTTPS URLs even on 503
+    let untrustedCalls = 0;
+    const resilientUntrusted = createResilientPublicReadFetch(
+      (async () => {
+        untrustedCalls += 1;
+        return new Response('503', { status: 503 });
+      }) as typeof fetch,
+      { maxRetries: 2, delaysMs: [5, 10] },
+    );
+    expect((await resilientUntrusted('https://untrusted.example.com/data.json')).status).toBe(503);
+    expect((await resilientUntrusted('http://raw.githubusercontent.com/Author/Repo/main/release.json')).status).toBe(503);
+    expect(untrustedCalls).toBe(2);
+
+    // 5. Aborts immediately during retry delay when caller AbortSignal fires
+    let abortCalls = 0;
+    const abortCtrl = new AbortController();
+    const resilientAbort = createResilientPublicReadFetch(
+      (async () => {
+        abortCalls += 1;
+        setTimeout(() => abortCtrl.abort(new Error('caller-cancelled')), 5);
+        return new Response('503', { status: 503 });
+      }) as typeof fetch,
+      { maxRetries: 2, delaysMs: [200, 500] },
+    );
+    await expect(
+      resilientAbort('https://raw.githubusercontent.com/Author/Repo/main/release.json', {
+        signal: abortCtrl.signal,
+      }),
+    ).rejects.toThrow(/caller-cancelled|aborted/i);
+    expect(abortCalls).toBe(1);
   });
 });

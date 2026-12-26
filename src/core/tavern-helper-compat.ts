@@ -170,6 +170,25 @@ function findUniqueHelperByName(
   return undefined;
 }
 
+function normalizeTrimStrings(rawVal: unknown, fallback?: RegexScript): string[] | undefined {
+  if (Array.isArray(rawVal)) {
+    return rawVal.length === 0 && fallback && fallback.trimStrings === undefined
+      ? undefined
+      : rawVal.map(String);
+  }
+  if (typeof rawVal === 'string') {
+    const lines = rawVal
+      .split(/\r?\n/)
+      .map((line) => line.trim())
+      .filter(Boolean);
+    if (lines.length === 0) {
+      return fallback && fallback.trimStrings !== undefined ? [] : undefined;
+    }
+    return lines;
+  }
+  return fallback?.trimStrings;
+}
+
 export function fromTavernRegex(
   raw: Partial<TavernRegex> & Record<string, unknown>,
   fallback?: RegexScript,
@@ -195,7 +214,11 @@ export function fromTavernRegex(
       disabled: obj.disabled !== undefined ? Boolean(obj.disabled) : Boolean(fallback?.disabled),
       placement,
       strictPlacement,
-      trimStrings: Array.isArray(obj.trimStrings) ? obj.trimStrings.map(String) : fallback?.trimStrings,
+      trimStrings: Array.isArray(obj.trimStrings)
+        ? obj.trimStrings.map(String)
+        : typeof obj.trimStrings === 'string'
+          ? normalizeTrimStrings(obj.trimStrings, fallback)
+          : fallback?.trimStrings,
       markdownOnly: obj.markdownOnly !== undefined ? Boolean(obj.markdownOnly) : Boolean(fallback?.markdownOnly),
       promptOnly: obj.promptOnly !== undefined ? Boolean(obj.promptOnly) : Boolean(fallback?.promptOnly),
       runOnEdit: obj.runOnEdit !== undefined ? Boolean(obj.runOnEdit) : fallback?.runOnEdit,
@@ -235,11 +258,7 @@ export function fromTavernRegex(
   const id = isSyntheticSlotId ? undefined : (rawId ?? fallback?.id);
   const rawScriptName = obj.script_name !== undefined && obj.script_name !== null ? String(obj.script_name) : '';
   const scriptName = rawScriptName || fallback?.scriptName || (id ? `未命名-${id}` : 'Unnamed Regex');
-  const trimStrings = Array.isArray(obj.trim_strings)
-    ? (obj.trim_strings.length === 0 && fallback && fallback.trimStrings === undefined
-        ? undefined
-        : obj.trim_strings.map(String))
-    : fallback?.trimStrings;
+  const trimStrings = normalizeTrimStrings(obj.trim_strings, fallback);
   const runOnEdit =
     obj.run_on_edit !== undefined
       ? (obj.run_on_edit === false && fallback && fallback.runOnEdit === undefined ? undefined : Boolean(obj.run_on_edit))
