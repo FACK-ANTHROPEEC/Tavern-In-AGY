@@ -4,6 +4,13 @@ import { callAppTool, type AppRpcClient } from './app-rpc';
 const storageKey = 'tavern:panelFullscreenShortcut';
 const choices = ['', 'Alt+Shift+F', 'Ctrl+Shift+F', 'Alt+Shift+Enter', 'F9', 'F10'];
 
+export function fullscreenErrorMessage(error: unknown) {
+  const message = String(error);
+  return message.includes('Unknown app action: story_app_toggle_fullscreen')
+    ? '更新后请重启酒馆 MCP 服务。打开「插件 → 已安装 → TavernInAGY → MCP」，在 tavern-in-agy 右侧选择「更多操作 → 重启」。'
+    : message;
+}
+
 export function matchesFullscreenKey(e: KeyboardEvent, shortcut: string) {
   if (!shortcut || e.repeat || e.isComposing || e.metaKey || e.defaultPrevented) return false;
   const target = e.target as HTMLElement | null;
@@ -34,8 +41,9 @@ export function usePanelFullscreen(
       if (result.isError) throw new Error(result.content?.[0]?.type === 'text' ? result.content[0].text : '全屏失败');
       setMessage('');
     } catch (error) {
-      setMessage(String(error));
-      notify(String(error));
+      const detail = fullscreenErrorMessage(error);
+      setMessage(detail);
+      notify(detail);
     } finally {
       busy.current = false;
     }

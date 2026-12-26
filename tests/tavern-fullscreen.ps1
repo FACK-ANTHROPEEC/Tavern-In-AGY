@@ -16,6 +16,16 @@ function Test-Fit($x, $y, $width, $height, $edge, $header) {
     if ((Get-PanelAdjustment $final $screen $screen).ErrorPixels -ne 0) { throw 'Unstable fit' }
 }
 
+foreach ($case in @(@(96,5), @(144,8), @(192,10))) {
+    $display = [Drawing.Rectangle]::new(-2560, 0, 2560, 1440)
+    $target = Get-PanelTarget $display $case[0]
+    $pad = $case[1]
+    if ($target.Left -ne -2560-$pad -or $target.Top -ne -$pad -or
+        $target.Right -ne $pad -or $target.Bottom -ne 1440+$pad -or $display.Width -ne 2560) {
+        throw "Unexpected fullscreen overscan at DPI $($case[0])"
+    }
+}
+
 Test-Fit 0 0 1920 1080 8 46
 Test-Fit -2560 0 2560 1440 12 69
 Test-Fit 1920 -480 3840 2160 16 92

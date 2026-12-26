@@ -34,7 +34,12 @@ function Get-PanelAdjustment($window, $panel, $screen, $lastWindow, $lastPanel) 
     }
 }
 
-# Dot sourcing exposes just the geometry function for headless tests.
+function Get-PanelTarget([Drawing.Rectangle]$screen, [int]$dpi) {
+    $inset = [int][Math]::Ceiling(5 * [Math]::Max(96, $dpi) / 96.0)
+    return [Drawing.Rectangle]::Inflate($screen, $inset, $inset)
+}
+
+# Dot sourcing exposes the geometry functions for headless tests.
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = 'Stop'
 Add-Type -AssemblyName UIAutomationClient,System.Windows.Forms
@@ -42,6 +47,7 @@ Add-Type @"
 using System;
 using System.Runtime.InteropServices;
 public static class TavernFit {
+ [DllImport("user32.dll")] public static extern uint GetDpiForWindow(IntPtr h);
  [DllImport("gdi32.dll")] public static extern IntPtr CreateRectRgn(int x,int y,int r,int b);
  [DllImport("gdi32.dll")] public static extern bool DeleteObject(IntPtr r);
  [DllImport("user32.dll")] public static extern int GetWindowRgn(IntPtr h,IntPtr r);
@@ -92,6 +98,8 @@ function Show-TavernPanel($h, $root) {
         throw '请先还原窗口。 Restore the window first.'
     }
     $screen = [System.Windows.Forms.Screen]::FromHandle($h).Bounds
+    # Overscan the rounded webview, but clip the host to the physical monitor.
+    $target = Get-PanelTarget $screen ([TavernFit]::GetDpiForWindow($h))
     # WS_EX_TOPMOST, HWND_TOPMOST and HWND_NOTOPMOST
     $oldZ = if ([TavernFit]::GetWindowLong($h, -20) -band 8) { -1 } else { -2 }
     if ($Verify) { $null = [TavernFit]::SetForegroundWindow($h); Start-Sleep -Milliseconds 250 }
@@ -129,7 +137,7 @@ function Show-TavernPanel($h, $root) {
                 try {
                     if (!$doc) { throw '找不到酒馆面板。 Panel unavailable.' }
                     $panel = $doc.Current.BoundingRectangle
-                    $fit = Get-PanelAdjustment $window $panel $screen $lastWindow $lastPanel
+                    $fit = Get-PanelAdjustment $window $panel $target $lastWindow $lastPanel
                     break
                 } catch {
                     if ($sample -ge 5) { throw }

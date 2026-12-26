@@ -1,8 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { matchesFullscreenKey } from '../src/ui/PanelFullscreen';
+import { fullscreenErrorMessage, matchesFullscreenKey } from '../src/ui/PanelFullscreen';
 import { BLOCKED_COMPANION_ACTIONS } from '../src/agy/companion-web';
 
 describe('panel fullscreen', () => {
+  it('explains how to restart an outdated MCP server and preserves unrelated errors', () => {
+    const stale = new Error('Unknown app action: story_app_toggle_fullscreen');
+    expect(fullscreenErrorMessage(stale)).toContain('更多操作 → 重启');
+    expect(fullscreenErrorMessage('Panel unavailable')).toBe('Panel unavailable');
+  });
+
   const key = { code: 'KeyF', altKey: true, shiftKey: true } as KeyboardEvent;
   it('only responds to the selected shortcut', () => {
     expect(matchesFullscreenKey(key, 'Alt+Shift+F')).toBe(true);

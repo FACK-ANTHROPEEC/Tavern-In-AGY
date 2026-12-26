@@ -170,6 +170,8 @@ npm run install:plugin
 
 ### Windows 面板全屏（实验性）
 
+**更新插件后请重启酒馆的 MCP 服务**。在 Antigravity 打开「插件 → 已安装 → TavernInAGY → MCP」，点击 `tavern-in-agy` 右侧的「更多操作 → 重启」。仅刷新面板不会重载后台，旧服务可能报 `Unknown app action: story_app_toggle_fullscreen`。
+
 在桌面插件的 **状态与设置 → 外观与阅读 → 面板全屏** 点击「切换全屏」，也可选择快捷键（默认关闭）。在酒馆的非输入区域按快捷键切换，按 Esc 或切换窗口退出。宿主可能会优先处理部分按键。
 
 此功能按需通过 Windows PowerShell 5.1 和 UI 自动化临时调整、裁剪并置顶前台 Antigravity 窗口，使酒馆填满所在屏幕。全屏时使用分栏布局隐藏主对话浮动输入框，退出时尝试恢复原窗口。若宿主布局不兼容，请先还原面板并拉宽酒馆。仅限桌面端，手机伴侣无法调用。

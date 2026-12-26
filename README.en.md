@@ -172,6 +172,8 @@ npm run install:plugin
 
 ### Windows panel fullscreen (experimental)
 
+**Restart the TavernInAGY MCP server after updating the plugin.** In Antigravity, open Plugins → Installed → TavernInAGY → MCP, then choose More actions → Restart next to `tavern-in-agy`. Refreshing the panel alone leaves the old server running and can cause `Unknown app action: story_app_toggle_fullscreen`.
+
 In the desktop plugin, choose **Status & Settings → Appearance & Reading → Panel Fullscreen**. Use the toggle button or select a shortcut (off by default). Shortcuts work outside text fields in the reader unless intercepted by the host. Press Esc or switch windows to exit.
 
 On demand, Windows PowerShell 5.1 and UI Automation resize, clip and temporarily pin the foreground Antigravity window to fit its display. Split view hides the floating host composer. The plugin attempts to restore the previous layout on exit. If fitting fails, restore the panel and widen it before retrying. Companion Web cannot invoke this action.
