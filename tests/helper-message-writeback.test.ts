@@ -342,6 +342,28 @@ describe('/trigger plumbing', () => {
     expect(slashCmds(posted)).toEqual([]);
   });
 
+  it('accepts tavern:slashResult from originalParent even when helperRuntime proxies window.parent', async () => {
+    const vm = await import('node:vm');
+    const boot = bootShim({ chat: CHAT, helperRuntime: true });
+    const realParent = boot.context.window.parent;
+    const sandbox = vm.createContext(boot.context);
+    vm.runInContext(boot.shimJs, sandbox);
+    const win = boot.context.window as Record<string, any>;
+    // Simulate PR #24 parentProxy replacement on window.parent while evt.source remains originalParent
+    Object.defineProperty(win, 'parent', { get: () => new Proxy(realParent, {}), configurable: true });
+    const TH = win.TavernHelper as Record<string, any>;
+    const sent = TH.triggerSlash('/setinput proxy-ack || /trigger');
+    const slash = boot.posted.find(msg => msg.type === 'tavern:slash')!;
+    expect(slash?.triggerText).toBe('proxy-ack');
+    for (const listener of boot.listeners) {
+      listener({
+        data: { type: 'tavern:slashResult', widgetId: slash.widgetId, requestId: slash.requestId, ok: true },
+        source: realParent,
+      });
+    }
+    expect(await sent).toBe('');
+  });
+
   it('drops staged text once a floor is actually sent, so a later /trigger never resends it', async () => {
     const { TH, posted, hostEvent } = await runShim({ chat: CHAT });
     await TH.triggerSlash('/setinput 旧的一句');

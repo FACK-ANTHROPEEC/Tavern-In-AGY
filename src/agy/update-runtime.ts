@@ -123,6 +123,7 @@ function libCandidates(fileName: string): string[] {
   if (envRoot) candidates.push(path.resolve(envRoot, 'lib', fileName));
   const baseDir = path.dirname(fileURLToPath(import.meta.url));
   candidates.push(path.resolve(baseDir, '../../lib', fileName));
+  candidates.push(path.resolve(baseDir, '../../../lib', fileName));
   return Array.from(new Set(candidates));
 }
 
@@ -162,7 +163,15 @@ export function resolvePluginRoot(baseDir?: string): string {
   const envRoot = (process.env.TAVERN_PLUGIN_ROOT || '').trim();
   if (envRoot) return path.resolve(envRoot);
   const dir = baseDir || path.dirname(fileURLToPath(import.meta.url));
-  return path.resolve(dir, '../..');
+  const twoUp = path.resolve(dir, '../..');
+  if (fs.existsSync(path.join(twoUp, 'project.json')) || fs.existsSync(path.join(twoUp, 'lib'))) {
+    return twoUp;
+  }
+  const threeUp = path.resolve(dir, '../../..');
+  if (fs.existsSync(path.join(threeUp, 'project.json')) || fs.existsSync(path.join(threeUp, 'lib'))) {
+    return threeUp;
+  }
+  return twoUp;
 }
 
 const directFetch: UpdateFetchLike = async (url, init) => {

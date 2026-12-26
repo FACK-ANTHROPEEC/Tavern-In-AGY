@@ -2817,7 +2817,7 @@ export function AppView() {
   }
 
   async function prepareReplay(turn: StoryTurnItem | undefined) {
-    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current || swiping.current) return;
+    if (!turn || !canMessage || rollingBack || pendingSend || sendingRef.current || swiping.current || updateFlowLocked) return;
     setRollingBack(true);
     try {
       const ok = await callTool('story_app_rollback_turn', { turnId: turn.turnId, inclusive: false });
@@ -5456,7 +5456,7 @@ export function AppView() {
   }
 
   async function swipeReply(direction: -1 | 1) {
-    if (!data || swiping.current || pendingSend || sendingRef.current) return;
+    if (!data || swiping.current || pendingSend || sendingRef.current || updateFlowLocked) return;
     swiping.current = true;
     setRollingBack(true);
     try {
@@ -5484,7 +5484,7 @@ export function AppView() {
 
   const readerArrowEnabled = Boolean(
     tab === 'chat' && data && !data.panelPreview && activeCard && canMessage &&
-    !pendingSend && !rollingBack && !editingOpening && !editingTurnId && !jumpingGreeting,
+    !pendingSend && !rollingBack && !updateFlowLocked && !editingOpening && !editingTurnId && !jumpingGreeting,
   );
   const readerArrowHandlerRef = useRef<(event: KeyboardEvent) => void>(() => {});
   readerArrowHandlerRef.current = (event: KeyboardEvent) => {

@@ -216,7 +216,9 @@ export function MvuZodRuntimeHost({
         } else if (action?.action === 'setInput' && onSetInput) {
           onSetInput(action.text);
         } else {
-          onNotice?.('当前面板无法执行这条助手指令。');
+          if (typeof msg.requestId === 'string' || action?.action === 'send' || action?.action === 'setInput') {
+            onNotice?.('当前面板无法执行这条助手指令。');
+          }
           reply(false);
         }
       } else if (msg.type === 'tavern:restartHelperRuntime') {

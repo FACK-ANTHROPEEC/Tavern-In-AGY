@@ -425,4 +425,33 @@ describe('installPlugin recovery marker lifecycle', () => {
     expect(fs.statSync(p.config).mtimeMs).toBe(mtimeBefore);
     expect(fs.readFileSync(path.join(p.installed, 'dist', 'agy', 'mcp-server.js'), 'utf8')).toContain('1.0.0');
   });
+
+  it('removes extra files written during failed in-place promotion rollback', async () => {
+    const home = makeTempDir('tavern-rec-inplace-rollback-');
+    await installPlugin({ source: makeSource('1.0.0'), home });
+    const p = maintenancePaths(home);
+    const v2Source = makeSource('1.1.0');
+    fs.mkdirSync(path.join(v2Source, 'dist', 'agy', 'chunks'), { recursive: true });
+    fs.writeFileSync(path.join(v2Source, 'dist', 'agy', 'chunks', 'new-chunk.js'), 'export const x = 2;', 'utf8');
+
+    let caught: any = null;
+    try {
+      await installPlugin({
+        source: v2Source,
+        home,
+        forceInPlace: true,
+        afterPromote: ({ paths }) => {
+          fs.writeFileSync(path.join(paths.installed, 'partial-leftover.tmp'), 'leftover', 'utf8');
+          throw new Error('simulated mid-install failure');
+        },
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught?.message).toBe('simulated mid-install failure');
+    expect(caught?.rolledBack).toBe(true);
+    expect(fs.readFileSync(path.join(p.installed, 'dist', 'agy', 'mcp-server.js'), 'utf8')).toContain('1.0.0');
+    expect(fs.existsSync(path.join(p.installed, 'partial-leftover.tmp'))).toBe(false);
+    expect(fs.existsSync(path.join(p.installed, 'dist', 'agy', 'chunks', 'new-chunk.js'))).toBe(false);
+  });
 });

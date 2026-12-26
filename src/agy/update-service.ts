@@ -482,6 +482,7 @@ export function readProjectConfig(): { githubUrl: string } | null {
   if (envRoot) candidates.push(path.join(path.resolve(envRoot), 'project.json'));
   try {
     candidates.push(fileURLToPath(new URL('../../project.json', import.meta.url)));
+    candidates.push(fileURLToPath(new URL('../../../project.json', import.meta.url)));
   } catch {
     // ignore URL resolution failure
   }

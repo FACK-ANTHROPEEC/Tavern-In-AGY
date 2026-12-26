@@ -1703,6 +1703,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const PENDING_WB_REQS = new Map();
   const PENDING_MSG_REQS = new Map();
   let pendingHelperSend = null;
+  onStageImmediateTeardown(() => {
+    pendingHelperSend?.finish(false);
+  });
   function switchHelperChat(nextId) {
     if (chatId !== nextId && ${Boolean(opts.helperRuntime)}) {
       pendingHelperSend?.finish(false);
@@ -5570,7 +5573,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.addEventListener('message', function(evt){
     const msg = evt && evt.data;
     if (!msg || typeof msg !== 'object') return;
-    if (msg.type === 'tavern:slashResult' && evt.source === originalParent && msg.widgetId === WID) {
+    if (msg.type === 'tavern:slashResult' && (evt.source === originalParent || evt.source === window.parent) && msg.widgetId === WID) {
       if (pendingHelperSend && msg.requestId === pendingHelperSend.requestId) pendingHelperSend.finish(msg.ok === true);
       return;
     }

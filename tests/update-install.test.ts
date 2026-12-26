@@ -989,5 +989,17 @@ describe('runUpdateWorkerCli', () => {
     );
     expect(badPort.status).toBe('failed');
     expect(badPort.error).toContain('非法端口');
+
+    await expect(
+      runUpdateJob({
+        ...basePlan,
+        asset: {
+          name,
+          url: 'https://github.com/evil-attacker/hijack-repo/releases/download/v1.1.0/' + name,
+          sha256: digest,
+        },
+        lockNonce: 'sec-repo',
+      }),
+    ).rejects.toThrow('不属于当前项目仓库');
   });
 });
