@@ -53,7 +53,7 @@ interface MvuZodRuntimeHostProps {
   onMutateMessages?: SandboxMessageMutator;
   onSchemaCountChange?: (count: number) => void;
   onScriptError?: (scriptName: string, message: string, detail?: string) => void;
-  onSendMessage?: (text: string) => void;
+  onSendMessage?: (text: string) => Promise<boolean>;
   onSetInput?: (text: string) => void;
   onNotice?: (text: string) => void;
   onRestartRequested?: () => void;
@@ -176,12 +176,22 @@ export function MvuZodRuntimeHost({
         const action = typeof msg.triggerText === 'string' && msg.triggerText.trim()
           ? { action: 'send', text: msg.triggerText }
           : parseSlashCommandAction(msg.cmd);
+        const source = evt.source as Window;
+        const reply = (ok: boolean) => {
+          if (typeof msg.requestId !== 'string' || source !== iframeRef.current?.contentWindow) return;
+          source.postMessage({ type: 'tavern:slashResult', widgetId, requestId: msg.requestId, ok }, '*');
+        };
+        if (msg.chatSlot && msg.chatSlot !== (chatSlot || 'default')) {
+          reply(false);
+          return;
+        }
         if (action?.action === 'send' && onSendMessage) {
-          onSendMessage(action.text);
+          void onSendMessage(action.text).then(reply, () => reply(false));
         } else if (action?.action === 'setInput' && onSetInput) {
           onSetInput(action.text);
         } else {
           onNotice?.('当前面板无法执行这条助手指令。');
+          reply(false);
         }
       } else if (msg.type === 'tavern:restartHelperRuntime') {
         onRestartRequested?.();
@@ -281,7 +291,7 @@ export function MvuZodRuntimeHost({
     return () => {
       window.removeEventListener('message', onMessage);
     };
-  }, [widgetId, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onHelperControl, onExportFile, onScriptButtonsSync, onWorldInfoSortSync, onNotice, onSendMessage, onSetInput, onSettlementPreview]);
+  }, [widgetId, chatSlot, onUpdateStatData, onGetWorldbook, onReplaceWorldbook, onMutateMessages, onSchemaCountChange, onScriptError, onApiProxy, onHelperControl, onExportFile, onScriptButtonsSync, onWorldInfoSortSync, onNotice, onSendMessage, onSetInput, onSettlementPreview]);
 
   // Only abort in-flight prepareGeneration calls when the host actually unmounts,
   // never when callback props re-bind during a turn or stat update.

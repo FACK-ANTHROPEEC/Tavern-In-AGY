@@ -1044,6 +1044,14 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const WORLDBOOK_CACHE = new Map();
   const PENDING_WB_REQS = new Map();
   const PENDING_MSG_REQS = new Map();
+  let pendingHelperSend = null;
+  function switchHelperChat(nextId) {
+    if (chatId !== nextId && ${Boolean(opts.helperRuntime)}) {
+      pendingHelperSend?.finish(false);
+      clearVirtualComposerInput();
+    }
+    chatId = nextId;
+  }
   let wbReqSeq = 0;
   let msgReqSeq = 0;
   if (Array.isArray(WORLDBOOKS)) {
@@ -2469,6 +2477,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       } else if (/^\\/trigger\\b/i.test(part)) {
         // SillyTavern's /trigger sends whatever is currently in the composer. Card scripts almost
         // always reach here right after createChatMessages(), /setinput, or #send_textarea.value = ...
+        if (pendingHelperSend) return undefined;
         let staged = String(STAGED_INPUT || '');
         if (!staged.trim()) {
           try {
@@ -2486,7 +2495,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         if (!staged.trim()) {
           if (${Boolean(opts.helperRuntime)}) {
-            window.alert('剧场没有收到行动文本，请输入内容或重新选择选项。');
+            window.alert('未收到待发送的文本，请先输入内容或重新选择选项。');
             return undefined;
           }
           console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
@@ -2511,8 +2520,28 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       forwarded.push(part);
     }
     if (forwarded.length > 0) {
+      const msg = { widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') };
+      if (triggerText) {
+        // postMessage only queues the command. Do not report success until the host accepts it.
+        const requestId = 'trigger-' + (++msgReqSeq) + '-' + Date.now();
+        const ok = await new Promise(resolve => {
+          const finish = accepted => {
+            clearTimeout(timer);
+            pendingHelperSend = null;
+            resolve(accepted);
+          };
+          const timer = setTimeout(() => {
+            finish(false);
+            window.alert('发送结果未知，请先核对主窗口，避免重复发送。');
+          }, 210000); // Allow the desktop prepareGeneration timeout (195 s) plus transport time.
+          pendingHelperSend = { requestId, finish };
+          try { window.parent.postMessage({ ...msg, triggerText, requestId, chatSlot: chatId }, '*'); }
+          catch { finish(false); window.alert('消息未能发往宿主。'); }
+        });
+        return ok ? lastResult : undefined;
+      }
       try {
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || '), ...(triggerText ? { triggerText } : {}) }, '*');
+        window.parent.postMessage(msg, '*');
       } catch(e){}
     }
     return lastResult;
@@ -4554,6 +4583,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.addEventListener('message', function(evt){
     const msg = evt && evt.data;
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'tavern:slashResult' && evt.source === window.parent && msg.widgetId === WID) {
+      if (pendingHelperSend && msg.requestId === pendingHelperSend.requestId) pendingHelperSend.finish(msg.ok === true);
+      return;
+    }
     if (msg.type === 'tavern:previewSettlement') {
       if (!${Boolean(opts.helperRuntime && opts.previewSettlement)} || evt.source !== window.parent ||
           !writeTurnId || msg.turnId !== writeTurnId) return;
@@ -4702,7 +4735,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     if (msg.type === 'tavern:chatChanged') {
       localExtras.clear();
       SCOPED_VARS.chat = {};
-      chatId = msg.chatId || 'default';
+      switchHelperChat(msg.chatId || 'default');
       emitLocal(tavern_events.CHAT_CHANGED, [chatId]);
       return;
     }
@@ -4733,7 +4766,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       return;
     }
     if (msg.type === 'tavern:statSync' && msg.statData && typeof msg.statData === 'object') {
-      if (typeof msg.chatSlot === 'string') chatId = msg.chatSlot;
+      if (typeof msg.chatSlot === 'string') switchHelperChat(msg.chatSlot);
       if (typeof msg.activeGreetingIndex === 'number') writeGreetingIndex = msg.activeGreetingIndex;
       // P1-1: Sync latest turn into mutable CHAT & LAST_MESSAGE_ID before firing turn events
       const hadPendingUser = CHAT.some(function(m){ return Boolean(m && m.__pendingUser); });
