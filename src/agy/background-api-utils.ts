@@ -1,12 +1,19 @@
 import type { AnalyzerGenParams } from '../core/analyzer-config.js';
 import type { PeriodicAnalyzerConfig } from '../core/types.js';
+import { beginInProcessActivity } from './update-activity.js';
 
 /** Per-story serialization queue so concurrent external_api runs (TableDB + RUBY + manual) never race on disk writes. */
 const externalRunQueues = new Map<string, Promise<unknown>>();
 
 export function enqueueStoryWork<T>(storyKey: string, fn: () => Promise<T>): Promise<T> {
   const prev = externalRunQueues.get(storyKey) ?? Promise.resolve();
-  const next = prev.catch(() => undefined).then(fn);
+  // Counted from enqueue time (queued or running): an install must not start while external-API
+  // background work is pending. Released when this task settles, including on rejection.
+  const release = beginInProcessActivity('background-api');
+  const next = prev
+    .catch(() => undefined)
+    .then(() => fn())
+    .finally(() => release());
   externalRunQueues.set(
     storyKey,
     next.finally(() => {

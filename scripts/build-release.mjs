@@ -41,6 +41,11 @@ const INSTALLER_COPY_FILES = [
   'lib/atomic-fs.mjs',
   'lib/package.mjs',
   'lib/lifecycle.mjs',
+  'lib/proxy-detect.mjs',
+  'lib/proxy-fetch.mjs',
+  'lib/activity-probe.mjs',
+  'lib/update-manager.mjs',
+  'scripts/update-worker.mjs',
 ];
 
 function copyItem(from, to) {
