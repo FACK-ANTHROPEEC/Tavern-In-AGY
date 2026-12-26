@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 
 interface BootOptions {
+  helperRuntime?: boolean;
   chat: Array<{ mes: string; is_user: boolean; is_system?: boolean; is_hidden?: boolean; tavernTurnIndex?: number }>;
   currentMessageId?: number;
   statData?: Record<string, unknown>;
@@ -10,6 +11,7 @@ interface BootOptions {
 
 function bootShim(options: BootOptions) {
   const doc = buildSandboxedSrcDoc('<div id="ok"></div>', {
+    helperRuntime: options.helperRuntime,
     widgetId: 'w-test-writeback',
     charName: 'Alice',
     userName: 'Master',
@@ -259,6 +261,20 @@ describe('/trigger plumbing', () => {
 
     await TH.triggerSlash('/trigger');
     expect(slashCmds(posted)).toContain('/send 公布赏金');
+  });
+
+  it('keeps literal delimiters and reports an empty second helper trigger', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT, helperRuntime: true });
+    const text = '向左 || 向右';
+    const created = TH.createChatMessages([{ role: 'user', message: text }]);
+    const request = posted.find(msg => msg.type === 'tavern:mutateMessages');
+    reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: true }] });
+    await created;
+    await TH.triggerSlash('/trigger');
+    expect(posted.find(msg => msg.type === 'tavern:slash')?.triggerText).toBe(text);
+    expect(await TH.triggerSlash('/trigger')).toBeUndefined();
+    expect(slashCmds(posted)).toHaveLength(1);
+    expect(posted.some(msg => msg.type === 'tavern:alert')).toBe(true);
   });
 
   it('folds a preceding /setinput into the send instead of letting it win dispatch', async () => {

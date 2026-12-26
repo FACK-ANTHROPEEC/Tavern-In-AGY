@@ -4718,6 +4718,19 @@ export function AppView() {
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
+        onSetInput={readOnly ? undefined : (text) => {
+          composerTextRef.current = text;
+          setComposerText(text);
+        }}
+        onSendMessage={readOnly ? undefined : (text) => {
+          if (sendingRef.current || pendingSend) {
+            setHelperNotice('上一轮仍在处理中，本次行动未发送。');
+          } else if (!canMessage || !appRef.current) {
+            setHelperNotice('尚未连接到主对话，本次行动未发送。');
+          } else {
+            void sendTextToChat(text);
+          }
+        }}
         onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}
