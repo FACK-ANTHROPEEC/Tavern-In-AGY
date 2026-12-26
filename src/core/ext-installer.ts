@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, execFileSync } from 'node:child_process';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -422,6 +422,99 @@ function isNoProxyTarget(hostname: string, port: number, env: NodeJS.ProcessEnv 
   return false;
 }
 
+export interface WindowsSystemProxyConfig {
+  httpProxyUrl?: string;
+  proxyOverride?: string;
+}
+
+/**
+ * Parses `reg query "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"`
+ * output to detect an active Windows System Proxy (e.g. Clash / v2rayN) when the MCP child
+ * process does not inherit `HTTPS_PROXY` / `HTTP_PROXY` environment variables.
+ */
+export function parseWindowsRegistryProxyOutput(stdout: string): WindowsSystemProxyConfig | null {
+  const enableMatch = /\bProxyEnable\s+REG_DWORD\s+(0x[0-9a-f]+|\d+)/i.exec(stdout);
+  if (!enableMatch) return null;
+  const enabledVal = enableMatch[1].toLowerCase().startsWith('0x')
+    ? parseInt(enableMatch[1], 16)
+    : Number(enableMatch[1]);
+  if (!Number.isFinite(enabledVal) || enabledVal === 0) return null;
+
+  const serverMatch = /\bProxyServer\s+REG_SZ\s+([^\r\n]+)/i.exec(stdout);
+  const rawServer = serverMatch?.[1]?.trim() ?? '';
+  if (!rawServer) return null;
+
+  let chosen = '';
+  if (rawServer.includes('=')) {
+    const map = new Map<string, string>();
+    for (const part of rawServer.split(';')) {
+      const eqIdx = part.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const scheme = part.slice(0, eqIdx).trim().toLowerCase();
+      const val = part.slice(eqIdx + 1).trim();
+      if (scheme && val) map.set(scheme, val);
+    }
+    chosen = map.get('https') || map.get('http') || '';
+  } else {
+    chosen = rawServer;
+  }
+  if (!chosen) return null;
+  const withScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(chosen) ? chosen : `http://${chosen}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    const overrideMatch = /\bProxyOverride\s+REG_SZ\s+([^\r\n]+)/i.exec(stdout);
+    return {
+      httpProxyUrl: parsed.toString(),
+      proxyOverride: overrideMatch?.[1]?.trim() || undefined,
+    };
+  } catch {
+    return null;
+  }
+}
+
+let cachedWinSystemProxy: { expiresAt: number; value: WindowsSystemProxyConfig | null } | null = null;
+
+function readWindowsSystemProxyCached(): WindowsSystemProxyConfig | null {
+  if (process.platform !== 'win32' || process.env.VITEST) return null;
+  const now = Date.now();
+  if (cachedWinSystemProxy && cachedWinSystemProxy.expiresAt > now) {
+    return cachedWinSystemProxy.value;
+  }
+  let value: WindowsSystemProxyConfig | null = null;
+  try {
+    const stdout = execFileSync(
+      'reg',
+      ['query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings'],
+      { encoding: 'utf8', timeout: 1500, windowsHide: true },
+    );
+    value = parseWindowsRegistryProxyOutput(stdout);
+  } catch {
+    value = null;
+  }
+  cachedWinSystemProxy = { expiresAt: now + 10_000, value };
+  return value;
+}
+
+function isWindowsProxyOverrideTarget(hostname: string, rawOverride?: string): boolean {
+  if (!rawOverride || !rawOverride.trim()) return false;
+  const hostLower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  for (const token of rawOverride.split(';')) {
+    const entry = token.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '<local>') {
+      if (!hostLower.includes('.')) return true;
+      continue;
+    }
+    const escaped = entry.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+    if (new RegExp(`^${escaped}$`, 'i').test(hostLower)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function resolveOutboundHttpsProxyUrl(
   targetUrl: URL,
   env: NodeJS.ProcessEnv = process.env,
@@ -436,18 +529,31 @@ export function resolveOutboundHttpsProxyUrl(
     env.http_proxy ||
     '';
   const trimmed = raw.trim();
-  if (!trimmed) return null;
-  const withScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed)
-    ? trimmed
-    : `http://${trimmed}`;
-  try {
-    const parsed = new URL(withScheme);
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (!parsed.hostname) return null;
-    return parsed;
-  } catch {
-    return null;
+  if (trimmed) {
+    const withScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed)
+      ? trimmed
+      : `http://${trimmed}`;
+    try {
+      const parsed = new URL(withScheme);
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+      if (!parsed.hostname) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
   }
+  // Fallback to Windows System Proxy (Clash / v2rayN) only when querying the real process env.
+  if (env === process.env) {
+    const sysProxy = readWindowsSystemProxyCached();
+    if (sysProxy?.httpProxyUrl && !isWindowsProxyOverrideTarget(host, sysProxy.proxyOverride)) {
+      try {
+        return new URL(sysProxy.httpProxyUrl);
+      } catch {
+        return null;
+      }
+    }
+  }
+  return null;
 }
 
 const defaultDnsLookup: DnsLookupAllFn = async (hostname: string) => {
@@ -843,6 +949,11 @@ function openProxyConnectTunnel(
     }, timeoutMs);
 
     proxyReq.on('connect', (res, socket, head) => {
+      // Attach an error handler immediately so a post-CONNECT RST before tls.connect attaches
+      // can never emit an uncaught 'error' event and crash the MCP server process.
+      socket.on('error', () => {
+        // Handled downstream by the TLS/HTTPS request error listener or socket teardown.
+      });
       if (settled) {
         socket.destroy();
         return;
@@ -860,6 +971,17 @@ function openProxyConnectTunnel(
       }
       settled = true;
       resolve(socket);
+    });
+
+    proxyReq.on('response', (res) => {
+      res.resume();
+      finishErr(new Error(`代理服务器拒绝隧道连接 (HTTP ${res.statusCode ?? 0})`));
+    });
+
+    proxyReq.on('close', () => {
+      if (!settled) {
+        finishErr(new Error('代理隧道连接在握手完成前意外关闭'));
+      }
     });
 
     proxyReq.on('error', (err) => {
@@ -925,11 +1047,20 @@ const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
         ...(tunnelSocket
           ? {
               agent: false,
-              createConnection: () =>
-                tls.connect({
+              createConnection: () => {
+                const tlsSocket = tls.connect({
                   socket: tunnelSocket,
                   servername: net.isIP(hostUnbracketed) === 0 ? hostUnbracketed : undefined,
-                }),
+                });
+                tunnelSocket.on('error', (err) => {
+                  if (!tlsSocket.destroyed) tlsSocket.destroy(err);
+                  finishErr(err instanceof Error ? err : new Error(String(err)));
+                });
+                tlsSocket.on('error', (err) => {
+                  finishErr(err instanceof Error ? err : new Error(String(err)));
+                });
+                return tlsSocket;
+              },
             }
           : pins.length > 0
             ? {
@@ -1098,6 +1229,22 @@ async function fetchSafeHttps(
 
 const defaultGitExec: GitExecFn = (args, opts) =>
   new Promise<{ stdout: string; stderr: string }>((resolve, reject) => {
+    const env: NodeJS.ProcessEnv = {
+      ...process.env,
+      GIT_TERMINAL_PROMPT: '0',
+      GCM_INTERACTIVE: 'never',
+      GIT_LFS_SKIP_SMUDGE: '1',
+    };
+    const hasExplicitProxy = Boolean(
+      env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy,
+    );
+    if (!hasExplicitProxy) {
+      const sysProxy = readWindowsSystemProxyCached();
+      if (sysProxy?.httpProxyUrl) {
+        env.HTTPS_PROXY = sysProxy.httpProxyUrl;
+        env.HTTP_PROXY = sysProxy.httpProxyUrl;
+      }
+    }
     execFile(
       'git',
       args,
@@ -1106,12 +1253,7 @@ const defaultGitExec: GitExecFn = (args, opts) =>
         timeout: opts.timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
-        env: {
-          ...process.env,
-          GIT_TERMINAL_PROMPT: '0',
-          GCM_INTERACTIVE: 'never',
-          GIT_LFS_SKIP_SMUDGE: '1',
-        },
+        env,
       },
       (err, stdout, stderr) => {
         if (err) {

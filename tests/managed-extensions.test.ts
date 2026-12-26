@@ -18,6 +18,7 @@ import {
   extractZipBufferSafe,
   isClashFakeIpAddress,
   parseExtensionInstallUrl,
+  parseWindowsRegistryProxyOutput,
   resolveOutboundHttpsProxyUrl,
   type DnsLookupAllFn,
   type GitExecFn,
@@ -331,6 +332,40 @@ describe('managed ST extensions: URL parser & SSRF security boundaries', () => {
       assertSafeRemoteExtensionUrl('https://127.0.0.1/ext.zip', { allowProxyBypassDns: true }),
     ).rejects.toThrow(/安全拦截/);
     vi.unstubAllEnvs();
+
+    // Windows System Proxy registry output parser (Clash / v2rayN)
+    expect(
+      parseWindowsRegistryProxyOutput(
+        [
+          'HKEY_CURRENT_USER\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings',
+          '    ProxyEnable    REG_DWORD    0x1',
+          '    ProxyServer    REG_SZ    127.0.0.1:7897',
+          '    ProxyOverride    REG_SZ    localhost;127.*;<local>',
+        ].join('\r\n'),
+      ),
+    ).toEqual({
+      httpProxyUrl: 'http://127.0.0.1:7897/',
+      proxyOverride: 'localhost;127.*;<local>',
+    });
+    expect(
+      parseWindowsRegistryProxyOutput(
+        [
+          '    ProxyEnable    REG_DWORD    0x1',
+          '    ProxyServer    REG_SZ    http=127.0.0.1:8080;https=127.0.0.1:8443;socks=127.0.0.1:1080',
+        ].join('\r\n'),
+      ),
+    ).toEqual({
+      httpProxyUrl: 'http://127.0.0.1:8443/',
+      proxyOverride: undefined,
+    });
+    expect(
+      parseWindowsRegistryProxyOutput(
+        [
+          '    ProxyEnable    REG_DWORD    0x0',
+          '    ProxyServer    REG_SZ    127.0.0.1:7897',
+        ].join('\r\n'),
+      ),
+    ).toBeNull();
 
     // Redirect hop jumping to cloud metadata / private IP / HTTP downgrade must be blocked
     const redirectToMetadataTransport: SingleHopHttpsRequestFn = async (url) => {

@@ -1301,8 +1301,9 @@ export class TavernStorage {
 
   private readonly managedExtScanCache = new Map<
     string,
-    { stamp: string; moduleFiles: string[]; totalAssetBytes: number }
+    { stamp: string; cachedAt: number; moduleFiles: string[]; totalAssetBytes: number }
   >();
+  private static readonly MANAGED_EXT_SCAN_CACHE_TTL_MS = 30_000;
 
   private getManagedExtensionScanStamp(extDir: string, dirMtimeMs: number): string {
     const statMtime = (p: string): number => {
@@ -1321,12 +1322,17 @@ export class TavernStorage {
     dirMtimeMs: number,
   ): { moduleFiles: string[]; totalAssetBytes: number } {
     const stamp = this.getManagedExtensionScanStamp(extDir, dirMtimeMs);
+    const now = Date.now();
     const cached = this.managedExtScanCache.get(extId);
-    if (cached && cached.stamp === stamp) {
+    if (
+      cached &&
+      cached.stamp === stamp &&
+      now - cached.cachedAt < TavernStorage.MANAGED_EXT_SCAN_CACHE_TTL_MS
+    ) {
       return { moduleFiles: cached.moduleFiles, totalAssetBytes: cached.totalAssetBytes };
     }
     const fresh = this.scanManagedExtensionFiles(extDir);
-    this.managedExtScanCache.set(extId, { stamp, ...fresh });
+    this.managedExtScanCache.set(extId, { stamp, cachedAt: now, ...fresh });
     return fresh;
   }
 

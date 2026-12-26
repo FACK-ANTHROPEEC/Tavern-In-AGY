@@ -852,11 +852,35 @@ export function AppView() {
   const extSettingsSaveTimerRef = useRef<number | null>(null);
   const companionPendingIdRef = useRef<string | null>(null);
   const paneIdRef = useRef<string>(
-    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-      ? crypto.randomUUID()
-      : `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+    (() => {
+      const key = 'tavern:relay-pane-id';
+      try {
+        const existing = window.sessionStorage?.getItem(key)?.trim();
+        if (existing) return existing;
+      } catch {
+        // sessionStorage may be blocked in strict sandboxed frames
+      }
+      const created =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      try {
+        window.sessionStorage?.setItem(key, created);
+      } catch {
+        // ignore storage errors
+      }
+      return created;
+    })(),
   );
-  const rpRelayTokenRef = useRef<string | null>(null);
+  const rpRelayTokenRef = useRef<string | null>(
+    (() => {
+      try {
+        return window.sessionStorage?.getItem('tavern:rp-relay-token')?.trim() || null;
+      } catch {
+        return null;
+      }
+    })(),
+  );
   const [relayAuthorized, setRelayAuthorized] = useState<boolean | null>(null);
   const [relayTokenEpoch, setRelayTokenEpoch] = useState<number>(0);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
@@ -1513,6 +1537,11 @@ export function AppView() {
           const nextToken = sc.rpRelayToken.trim();
           if (rpRelayTokenRef.current !== nextToken) {
             rpRelayTokenRef.current = nextToken;
+            try {
+              window.sessionStorage?.setItem('tavern:rp-relay-token', nextToken);
+            } catch {
+              // ignore storage errors
+            }
             setRelayTokenEpoch((n) => n + 1);
           }
         }

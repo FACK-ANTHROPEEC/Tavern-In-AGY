@@ -2939,10 +2939,13 @@ const pendingUploads = new Map<
   }
 >();
 
+const abortedUploadIds = new Map<string, number>();
+const ABORTED_UPLOAD_TTL_MS = 60_000;
+
 let pendingUploadSweepTimer: NodeJS.Timeout | null = null;
 
 function syncPendingUploadSweepTimer(): void {
-  if (pendingUploads.size === 0) {
+  if (pendingUploads.size === 0 && abortedUploadIds.size === 0) {
     if (pendingUploadSweepTimer) {
       clearInterval(pendingUploadSweepTimer);
       pendingUploadSweepTimer = null;
@@ -2958,9 +2961,13 @@ function syncPendingUploadSweepTimer(): void {
 }
 
 function cleanupExpiredUploads(): void {
-  const cutoff = Date.now() - 5 * 60_000;
+  const now = Date.now();
+  const cutoff = now - 5 * 60_000;
   for (const [id, rec] of pendingUploads.entries()) {
     if (rec.updatedAt < cutoff) pendingUploads.delete(id);
+  }
+  for (const [id, expiresAt] of abortedUploadIds.entries()) {
+    if (expiresAt <= now) abortedUploadIds.delete(id);
   }
   syncPendingUploadSweepTimer();
 }
@@ -3015,6 +3022,10 @@ registerAppAction(
       throw new Error(`Upload chunk exceeds limit of ${MAX_UPLOAD_CHUNK_CHARS} characters`);
     }
     cleanupExpiredUploads();
+    const abortedUntil = abortedUploadIds.get(uploadId);
+    if (abortedUntil && abortedUntil > Date.now()) {
+      throw new Error(`Upload session ${uploadId} was aborted due to exceeding safe byte limit`);
+    }
     const existing = pendingUploads.get(uploadId);
     if (!existing && pendingUploads.size >= MAX_PENDING_UPLOADS) {
       throw new Error(`Too many active upload sessions (max ${MAX_PENDING_UPLOADS})`);
@@ -3034,8 +3045,9 @@ registerAppAction(
     if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_GLOBAL_BYTES) {
       if (existing && existing.chunks.size < existing.total) {
         pendingUploads.delete(uploadId);
-        syncPendingUploadSweepTimer();
       }
+      abortedUploadIds.set(uploadId, now + ABORTED_UPLOAD_TTL_MS);
+      syncPendingUploadSweepTimer();
       const limitMiB = Math.round(
         (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES ? MAX_UPLOAD_TOTAL_BYTES : MAX_UPLOAD_GLOBAL_BYTES) /
           (1024 * 1024),
