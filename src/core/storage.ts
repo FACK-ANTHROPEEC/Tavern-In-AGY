@@ -650,6 +650,7 @@ export class TavernStorage {
     }
     // Cascade-remove all per-playthrough artifacts belonging to this card (default + extra slots).
     this.deleteCardScopedFiles('stories', '.jsonl', id);
+    this.deleteCardScopedFiles('stories', '.jsonl.swipes', id);
     this.deleteCardScopedFiles('chat-lorebooks', '.json', id);
     this.deleteCardScopedFiles('analyzer-state', '.json', id);
     this.deleteCardScopedFiles('director', '.json', id);
