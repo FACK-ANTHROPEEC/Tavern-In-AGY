@@ -5901,6 +5901,20 @@ registerAppAction(
 );
 
 registerAppAction(
+  'story_app_toggle_fullscreen',
+  {
+    title: 'Toggle Windows panel fullscreen',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    const { toggleFullscreen } = await import('./panel-fullscreen.js');
+    const active = await toggleFullscreen(__dirname);
+    return { content: [{ type: 'text', text: active ? 'Fullscreen' : 'Restored' }], structuredContent: { active } };
+  },
+);
+
+registerAppAction(
   'story_app_update_companion_web',
   {
     title: 'Update Companion Web PWA Server Settings',

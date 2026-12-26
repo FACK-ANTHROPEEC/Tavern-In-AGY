@@ -170,6 +170,12 @@ npm run install:plugin
 
 ---
 
+### Windows panel fullscreen (experimental)
+
+In the desktop plugin, choose **Status & Settings → Appearance & Reading → Panel Fullscreen**. Use the toggle button or select a shortcut (off by default). Shortcuts work outside text fields in the reader unless intercepted by the host. Press Esc or switch windows to exit.
+
+On demand, Windows PowerShell 5.1 and UI Automation resize, clip and temporarily pin the foreground Antigravity window to fit its display. Split view hides the floating host composer. The plugin attempts to restore the previous layout on exit. If fitting fails, restore the panel and widen it before retrying. Companion Web cannot invoke this action.
+
 ## 🔄 Updating & Uninstalling
 
 ### Update
