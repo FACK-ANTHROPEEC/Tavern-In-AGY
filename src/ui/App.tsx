@@ -569,7 +569,31 @@ const UI_VERSION = '0.14.3';
 
 export const UPLOAD_CHUNK_SIZE = 64 * 1024;
 export const UPLOAD_CHUNK_CONCURRENCY = 4;
+export const MAX_UPLOAD_TOTAL_BYTES = 384 * 1024 * 1024;
 export const CHAT_HISTORY_IMPORT_TIMEOUT_MS = 600_000;
+
+function computeUtf8ByteLengthZeroCopy(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code <= 0x7f) {
+      bytes += 1;
+    } else if (code <= 0x7ff) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        bytes += 4;
+        i += 1;
+        continue;
+      }
+      bytes += 3;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 export function normalizeAppToolTimeout(timeout?: number): { timeout: number } | undefined {
   return typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0
@@ -616,8 +640,21 @@ export async function stageUploadTextWithApp(
   text: string,
   label: string,
   onStatus: (msg: string) => void,
-  opts?: { chunkSize?: number; concurrency?: number; uploadId?: string },
+  opts?: { chunkSize?: number; concurrency?: number; uploadId?: string; maxBytes?: number },
 ): Promise<{ jsonText?: string; uploadId?: string } | null> {
+  const maxBytes = opts?.maxBytes ?? MAX_UPLOAD_TOTAL_BYTES;
+  if (typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0) {
+    // Fast-path: UTF-8 byte length is always in [text.length, text.length * 3], so only
+    // scan when the file could actually exceed `maxBytes` (zero extra buffer allocation).
+    const exceeds =
+      text.length > maxBytes ||
+      (text.length * 3 > maxBytes && computeUtf8ByteLengthZeroCopy(text) > maxBytes);
+    if (exceeds) {
+      const limitMiB = Math.max(1, Math.round(maxBytes / (1024 * 1024)));
+      onStatus(`上传失败: ${label}超过 ${limitMiB} MiB 安全上限，请拆分后再导入`);
+      return null;
+    }
+  }
   const chunkSize = Math.max(1, Math.floor(opts?.chunkSize ?? UPLOAD_CHUNK_SIZE));
   if (text.length <= chunkSize) {
     return { jsonText: text };

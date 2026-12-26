@@ -5,7 +5,7 @@
 - **当前阶段**：**v0.14.3+dev**（本地 `dev` 已合入 PR #23，并与防多窗口手机/IM 抢单修复、4 项实战隐性 Bug 修复融合完毕，已覆写安装至本地插件目录待实测，尚未推送远程或发版）。
 - **最近完成**：
   - **PR #23 合入 + 实战隐性 Bug 加固 (`dev` 本地已提交、未推远端)**：
-    1. 合入 PR #23（CarbonAnime）：解除 >20 MiB 分片上传 / 200 分片 / 128 MiB ST `.jsonl` 聊天记录上限（稀疏 `Map` + 5 分钟滑动续期 + 4 并发 UTF-16 代理对安全上传 + 10 分钟导入超时）；新增原生 ST 风格扩展在线安装（GitHub/Git/ZIP/JS）与一键检查/原位更新；托管扩展执行引擎全面切换为零 `blob:`/`data:`/`eval` 的 CSP 安全内联 `<script type="module">` 图谱执行器（`st-api-proxy.ts` + `export-bridge.ts`）；
+    1. 合入 PR #23（CarbonAnime）：将大文件分片上传与 ST `.jsonl` 导入上限放宽至 **384 MiB 单次 / 512 MiB 全局在途**（稀疏 `Map` + 5 分钟滑动续期 + `unref()` 自动清扫孤儿分片定时器 + 前端零拷贝超限拦截 + 4 并发 UTF-16 代理对安全上传 + 10 分钟导入超时）；新增原生 ST 风格扩展在线安装（GitHub/Git/ZIP/JS）与一键检查/原位更新；托管扩展执行引擎全面切换为零 `blob:`/`data:`/`eval` 的 CSP 安全内联 `<script type="module">` 图谱执行器（`st-api-proxy.ts` + `export-bridge.ts`）；
     2. `src/core/ext-installer.ts`：补齐 **Clash/Mihomo/Sing-box TUN Fake-IP（`198.18.0.0/15`）域名放行**（严格保持字面量裸 IP `https://198.18.x.x/` 拦截及真私网拦截）与零依赖 **HTTP `CONNECT` 代理隧道**（自动识别 `HTTPS_PROXY`/`HTTP_PROXY` 并遵守 `NO_PROXY`，纯代理环境下允许跳过本地可能被污染的 DNS 校验）；
     3. `src/ui/App.tsx`：修复停用单个扩展或关闭总开关时残留 `<style>` / 模块图注册表问题，以及在途异步加载完成后未重检启用状态导致已停用/已删扩展重新注入 DOM 的竞态；
     4. `src/core/storage.ts` + `src/agy/mcp-server.ts`：为 `listManagedExtensions()` 的目录树扫描增加基于 `mtimeMs` 的内存缓存（写删即失效），且 `buildBootstrapPayload({ slimForPanelOpen: true })` 跳过磁盘全扫托管扩展，防止大型多文件源码扩展打穿 `v0.14.3` 秒开优化；

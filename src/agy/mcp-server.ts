@@ -864,6 +864,8 @@ export function isOriginCoveredByResourceDomains(origin: string, domains: Iterab
 const globalHelperOriginsCache = new Map<string, string[]>();
 
 const MAX_UPLOAD_CHUNK_CHARS = 512 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 384 * 1024 * 1024;
+const MAX_UPLOAD_GLOBAL_BYTES = 512 * 1024 * 1024;
 const MAX_PENDING_UPLOADS = 16;
 
 function helperContentHash(content: string): string {
@@ -871,8 +873,11 @@ function helperContentHash(content: string): string {
 }
 
 function assertJsonTextByteLimit(raw: string): string {
-  // Total JSON payload byte cap is intentionally unrestricted; single-frame
-  // transport size is bounded separately by MCP request chunking.
+  if (Buffer.byteLength(raw, 'utf8') > MAX_UPLOAD_TOTAL_BYTES) {
+    throw new Error(
+      `JSON payload exceeds safe byte limit of ${Math.round(MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024))} MiB`,
+    );
+  }
   return raw;
 }
 
@@ -2924,14 +2929,40 @@ registerAppAction(
 
 const pendingUploads = new Map<
   string,
-  { chunks: Map<number, string>; total: number; createdAt: number; updatedAt: number }
+  {
+    chunks: Map<number, string>;
+    chunkBytes: Map<number, number>;
+    totalBytes: number;
+    total: number;
+    createdAt: number;
+    updatedAt: number;
+  }
 >();
+
+let pendingUploadSweepTimer: NodeJS.Timeout | null = null;
+
+function syncPendingUploadSweepTimer(): void {
+  if (pendingUploads.size === 0) {
+    if (pendingUploadSweepTimer) {
+      clearInterval(pendingUploadSweepTimer);
+      pendingUploadSweepTimer = null;
+    }
+    return;
+  }
+  if (!pendingUploadSweepTimer) {
+    pendingUploadSweepTimer = setInterval(() => {
+      cleanupExpiredUploads();
+    }, 60_000);
+    pendingUploadSweepTimer.unref?.();
+  }
+}
 
 function cleanupExpiredUploads(): void {
   const cutoff = Date.now() - 5 * 60_000;
   for (const [id, rec] of pendingUploads.entries()) {
     if (rec.updatedAt < cutoff) pendingUploads.delete(id);
   }
+  syncPendingUploadSweepTimer();
 }
 
 function consumeUploadPayload(uploadId: string): string {
@@ -2956,6 +2987,7 @@ function consumeUploadPayload(uploadId: string): string {
     ordered[i] = part;
   }
   pendingUploads.delete(uploadId);
+  syncPendingUploadSweepTimer();
   return ordered.join('');
 }
 
@@ -2988,12 +3020,35 @@ registerAppAction(
       throw new Error(`Too many active upload sessions (max ${MAX_PENDING_UPLOADS})`);
     }
 
+    const incomingBytes = Buffer.byteLength(data, 'utf8');
+    let currentGlobalBytes = 0;
+    for (const r of pendingUploads.values()) currentGlobalBytes += r.totalBytes;
+
     const now = Date.now();
     const resetSession = !existing || existing.total !== totalChunks;
+    const removedBytes = resetSession
+      ? (existing?.totalBytes ?? 0)
+      : (existing.chunkBytes.get(chunkIndex) ?? 0);
+    const nextSessionBytes = (resetSession ? 0 : existing.totalBytes - removedBytes) + incomingBytes;
+    const nextGlobalBytes = currentGlobalBytes - removedBytes + incomingBytes;
+    if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_GLOBAL_BYTES) {
+      if (existing && existing.chunks.size < existing.total) {
+        pendingUploads.delete(uploadId);
+        syncPendingUploadSweepTimer();
+      }
+      const limitMiB = Math.round(
+        (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES ? MAX_UPLOAD_TOTAL_BYTES : MAX_UPLOAD_GLOBAL_BYTES) /
+          (1024 * 1024),
+      );
+      throw new Error(`Upload payload exceeds safe byte limit of ${limitMiB} MiB`);
+    }
+
     let rec = existing;
     if (!rec || resetSession) {
       rec = {
         chunks: new Map<number, string>(),
+        chunkBytes: new Map<number, number>(),
+        totalBytes: 0,
         total: totalChunks,
         createdAt: now,
         updatedAt: now,
@@ -3002,7 +3057,10 @@ registerAppAction(
     } else {
       rec.updatedAt = now;
     }
+    rec.totalBytes = nextSessionBytes;
+    rec.chunkBytes.set(chunkIndex, incomingBytes);
     rec.chunks.set(chunkIndex, data);
+    syncPendingUploadSweepTimer();
     return {
       content: [{ type: 'text', text: `chunk ${chunkIndex + 1}/${totalChunks}` }],
       structuredContent: { uploadId, received: rec.chunks.size, totalChunks },
