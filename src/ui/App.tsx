@@ -860,6 +860,8 @@ export function AppView() {
   const extSettingsReadyRef = useRef<boolean>(false);
   const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
+  // SSE can beat the HTTP response that identifies this client's queued send.
+  const earlyCompanionFailures = useRef(new Map<string, string>());
   const companionPendingIdRef = useRef<string | null>(null);
   const paneIdRef = useRef<string>(
     (() => {
@@ -1394,6 +1396,14 @@ export function AppView() {
           setCompanionDesktopOnline(ev.desktopRelayOnline);
         }
         if (ev.type === 'send_failed') {
+          if (!ev.id) return;
+          const error = ev.error || '电脑端未能发起演绎，请返回聊天核对。';
+          if (sendingRef.current) {
+            earlyCompanionFailures.current.set(ev.id, error);
+            return;
+          }
+          if (ev.id !== companionPendingIdRef.current || !imPendingRef.current) return;
+          setHelperNotice(error);
           const prevText = imPendingRef.current;
           companionPendingIdRef.current = null;
           setPendingSend(null);
@@ -1401,7 +1411,7 @@ export function AppView() {
             composerTextRef.current = prevText;
             setComposerText(prevText);
           }
-          setStatusMsg(ev.error || '电脑端未能发起本轮演绎，原内容已放回输入框。');
+          setStatusMsg(error);
           return;
         }
         if (ev.type === 'revision') {
@@ -1760,7 +1770,7 @@ export function AppView() {
       canMessage,
   );
   const sendTextToChatRef = useRef<
-    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string }) => Promise<void>) | null
+    ((text: string, origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string }) => Promise<boolean>) | null
   >(null);
 
   const imPendingRef = useRef(pendingSend);
@@ -2014,14 +2024,19 @@ export function AppView() {
 
   async function sendTextToChat(
     rawText: string,
-    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string },
+    origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string; helper?: boolean },
   ) {
     const text = rawText.trim();
-    if (!text || sendingRef.current || pendingSend) return;
+    if (!text) return false;
+    if (sendingRef.current || pendingSend) {
+      if (origin?.helper) setHelperNotice('上一轮仍在处理中，本次行动未发送。');
+      return false;
+    }
     const app = appRef.current;
     if (!app || !canMessage) {
       const msg = '左侧尚未建立对话：请先在左侧发送第一句，再重开或刷新此面板以启用直聊。';
       setStatusMsg(msg);
+      if (origin?.helper) setHelperNotice(msg);
       if (origin?.companionId && app) {
         void callAppTool(app, 'story_app_companion_report_result', {
           id: origin.companionId,
@@ -2029,7 +2044,7 @@ export function AppView() {
           error: msg,
         }).catch(() => undefined);
       }
-      return;
+      return false;
     }
     sendingRef.current = true;
     const useDirector = Boolean(data?.config.directorMode);
@@ -2046,13 +2061,17 @@ export function AppView() {
     setPendingSend(text);
     try {
       if (app instanceof CompanionAppClient) {
-        setStatusMsg('已通过加密通道发送至电脑端 Antigravity，等待落笔并自动同步...');
+        companionPendingIdRef.current = null;
+        setStatusMsg('正在向电脑端提交输入…');
         const delivery = await app.sendCompanionInput(text);
         if (!delivery.ok) {
           throw new Error(delivery.error ?? '电脑端未能接收消息，原指令已放回输入框');
         }
+        const failure = delivery.id && earlyCompanionFailures.current.get(delivery.id);
+        if (failure) throw new Error(failure);
         companionPendingIdRef.current = delivery.id ?? null;
-        return;
+        setStatusMsg('已加入电脑端队列，等待侧栏发起演绎。');
+        return true;
       }
       if (useDirector) {
         // getRandomValues also works in restricted/non-secure iframe contexts where randomUUID is absent.
@@ -2124,6 +2143,7 @@ export function AppView() {
           };
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息，原指令已放回输入框');
+      return true;
     } catch (err) {
       if (submissionId) await callAppTool(app, 'story_app_cancel_submission', { submissionId }).catch(() => {});
       if (submissionIdRef.current === submissionId) submissionIdRef.current = null;
@@ -2132,6 +2152,7 @@ export function AppView() {
       setComposerText(text);
       const errText = err instanceof Error ? err.message : String(err);
       setStatusMsg(`发送失败: ${errText}`);
+      if (origin?.helper) setHelperNotice('发送未确认。' + errText + ' 请返回聊天核对后再试。');
       if (origin?.companionId) {
         void callAppTool(app, 'story_app_companion_report_result', {
           id: origin.companionId,
@@ -2140,7 +2161,9 @@ export function AppView() {
         }).catch(() => undefined);
       }
       emitHostEvent(ST_EVENT_TYPES.GENERATION_STOPPED, []);
+      return false;
     } finally {
+      earlyCompanionFailures.current.clear();
       pendingUserTextRef.current = null;
       sendingRef.current = false;
     }
@@ -4718,6 +4741,11 @@ export function AppView() {
       <MvuZodRuntimeHost
         ref={runtimeRef}
         onNotice={setHelperNotice}
+        onSetInput={readOnly ? undefined : (text) => {
+          composerTextRef.current = text;
+          setComposerText(text);
+        }}
+        onSendMessage={readOnly ? undefined : (text) => sendTextToChat(text, { helper: true })}
         onRestartRequested={() => setRuntimeRevision((r) => r + 1)}
         runtimeRevision={runtimeRevision}
         onReadyChange={setRuntimeReady}

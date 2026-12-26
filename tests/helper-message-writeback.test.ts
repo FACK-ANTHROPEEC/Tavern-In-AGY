@@ -1,7 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 
 interface BootOptions {
+  helperRuntime?: boolean;
   chat: Array<{ mes: string; is_user: boolean; is_system?: boolean; is_hidden?: boolean; tavernTurnIndex?: number }>;
   currentMessageId?: number;
   statData?: Record<string, unknown>;
@@ -10,6 +11,7 @@ interface BootOptions {
 
 function bootShim(options: BootOptions) {
   const doc = buildSandboxedSrcDoc('<div id="ok"></div>', {
+    helperRuntime: options.helperRuntime,
     widgetId: 'w-test-writeback',
     charName: 'Alice',
     userName: 'Master',
@@ -23,7 +25,7 @@ function bootShim(options: BootOptions) {
   const shimJs = doc.slice(firstOpen + '<script>'.length, firstClose);
 
   const posted: Array<Record<string, unknown>> = [];
-  const listeners: Array<(evt: { data: unknown }) => void> = [];
+  const listeners: Array<(evt: { data: unknown; source?: unknown }) => void> = [];
   const fetchCalls: Array<{ url: string; body?: string }> = [];
 
   const parentChat = options.chat.map((row, index) => ({
@@ -100,8 +102,8 @@ async function runShim(options: BootOptions) {
   const sandbox = vm.createContext(boot.context);
   vm.runInContext(boot.shimJs, sandbox);
   const TH = (boot.context.window as Record<string, any>).TavernHelper as Record<string, any>;
-  const reply = (data: Record<string, unknown>) => {
-    for (const listener of boot.listeners) listener({ data });
+  const reply = (data: Record<string, unknown>, source: unknown = boot.context.window.parent) => {
+    for (const listener of boot.listeners) listener({ data, source });
   };
   const hostEvent = (event: string, args: unknown[] = []) => {
     const data = { type: 'tavern:hostEvent', event, args };
@@ -259,6 +261,65 @@ describe('/trigger plumbing', () => {
 
     await TH.triggerSlash('/trigger');
     expect(slashCmds(posted)).toContain('/send 公布赏金');
+  });
+
+  it('keeps literal delimiters and reports an empty second helper trigger', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT, helperRuntime: true });
+    const text = '向左 || 向右';
+    const created = TH.createChatMessages([{ role: 'user', message: text }]);
+    const request = posted.find(msg => msg.type === 'tavern:mutateMessages');
+    reply({ type: 'tavern:mutateMessagesResult', requestId: request?.requestId, results: [{ ok: true }] });
+    await created;
+    const sent = TH.triggerSlash('/trigger');
+    const slash = posted.find(msg => msg.type === 'tavern:slash');
+    expect(slash?.triggerText).toBe(text);
+    reply({ type: 'tavern:slashResult', widgetId: slash?.widgetId, requestId: slash?.requestId, ok: true });
+    expect(await sent).toBe('');
+    expect(await TH.triggerSlash('/trigger')).toBeUndefined();
+    expect(slashCmds(posted)).toHaveLength(1);
+    expect(posted.some(msg => msg.type === 'tavern:alert')).toBe(true);
+  });
+
+  it('does not report success when the companion rejects a helper submission', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT, helperRuntime: true });
+    const sent = TH.triggerSlash('/setinput 测试 || /trigger');
+    const slash = posted.find(msg => msg.type === 'tavern:slash');
+    reply({ type: 'tavern:slashResult', widgetId: slash?.widgetId, requestId: slash?.requestId, ok: false });
+    expect(await sent).toBeUndefined();
+  });
+
+  it('ignores unrelated replies, repeated triggers and late receipts after a slot switch', async () => {
+    const { TH, posted, reply } = await runShim({ chat: CHAT, helperRuntime: true });
+    const first = TH.triggerSlash('/setinput first || /trigger');
+    const slash = posted.find(msg => msg.type === 'tavern:slash')!;
+    const ack = { type: 'tavern:slashResult', widgetId: slash.widgetId, requestId: slash.requestId, ok: true };
+    reply(ack, {});
+    reply({ ...ack, widgetId: 'other' });
+    reply({ ...ack, requestId: 'other' });
+    expect(await TH.triggerSlash('/trigger')).toBeUndefined();
+    expect(slashCmds(posted)).toEqual(['/send first']);
+    reply({ type: 'tavern:chatChanged', chatId: 'next' });
+    expect(await first).toBeUndefined();
+    const next = TH.triggerSlash('/setinput second || /trigger');
+    reply(ack);
+    const latest = posted.filter(msg => msg.type === 'tavern:slash').at(-1)!;
+    expect(latest.chatSlot).toBe('next');
+    reply({ ...ack, requestId: latest.requestId, ok: false });
+    expect(await next).toBeUndefined();
+  });
+
+  it('reports an unknown outcome on timeout without retrying', async () => {
+    vi.useFakeTimers();
+    try {
+      const { TH, posted } = await runShim({ chat: CHAT, helperRuntime: true });
+      const sent = TH.triggerSlash('/setinput once || /trigger');
+      vi.advanceTimersByTime(211_000);
+      expect(await sent).toBeUndefined();
+      expect(slashCmds(posted)).toEqual(['/send once']);
+      expect(posted.some(msg => msg.type === 'tavern:alert')).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('folds a preceding /setinput into the send instead of letting it win dispatch', async () => {
