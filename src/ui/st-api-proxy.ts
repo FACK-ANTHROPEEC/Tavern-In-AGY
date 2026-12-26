@@ -6,6 +6,9 @@ export interface StApiProxyDeps {
   getApp: () => AppRpcClient | null;
   readWorldInfo: (name: string) => Promise<NativeWorldInfo | null>;
   saveWorldInfo: (name: string, data: NativeWorldInfo) => Promise<string | void>;
+  deleteWorldInfo?: (name: string) => Promise<boolean | void>;
+  getWorldbookNames?: () => string[];
+  getPresetNames?: () => string[];
   getActiveCard: () => {
     id: string;
     name: string;
@@ -19,6 +22,160 @@ export interface StApiProxyDeps {
   getChatSlots: () => Array<{ slotId: string; title?: string; turnCount: number; updatedAt?: string }>;
   getChatBuffer: () => Array<Record<string, unknown>>;
   onAfterSaveChat?: () => void;
+}
+
+export function resolveEffectiveHostBaseUrl(baseUri?: string, winOrigin?: string): string {
+  for (const candidate of [baseUri, winOrigin]) {
+    if (typeof candidate !== 'string') continue;
+    const trimmed = candidate.trim();
+    if (!trimmed || !/^https?:\/\//i.test(trimmed)) continue;
+    try {
+      const u = new URL(trimmed);
+      if (u.origin && u.origin !== 'null') {
+        return u.href;
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+  return 'https://tavern.local/';
+}
+
+export const PUBLIC_READONLY_RETRY_HOSTS: readonly string[] = [
+  'api.github.com',
+  'raw.githubusercontent.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'cdn.jsdelivr.net',
+  'testingcf.jsdelivr.net',
+  'fastly.jsdelivr.net',
+  'gcore.jsdelivr.net',
+  'unpkg.com',
+  'esm.sh',
+];
+
+const PUBLIC_READONLY_RETRY_HOST_SET = new Set(PUBLIC_READONLY_RETRY_HOSTS);
+
+async function waitWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (signal?.aborted) {
+    if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted();
+    throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+  }
+  if (ms <= 0) return;
+  await new Promise<void>((resolve, reject) => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const onAbort = () => {
+      if (timer !== null) clearTimeout(timer);
+      signal?.removeEventListener('abort', onAbort);
+      reject(signal?.reason ?? new DOMException('The operation was aborted.', 'AbortError'));
+    };
+    timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export function createResilientPublicReadFetch(
+  nativeFetch: typeof fetch,
+  opts?: { maxRetries?: number; delaysMs?: readonly number[] },
+): typeof fetch {
+  const maxRetries = Math.max(0, Math.trunc(opts?.maxRetries ?? 2));
+  const delays = opts?.delaysMs ?? [400, 1000];
+  return async (input, init) => {
+    if (
+      typeof Request !== 'undefined' &&
+      typeof input === 'object' &&
+      input instanceof Request &&
+      input.bodyUsed
+    ) {
+      return nativeFetch(input, init);
+    }
+
+    const requestObj =
+      typeof Request !== 'undefined' && typeof input === 'object' && input instanceof Request
+        ? input
+        : typeof input === 'object' && input !== null && 'url' in input && !(input instanceof URL)
+          ? (input as Request)
+          : undefined;
+    const method = String(init?.method ?? requestObj?.method ?? 'GET').toUpperCase();
+    if (method !== 'GET' && method !== 'HEAD') {
+      return nativeFetch(input, init);
+    }
+
+    const rawUrl = input instanceof URL ? input.href : (requestObj ? requestObj.url : String(input));
+    let parsedUrl: URL | null = null;
+    try {
+      parsedUrl = input instanceof URL ? input : new URL(rawUrl);
+    } catch {
+      parsedUrl = null;
+    }
+    if (
+      !parsedUrl ||
+      parsedUrl.protocol !== 'https:' ||
+      !PUBLIC_READONLY_RETRY_HOST_SET.has(parsedUrl.hostname.toLowerCase())
+    ) {
+      return nativeFetch(input, init);
+    }
+
+    const signal = init?.signal ?? requestObj?.signal ?? undefined;
+    for (let attempt = 0; ; attempt += 1) {
+      const res = await nativeFetch(input, init);
+      if (
+        attempt >= maxRetries ||
+        (res.status !== 502 && res.status !== 503 && res.status !== 504)
+      ) {
+        return res;
+      }
+      if (signal?.aborted) {
+        if (typeof signal.throwIfAborted === 'function') signal.throwIfAborted();
+        throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
+      let delayMs = delays.length > 0 ? delays[Math.min(attempt, delays.length - 1)] : 400;
+      const retryAfterRaw = res.headers?.get?.('Retry-After')?.trim();
+      if (retryAfterRaw && /^\d+$/.test(retryAfterRaw)) {
+        const seconds = Number.parseInt(retryAfterRaw, 10);
+        if (seconds > 0 && seconds <= 3) {
+          delayMs = seconds * 1000;
+        }
+      }
+      try {
+        void res.body?.cancel?.()?.catch?.(() => {});
+      } catch {
+        // ignore body cancel failure
+      }
+      await waitWithAbort(delayMs, signal);
+    }
+  };
+}
+
+function isAcceptedTargetUrl(target: URL, effectiveBase: URL, rawBaseUrl: string): boolean {
+  const lower = target.origin.toLowerCase();
+  if (
+    lower !== 'null' &&
+    (lower === effectiveBase.origin.toLowerCase() ||
+      lower === 'https://tavern.local' ||
+      lower === 'http://tavern.local')
+  ) {
+    return true;
+  }
+  if (target.protocol && target.host) {
+    try {
+      const rawBase = new URL(rawBaseUrl);
+      if (
+        rawBase.protocol &&
+        rawBase.host &&
+        target.protocol.toLowerCase() === rawBase.protocol.toLowerCase() &&
+        target.host.toLowerCase() === rawBase.host.toLowerCase()
+      ) {
+        return true;
+      }
+    } catch {
+      // ignore invalid rawBaseUrl
+    }
+  }
+  return false;
 }
 
 const USER_MEDIA_ROUTE_PREFIXES: Array<{ prefix: string; kind: 'files' | 'images' }> = [
@@ -41,10 +198,14 @@ function extractRawSameOriginPath(raw: string, baseUrl: string): string | null {
   if (raw.startsWith('/') && !raw.startsWith('//')) {
     return raw.split(/[?#]/, 1)[0];
   }
+  const effectiveBase = resolveEffectiveHostBaseUrl(
+    baseUrl,
+    typeof window !== 'undefined' && typeof window.origin === 'string' ? window.origin : undefined,
+  );
   try {
-    const base = new URL(baseUrl);
+    const base = new URL(effectiveBase);
     const target = new URL(raw, base);
-    if (target.origin !== base.origin) return null;
+    if (!isAcceptedTargetUrl(target, base, baseUrl)) return null;
     if (/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(raw)) {
       return raw.replace(/^[a-zA-Z][a-zA-Z\d+\-.]*:\/\/[^/?#]*/, '').split(/[?#]/, 1)[0] || '/';
     }
@@ -59,13 +220,23 @@ function hasPathTraversalSegment(rawPath: string): boolean {
 }
 
 function extractPathname(raw: string, baseUrl: string): string | null {
+  const effectiveBase = resolveEffectiveHostBaseUrl(
+    baseUrl,
+    typeof window !== 'undefined' && typeof window.origin === 'string' ? window.origin : undefined,
+  );
+  if (raw.startsWith('/') && !raw.startsWith('//')) {
+    try {
+      return new URL(raw, effectiveBase).pathname;
+    } catch {
+      return raw.split(/[?#]/, 1)[0];
+    }
+  }
   try {
-    const base = new URL(baseUrl);
+    const base = new URL(effectiveBase);
     const target = new URL(raw, base);
-    if (target.origin === base.origin) return target.pathname;
+    if (isAcceptedTargetUrl(target, base, baseUrl)) return target.pathname;
     return null;
   } catch {
-    if (raw.startsWith('/') && !raw.startsWith('//')) return raw.split(/[?#]/, 1)[0];
     return null;
   }
 }
@@ -104,16 +275,25 @@ function extractManagedExtensionStaticCandidatePath(raw: string, baseUrl: string
     if ((scheme === 'https' || scheme === 'http') && authority === 'tavern.local') {
       return rawPath;
     }
-    try {
-      const base = new URL(baseUrl);
-      if (
-        `${scheme}://${authority}` === base.origin.toLowerCase() ||
-        (`${scheme}:` === base.protocol.toLowerCase() && authority === base.host.toLowerCase())
-      ) {
-        return rawPath;
+    const effectiveBase = resolveEffectiveHostBaseUrl(
+      baseUrl,
+      typeof window !== 'undefined' && typeof window.origin === 'string' ? window.origin : undefined,
+    );
+    for (const candidateBase of [effectiveBase, baseUrl]) {
+      if (!candidateBase) continue;
+      try {
+        const base = new URL(candidateBase);
+        if (
+          (base.origin !== 'null' && `${scheme}://${authority}` === base.origin.toLowerCase()) ||
+          (Boolean(base.host) &&
+            `${scheme}:` === base.protocol.toLowerCase() &&
+            authority === base.host.toLowerCase())
+        ) {
+          return rawPath;
+        }
+      } catch {
+        // ignore invalid baseUrl
       }
-    } catch {
-      // ignore invalid baseUrl
     }
   }
 
@@ -4289,14 +4469,23 @@ export function createStApiFetch(
       });
     }
 
-    // 1. World Info get / edit
+    // 1. World Info list / get / edit / delete
+    if (pathname === '/api/worldinfo/list' && method === 'POST') {
+      return Response.json(
+        (deps.getWorldbookNames?.() ?? []).map((name) => ({
+          file_id: name,
+          name,
+          extensions: {},
+        })),
+      );
+    }
     if (pathname === '/api/worldinfo/get' && method === 'POST') {
       const body = await readJsonBody(input, init);
       if (typeof body.name !== 'string' || !body.name.trim()) {
         return Response.json({ error: '缺少世界书名称' }, { status: 400 });
       }
       const value = await deps.readWorldInfo(body.name);
-      return value ? Response.json(value) : Response.json({ error: '找不到世界书' }, { status: 404 });
+      return value ? Response.json(value) : Response.json({ entries: {} });
     }
     if (pathname === '/api/worldinfo/edit' && method === 'POST') {
       const body = await readJsonBody(input, init);
@@ -4308,6 +4497,19 @@ export function createStApiFetch(
       try {
         await deps.saveWorldInfo(name, data);
         return Response.json({ ok: true });
+      } catch (err) {
+        return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
+      }
+    }
+    if (pathname === '/api/worldinfo/delete' && method === 'POST') {
+      const body = await readJsonBody(input, init);
+      const name = typeof body.name === 'string' ? body.name.trim() : '';
+      if (!name) {
+        return Response.json({ error: '缺少世界书名称' }, { status: 400 });
+      }
+      try {
+        await deps.deleteWorldInfo?.(name);
+        return new Response('OK', { status: 200 });
       } catch (err) {
         return Response.json({ ok: false, error: err instanceof Error ? err.message : String(err) }, { status: 500 });
       }
@@ -4514,6 +4716,9 @@ export function createStApiFetch(
           : {};
       return Response.json({
         settings: JSON.stringify({ extension_settings: extSettings }),
+        world_names: deps.getWorldbookNames ? deps.getWorldbookNames() : [],
+        openai_setting_names: deps.getPresetNames ? deps.getPresetNames() : [],
+        enable_extensions: true,
       });
     }
     if (pathname === '/api/settings/save' && method === 'POST') {
