@@ -1,4 +1,4 @@
-export type SandboxProxyMode = 'status' | 'generate';
+export type SandboxProxyMode = 'status' | 'generate' | 'embeddings' | 'rerank';
 export interface SandboxProxyResult {
   status: number;
   body: unknown;
@@ -52,11 +52,15 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
     }
     let mode: SandboxProxyMode | undefined;
     if (external) {
-      if (method === 'GET' && /\/models\/?$/.test(external.pathname)) mode = 'status';
-      if (method === 'POST' && /\/chat\/completions\/?$/.test(external.pathname)) mode = 'generate';
+      if (method === 'GET' && /\/models\/?$/i.test(external.pathname)) mode = 'status';
+      if (method === 'POST' && /\/chat\/completions\/?$/i.test(external.pathname)) mode = 'generate';
+      if (method === 'POST' && /\/(?:embeddings|embed)\/?$/i.test(external.pathname)) mode = 'embeddings';
+      if (method === 'POST' && /\/rerank\/?$/i.test(external.pathname)) mode = 'rerank';
     } else if (method === 'POST') {
       if (localPath === '/api/backends/chat-completions/status') mode = 'status';
       if (localPath === '/api/backends/chat-completions/generate') mode = 'generate';
+      if (localPath === '/api/backends/embeddings/generate') mode = 'embeddings';
+      if (localPath === '/api/backends/rerank/generate') mode = 'rerank';
     }
     if (!mode) return nativeFetch(input, init);
     const signal = init?.signal ?? request?.signal;
@@ -75,10 +79,18 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
         return Response.json({ error: { message: '模型 URL 不能包含账号或密码' } }, { status: 400 });
       }
       external.hash = '';
-      const authorization = new Headers(init?.headers ?? request?.headers).get('Authorization');
+      const reqHeaders = new Headers(init?.headers ?? request?.headers);
+      const authorization = reqHeaders.get('Authorization');
       const bearer = /^Bearer\s+([^\s]+)$/i.exec(authorization ?? '')?.[1];
       payload = { custom_url: external.href };
-      if (bearer) payload.proxy_password = bearer;
+      if (bearer) {
+        payload.proxy_password = bearer;
+      } else if (mode === 'embeddings' || mode === 'rerank') {
+        const apiKeyHeader = reqHeaders.get('api-key')?.trim();
+        const xApiKeyHeader = reqHeaders.get('x-api-key')?.trim();
+        if (apiKeyHeader) payload.custom_include_headers = { 'api-key': apiKeyHeader };
+        else if (xApiKeyHeader) payload.custom_include_headers = { 'x-api-key': xApiKeyHeader };
+      }
       if (mode === 'generate') {
         // Keep provider options in the completion body, separate from the relay's destination and credentials.
         const { model, messages, stream, ...parameters } = body;
@@ -86,6 +98,12 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
           delete parameters[field];
         }
         Object.assign(payload, { model, messages, stream, custom_include_body: parameters });
+      } else if (mode === 'embeddings' || mode === 'rerank') {
+        const parameters = { ...body };
+        for (const field of ['custom_url', 'reverse_proxy', 'proxy_password', 'custom_include_headers', 'custom_include_body']) {
+          delete parameters[field];
+        }
+        payload.custom_include_body = parameters;
       }
     }
     const result = await proxy(mode, payload, signal);
@@ -125,7 +143,10 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
 export async function replyToApiProxy(
   frame: Window, msg: { widgetId: string; requestId?: unknown; mode?: unknown; payload?: unknown }, proxy?: SandboxApiProxy,
 ) {
-  if (typeof msg.requestId !== 'string' || (msg.mode !== 'status' && msg.mode !== 'generate')) return;
+  if (
+    typeof msg.requestId !== 'string' ||
+    (msg.mode !== 'status' && msg.mode !== 'generate' && msg.mode !== 'embeddings' && msg.mode !== 'rerank')
+  ) return;
   let result: SandboxProxyResult;
   try {
     if (!proxy) throw new Error();

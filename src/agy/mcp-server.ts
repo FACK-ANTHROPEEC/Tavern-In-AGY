@@ -33,7 +33,7 @@ import type {
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.14.4';
+export const RUNTIME_VERSION = '0.14.5';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -2036,10 +2036,10 @@ server.registerTool(
 );
 
 registerAppAction('story_app_proxy_chat_api', {
-  title: 'Card External Model API',
-  description: 'Forward an opted-in card request to its configured OpenAI-compatible endpoint.',
+  title: 'External Model API Proxy',
+  description: 'Forward an opted-in card or managed ST extension request to its configured external model endpoint (chat, models, embeddings, or rerank).',
   inputSchema: {
-    mode: z.enum(['status', 'generate', 'models_get']),
+    mode: z.enum(['status', 'generate', 'models_get', 'embeddings', 'rerank']),
     payload: z.record(z.unknown()).optional(),
     url: z.string().optional(),
     apiKey: z.string().optional(),

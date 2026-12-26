@@ -565,7 +565,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.14.4';
+const UI_VERSION = '0.14.5';
 
 export const UPLOAD_CHUNK_SIZE = 64 * 1024;
 export const UPLOAD_CHUNK_CONCURRENCY = 4;
@@ -1061,7 +1061,7 @@ export function AppView() {
             appRef.current,
             'story_app_proxy_chat_api',
             { mode, payload },
-            { timeout: mode === 'generate' ? 185_000 : 35_000, signal },
+            { timeout: mode === 'generate' ? 185_000 : (mode === 'embeddings' || mode === 'rerank' ? 65_000 : 35_000), signal },
           )
         : undefined;
       const value = result?.structuredContent as SandboxProxyResult | undefined;
@@ -3349,6 +3349,85 @@ export function AppView() {
         }
       },
       t: hostTranslateTag,
+      generateRaw: async (options: unknown) => {
+        const req = (typeof options === 'string' ? { prompt: options } : (options && typeof options === 'object' ? options : {})) as Record<string, unknown>;
+        const customApi = (req.custom_api && typeof req.custom_api === 'object' ? req.custom_api : null) as Record<string, unknown> | null;
+        const customUrl = String(
+          customApi?.apiurl ??
+            customApi?.api_url ??
+            customApi?.custom_url ??
+            customApi?.url ??
+            customApi?.baseUrl ??
+            customApi?.base_url ??
+            customApi?.endpoint ??
+            req.custom_url ??
+            req.reverse_proxy ??
+            req.apiurl ??
+            req.api_url ??
+            req.baseUrl ??
+            req.base_url ??
+            '',
+        ).trim();
+        if (!customUrl) {
+          throw new Error('generateRaw 需要在扩展中填写自定义第三方外部模型 API 地址（TavernInAGY 不通过 AGY 主模型自动代跑扩展请求）。');
+        }
+        const apiKey = String(
+          customApi?.key ?? customApi?.apiKey ?? customApi?.api_key ?? req.proxy_password ?? req.apiKey ?? req.api_key ?? '',
+        ).trim();
+        const model = String(customApi?.model ?? req.model ?? '').trim();
+        const messages: Array<{ role: string; content: string }> = [];
+        const sysPrompt = typeof req.systemPrompt === 'string' ? req.systemPrompt : (typeof req.system_prompt === 'string' ? req.system_prompt : '');
+        if (sysPrompt.trim()) messages.push({ role: 'system', content: sysPrompt });
+        if (Array.isArray(req.messages)) {
+          for (const m of req.messages) {
+            if (m && typeof m === 'object' && typeof (m as { content?: unknown }).content === 'string') {
+              const role = (m as { role?: unknown }).role;
+              messages.push({
+                role: role === 'system' || role === 'assistant' ? role : 'user',
+                content: String((m as { content: string }).content),
+              });
+            }
+          }
+        } else {
+          const promptText = typeof req.prompt === 'string' ? req.prompt : (typeof req.quietPrompt === 'string' ? req.quietPrompt : '');
+          if (promptText.trim()) messages.push({ role: 'user', content: promptText });
+        }
+        if (typeof req.prefill === 'string' && req.prefill.length > 0) {
+          messages.push({ role: 'assistant', content: req.prefill });
+        }
+        if (messages.length === 0) {
+          throw new Error('generateRaw 缺少可发送的 prompt 或 messages。');
+        }
+        const payload: Record<string, unknown> = { custom_url: customUrl, model, messages, stream: false };
+        if (apiKey) payload.proxy_password = apiKey;
+        if (typeof req.maxLength === 'number' && req.maxLength > 0) payload.max_tokens = req.maxLength;
+        for (const field of [
+          'max_tokens', 'max_completion_tokens', 'temperature', 'top_p', 'top_k',
+          'presence_penalty', 'frequency_penalty', 'stop', 'response_format', 'seed',
+          'reasoning_effort', 'thinking',
+        ] as const) {
+          if (req[field] !== undefined) payload[field] = req[field];
+        }
+        const signal = req.signal instanceof AbortSignal ? req.signal : undefined;
+        signal?.throwIfAborted();
+        const res = await handleApiProxy('generate', payload, signal);
+        const body = (res.body && typeof res.body === 'object' ? res.body : null) as Record<string, unknown> | null;
+        if (res.status < 200 || res.status >= 300) {
+          const errMsg = (body?.error as { message?: string } | undefined)?.message || `HTTP ${res.status}`;
+          throw new Error(errMsg);
+        }
+        const choices = Array.isArray(body?.choices) ? body.choices : [];
+        const first = choices[0] as { message?: { content?: unknown }; text?: unknown } | undefined;
+        const rawContent = first?.message?.content ?? first?.text ?? body?.text ?? '';
+        if (Array.isArray(rawContent)) {
+          return rawContent.map((part) => (part && typeof (part as { text?: unknown }).text === 'string' ? (part as { text: string }).text : '')).join('');
+        }
+        return typeof rawContent === 'string' ? rawContent : '';
+      },
+      generateQuietPrompt: async (options: unknown) => {
+        const req = (typeof options === 'string' ? { prompt: options } : (options && typeof options === 'object' ? options : {})) as Record<string, unknown>;
+        return contextReader.current().generateRaw(req);
+      },
       registerSlashCommand: slashRegistry.registerSlashCommand,
       SlashCommandParser: slashRegistry.SlashCommandParser,
       SlashCommand: slashRegistry.SlashCommand,
@@ -3382,6 +3461,7 @@ export function AppView() {
       'unregisterFunctionTool', 'canPerformToolCalls',
       'uuidv4', 'isMobile', 'POPUP_TYPE', 'callGenericPopup', 'reloadCurrentChat',
       'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
+      'generateRaw', 'generateQuietPrompt',
       'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
       'SlashCommandArgument', 'SlashCommandNamedArgument', 'ARGUMENT_TYPE',
     ] as const) Object.defineProperty(api, key, { get: () => contextReader.current()[key] });
@@ -6969,8 +7049,8 @@ export function AppView() {
                 <>
               <div className="card-box">
                 <div className="row">
-                  <span className="muted">允许卡片脚本转发自定义外部模型 API（仅使用你在卡片中自填的第三方接口，不消耗 AGY 额度）</span>
-                  <label className="st-switch" title="允许卡片脚本转发自定义外部模型 API">
+                  <span className="muted">允许卡片脚本与托管 ST 扩展转发自定义外部模型 API（对话 / 向量 / 重排，仅使用你自填的第三方接口，不消耗 AGY 额度）</span>
+                  <label className="st-switch" title="允许卡片脚本与托管 ST 扩展转发自定义外部模型 API">
                     <input type="checkbox" checked={pendingProxySetting ?? Boolean(data.config.allowExternalApiProxy)}
                       disabled={pendingProxySetting !== null}
                       onChange={async e => {

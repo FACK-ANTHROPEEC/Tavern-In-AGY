@@ -219,6 +219,8 @@ const ST_KNOWN_EXPORT_NAMES = [
   'equalsIgnoreCaseAndAccents',
   'getSanitizedFilename',
   'getRequestHeaders',
+  'generateRaw',
+  'generateQuietPrompt',
   'renderExtensionTemplateAsync',
   'callGenericPopup',
   'callPopup',
@@ -257,6 +259,16 @@ const ST_MODULE_STUB_PREAMBLE = [
   "  equalsIgnoreCaseAndAccents: (a, b) => String(a ?? '').toLowerCase() === String(b ?? '').toLowerCase(),",
   "  getSanitizedFilename: (s) => String(s ?? '').replace(/[^a-z0-9_\\-\\u4e00-\\u9fa5]/gi, '_'),",
   '  getRequestHeaders: () => __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.getRequestHeaders?.() ?? ({ "Content-Type": "application/json" }),',
+  '  generateRaw: (...args) => {',
+  '    const fn = __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.generateRaw;',
+  "    if (typeof fn === 'function') return fn(...args);",
+  "    return Promise.reject(new Error('generateRaw 需要先在扩展内填写第三方外部模型 API 地址，并在「状态与设置 → 外部连接」中开启外部模型 API 转发开关。'));",
+  '  },',
+  '  generateQuietPrompt: (...args) => {',
+  '    const fn = __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.generateQuietPrompt;',
+  "    if (typeof fn === 'function') return fn(...args);",
+  "    return Promise.reject(new Error('generateQuietPrompt 需要先在扩展内填写第三方外部模型 API 地址，并在「状态与设置 → 外部连接」中开启外部模型 API 转发开关。'));",
+  '  },',
   '  renderExtensionTemplateAsync: (...args) => {',
   '    const fn = __TAVERN_HOST_WIN__.SillyTavern?.getContext?.()?.renderExtensionTemplateAsync;',
   "    return typeof fn === 'function' ? fn(...args) : Promise.resolve('<div></div>');",
@@ -4252,8 +4264,12 @@ export function createStApiFetch(
     if (!pathname || (!pathname.startsWith('/api/') && pathname !== '/version' && !mediaRoute)) {
       return original(input, init);
     }
-    // Leave chat-completions to createChatApiFetch downstream.
-    if (pathname.startsWith('/api/backends/chat-completions/')) {
+    // Leave external model backend endpoints to createChatApiFetch downstream.
+    if (
+      pathname.startsWith('/api/backends/chat-completions/') ||
+      pathname.startsWith('/api/backends/embeddings/') ||
+      pathname.startsWith('/api/backends/rerank/')
+    ) {
       return original(input, init);
     }
 

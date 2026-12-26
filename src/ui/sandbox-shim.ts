@@ -1068,6 +1068,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (
           pathOnly.startsWith('/api/') &&
           !pathOnly.startsWith('/api/backends/chat-completions/') &&
+          !pathOnly.startsWith('/api/backends/embeddings/') &&
+          !pathOnly.startsWith('/api/backends/rerank/') &&
           window.parent &&
           window.parent !== window &&
           typeof window.parent.fetch === 'function'
@@ -1086,7 +1088,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (signal) signal.removeEventListener('abort', abort);
         }
         function abort(){ finish(); reject(signal.reason); }
-        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : 40000);
+        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : (mode === 'embeddings' || mode === 'rerank' ? 70000 : 40000));
         apiRequests.set(requestId, function(result){ finish(); resolve(result); });
         if (signal && signal.aborted) return abort();
         if (signal) signal.addEventListener('abort', abort, { once: true });
