@@ -390,6 +390,7 @@ interface CardSummary {
   firstMessage: string;
   allGreetings?: string[];
   activeGreetingIndex?: number;
+  renderedOpening?: string;
   tags: string[];
   /** Full card fields for the ACTIVE card only, consumed by in-floor sandbox widgets. */
   charData?: CardFrontendPayload['charData'];
@@ -845,6 +846,15 @@ export function AppView() {
     regex: [],
     regexBinding: {},
     variables: { global: {} },
+    prompt_template: {
+      enabled: true,
+      render_enabled: true,
+      generate_enabled: true,
+      debug_enabled: false,
+      with_context: true,
+      preprocess_enabled: true,
+      ejs_enabled: true,
+    },
   });
   const extSettingsHydratedRef = useRef<boolean>(false);
   const extSettingsReadyRef = useRef<boolean>(false);
@@ -3213,6 +3223,7 @@ export function AppView() {
               cur === undefined ||
               (k === 'regex' && Array.isArray(cur) && cur.length === 0) ||
               (k === 'regexBinding' && cur && typeof cur === 'object' && Object.keys(cur as Record<string, unknown>).length === 0) ||
+              (k === 'prompt_template' && !extSettingsDirtyBeforeReadyRef.current) ||
               (k === 'variables' &&
                 cur &&
                 typeof cur === 'object' &&
@@ -3227,6 +3238,20 @@ export function AppView() {
         }
         if (!Array.isArray(extensionSettingsRef.current.regex)) {
           extensionSettingsRef.current.regex = [];
+        }
+        if (
+          !extensionSettingsRef.current.prompt_template ||
+          typeof extensionSettingsRef.current.prompt_template !== 'object'
+        ) {
+          extensionSettingsRef.current.prompt_template = {
+            enabled: true,
+            render_enabled: true,
+            generate_enabled: true,
+            debug_enabled: false,
+            with_context: true,
+            preprocess_enabled: true,
+            ejs_enabled: true,
+          };
         }
         extSettingsReadyRef.current = true;
         if (extSettingsDirtyBeforeReadyRef.current) {
@@ -3263,12 +3288,23 @@ export function AppView() {
     if (!Array.isArray(extensionSettings.regex)) {
       extensionSettings.regex = [];
     }
+    const enabledManagedNames = (data?.managedExtensions ?? [])
+      .filter((ext) => ext.enabled)
+      .map((ext) => `third-party/${ext.id}`);
+    const extensionNames = Array.from(
+      new Set([
+        'third-party/ST-Prompt-Template',
+        'third-party/JS-Slash-Runner',
+        'third-party/MagVarUpdate',
+        ...enabledManagedNames,
+      ]),
+    );
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
       chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
-      rowExtras, extensionSettings, saveSettingsDebounced, onlineStatus: 'connected',
+      rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
       saveChat: async () => { await persistExtensionSettingsNow(); return true; },
       saveChatConditional: async () => { await persistExtensionSettingsNow(); return true; },
       deleteLastMessage: async () => {
@@ -3443,6 +3479,7 @@ export function AppView() {
     const host = window as Window & {
       SillyTavern?: { getContext: () => unknown };
       extension_settings?: Record<string, unknown>;
+      EjsTemplate?: Record<string, unknown>;
       event_types?: typeof ST_EVENT_TYPES;
       tavern_events?: typeof ST_EVENT_TYPES;
       AutoCardUpdaterAPI?: Record<string, unknown>;
@@ -3450,10 +3487,11 @@ export function AppView() {
       SlashCommand?: unknown;
     };
     const previous = host.SillyTavern;
+    const previousEjsTemplate = host.EjsTemplate;
     const originalFetch = window.fetch;
     const api = { getContext: () => contextReader.current() };
     for (const key of [
-      'extensionSettings', 'saveSettingsDebounced', 'saveChat', 'saveChatConditional',
+      'extensionSettings', 'extensionNames', 'saveSettingsDebounced', 'saveChat', 'saveChatConditional',
       'deleteLastMessage', 'executeSlashCommandsWithOptions',
       'name1', 'name2', 'chatId', 'characterId', 'groupId',
       'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
@@ -3467,6 +3505,49 @@ export function AppView() {
     ] as const) Object.defineProperty(api, key, { get: () => contextReader.current()[key] });
     host.SillyTavern = api;
     host.extension_settings = extensionSettingsRef.current;
+    host.EjsTemplate = {
+      enabled: true,
+      isEnabled: () => true,
+      getSettings: () => ({
+        ...((extensionSettingsRef.current.prompt_template as Record<string, unknown> | undefined) ?? {
+          enabled: true,
+          render_enabled: true,
+          generate_enabled: true,
+          preprocess_enabled: true,
+          ejs_enabled: true,
+        }),
+      }),
+      allVariables: () => {
+        const scoped = scopedVarsRef.current;
+        const stat = latestDataForProxyRef.current?.statData ?? {};
+        return {
+          ...(scoped.global ?? {}),
+          ...(scoped.preset ?? {}),
+          ...(scoped.character ?? {}),
+          ...(scoped.chat ?? {}),
+          stat_data: stat,
+          display_data: stat,
+          delta_data: {},
+        };
+      },
+      prepareContext: async (additionalContext?: Record<string, unknown>, lastMessageId?: number) => {
+        const cur = latestDataForProxyRef.current;
+        const vars = (host.EjsTemplate as { allVariables: () => Record<string, unknown> }).allVariables();
+        return {
+          user: cur?.config.userName || 'User',
+          char: cur?.cards.find((c) => c.id === cur.config.activeCardId)?.name || '',
+          variables: vars,
+          stat_data: vars.stat_data,
+          display_data: vars.display_data,
+          delta_data: {},
+          is_group: false,
+          lastMessageId: typeof lastMessageId === 'number' ? lastMessageId : (cur?.storyTurns?.length ?? 0),
+          ...(additionalContext && typeof additionalContext === 'object' ? additionalContext : {}),
+        };
+      },
+      evalTemplate: async (code: unknown) => String(code ?? ''),
+      getSyntaxErrorInfo: async () => '',
+    };
     host.event_types = ST_EVENT_TYPES;
     host.tavern_events = ST_EVENT_TYPES;
     if (!host.SlashCommandParser) host.SlashCommandParser = slashRegistry.SlashCommandParser;
@@ -3525,6 +3606,7 @@ export function AppView() {
     return () => {
       uninstallExportBridge();
       if (previous) host.SillyTavern = previous; else delete host.SillyTavern;
+      if (previousEjsTemplate) host.EjsTemplate = previousEjsTemplate; else delete host.EjsTemplate;
       window.fetch = originalFetch;
     };
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
@@ -4875,6 +4957,7 @@ export function AppView() {
                 : [activeCard.firstMessage];
               const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard.activeGreetingIndex ?? 0));
               const currentOpening = allGreetings[gIdx] || activeCard.firstMessage;
+              const displayOpening = activeCard.renderedOpening ?? currentOpening;
               const selectGreeting = async (targetIdx: number) => {
                 const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
                 setJumpingGreeting(false);
@@ -4958,7 +5041,7 @@ export function AppView() {
                       onHelperControl={handleHelperControl}
                       onExportFile={handleExportFile}
                       key={`opening-${activeCard.id}-${gIdx}`}
-                      narrative={currentOpening
+                      narrative={displayOpening
                         .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
                         .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
                       messageId={0}

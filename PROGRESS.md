@@ -4,6 +4,11 @@
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
 - **当前阶段**：**v0.14.5**（已修复 Node 20 CI、补齐托管 ST 扩展第三方外部模型 API 转发并完成全量验证与本地安装）。
 - **最近完成**：
+  - **EJS（ST-Prompt-Template）引擎修复与自检兼容 (`v0.14.5`)**：
+    1. `src/core/ejs-engine.ts`：QuickJS 沙箱升级支持 `async`/`await`（兼容 `await getwi(...)` 与嵌套 `await getwi`，并带微任务配额与未决 Promise 熔断）；补充 `getmessagevar`/`setmessagevar`/`evalTemplate`/`define`、`extraContext`；`hasEjsInAssets` 补扫 `card.messageExample`、`userPersona`、`authorsNote` 与 `pendingDirectorScriptPrompts`；
+    2. `src/agy/mcp-server.ts` + `src/agy/turn-delta.ts` + `src/agy/hook-*.ts`：修复长驻写手 `pullTurnContext -> buildTurnDelta` 从未初始化 EJS 沙箱及漏传 `scopedVariables` 的 Bug；开场白（Floor #0）含 `<%` 时在后端按需渲染 `renderedOpening` 供侧边栏展示（保留原文供编辑）；
+    3. `src/ui/App.tsx` + `src/ui/sandbox-shim.ts` + `src/ui/st-api-proxy.ts`：在宿主与 iframe 中补齐轻量 `window.EjsTemplate`、`extension_settings.prompt_template` 默认项与 `SillyTavern.getContext().extensionNames`（含 `third-party/ST-Prompt-Template`），解决角色卡环境自检误报未检测到 EJS；
+    4. `tests/ejs-sandbox-security.test.ts`：新增 `await getwi` / 嵌套异步 / 未决 Promise 恢复、`hasEjsInAssets` 扩展与 `sandbox-shim` 自检标识回归测试。
   - **托管 ST 扩展第三方外部 API 转发补齐 (`v0.14.5`)**：
     1. `src/agy/external-api-client.ts` + `src/agy/mcp-server.ts`：`story_app_proxy_chat_api` 与 `proxyChatApi` 扩展支持 `embeddings`（兼容 `/v1/embeddings` 与 Ollama `/api/embed`）与 `rerank`（兼容 SiliconFlow / Cohere / Jina / BGE），复用既有 SSRF 防护、禁止重定向、60s 超时与总开关熔断；
     2. `src/ui/sandbox-api-proxy.ts` + `src/ui/sandbox-shim.ts` + `src/ui/st-api-proxy.ts` + `src/ui/App.tsx`：前端 `createChatApiFetch` 与 `replyToApiProxy` 拦截外部 `POST .../embeddings` / `/embed` / `/rerank` 与同源 `/api/backends/{embeddings,rerank}/generate`，支持 `Bearer` 及 `embeddings`/`rerank` 的 `api-key`/`x-api-key` 头透传并剥离敏感覆写键；主页面 `SillyTavern.getContext()` 与虚拟 `script.js` 补齐 `generateRaw` / `generateQuietPrompt`（直连 `handleApiProxy` 透传 `signal`/生成参数/`prefill` 与多别名，仅走扩展自填外部 API，不消耗 AGY 额度）；更新「外部连接」开关文案，不新增多余副模型配置档；
@@ -11,7 +16,7 @@
     4. 扩充 `tests/card-direct-model-fetch.test.ts`（覆盖前端转发、iframe `replyToApiProxy`、后端本地 HTTP server 实测及 403/SSRF 拦截）。
   - **Node 20 CI 兼容性修复 (`v0.14.5`)**：`tests/managed-extensions.test.ts` 增加零依赖 RFC 6455 loopback CDP WebSocket fallback，修复 Node 20 CI 下 `WebSocket is not defined`，Node 20 & 22 双矩阵均通过真实无头 Chrome 严格 CSP E2E。
   - **历史里程碑（已发布至 `v0.14.4`）**：PR #23 合入与实战加固（384 MiB/512 MiB 分片上传安全上限、Git/URL 扩展安装与一键更新、CSP 安全内联 ESM 图谱执行器、Clash TUN Fake-IP 与 HTTP `CONNECT` + Windows 系统代理兼容、扩展扫描缓存与 `sessionStorage` 隔离）；多窗口 `/rp` 接管凭证防抢单；秒开性能优化（`slimForPanelOpen` + `.card-index.json` + 离屏 iframe 懒挂载）；Veridis-Rewrite 杀八股与移动端 Companion Web PWA（ChaCha20-Poly1305 E2E 加密）。
-- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（57/57 套件、556/556 用例）、`npm run build`、`npm run build:release` 与本地覆写安装全绿。
+- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（57/57 套件、559/559 用例）、`npm run build`、`npm run build:release` 与本地覆写安装全绿。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定，移动端专属 UI/CSS 独立放在 `CompanionMobileChrome.tsx` + `companion-mobile.css`。

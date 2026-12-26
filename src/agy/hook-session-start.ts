@@ -482,7 +482,13 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   const lorebooks: Lorebook[] = config.activeLorebookIds
     .map((id) => storage.getLorebook(id))
     .filter((b): b is Lorebook => b !== null);
-  if (hasEjsInAssets(card, preset, lorebooks)) {
+  const session = storage.getSession('default');
+  const extraTexts = [
+    config.userPersona,
+    config.authorsNote,
+    ...(session.pendingDirectorScriptPrompts ?? []).map((p) => p?.content),
+  ];
+  if (hasEjsInAssets(card, preset, lorebooks, extraTexts)) {
     await initEjsSandbox();
   }
 }

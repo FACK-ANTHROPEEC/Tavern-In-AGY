@@ -581,6 +581,63 @@ const companionWebManager = {
   stop: () => (heavySubsystems ? heavySubsystems.companionWebManager.stop() : Promise.resolve()),
 };
 
+type EjsEngineModule = typeof import('../core/ejs-engine.js');
+let loadedEjsEngine: EjsEngineModule | null = null;
+let ejsEnginePromise: Promise<EjsEngineModule> | null = null;
+
+async function ensureEjsEngineLoaded(): Promise<EjsEngineModule> {
+  if (loadedEjsEngine) return loadedEjsEngine;
+  if (!ejsEnginePromise) {
+    ejsEnginePromise = import('../core/ejs-engine.js')
+      .then((mod) => {
+        loadedEjsEngine = mod;
+        return mod;
+      })
+      .catch((err) => {
+        ejsEnginePromise = null;
+        throw err;
+      });
+  }
+  return ejsEnginePromise;
+}
+
+async function ensureEjsReadyForActiveOpening(): Promise<void> {
+  const config = storage.getConfig();
+  if (!config.activeCardId) return;
+  const card = storage.getCard(config.activeCardId);
+  if (!card) return;
+  const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+  const storyKey = getActiveStoryKey(config);
+  const rawIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+  const idx = Math.max(0, Math.min(allGreetings.length - 1, rawIdx));
+  const activeOpening = allGreetings[idx] ?? '';
+  if (!activeOpening.includes('<%')) return;
+  const mod = await ensureEjsEngineLoaded();
+  await mod.initEjsSandbox();
+}
+
+async function ensureEjsReadyForTurnDelta(storyKey: string): Promise<void> {
+  const config = storage.getConfig();
+  if (!config.activeCardId) return;
+  const card = storage.getCard(config.activeCardId);
+  const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+  const lorebooks: Lorebook[] = (config.activeLorebookIds ?? [])
+    .map((id) => storage.getLorebook(id))
+    .filter((b): b is Lorebook => b !== null);
+  const chatAnalysis = storage.getChatAnalysisLorebook(storyKey);
+  if (chatAnalysis) lorebooks.push(chatAnalysis);
+  const session = storage.getSession(DEFAULT_SESSION_ID);
+  const extraTexts = [
+    config.userPersona,
+    config.authorsNote,
+    ...(session.pendingDirectorScriptPrompts ?? []).map((p) => p?.content),
+  ];
+  const mod = await ensureEjsEngineLoaded();
+  if (mod.hasEjsInAssets(card, preset, lorebooks, extraTexts)) {
+    await mod.initEjsSandbox();
+  }
+}
+
 let cachedAppHtml: { filePath: string; mtimeMs: number; size: number; html: string } | null = null;
 
 function loadAppHtml(): string {
@@ -1133,6 +1190,40 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
       const allGreetings = [c.firstMessage, ...(c.alternateGreetings ?? [])];
       const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
       const activeGreetingIndex = Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx));
+      const activeOpening = allGreetings[activeGreetingIndex] ?? '';
+      let renderedOpening: string | undefined;
+      if (
+        !opts?.slimForPanelOpen &&
+        activeOpening.includes('<%') &&
+        loadedEjsEngine?.isEjsSandboxReady()
+      ) {
+        const activeLorebooks = (config.activeLorebookIds ?? [])
+          .map((id) => storage.getLorebook(id))
+          .filter((b): b is Lorebook => b !== null);
+        const booksForEjs = [
+          ...(c.embeddedLorebook ? [c.embeddedLorebook] : []),
+          ...activeLorebooks,
+        ];
+        const scopedForEjs = extractActiveScopedVariables(
+          session,
+          storyKey,
+          c.id,
+          config.activePresetId || 'default',
+          c.tavernHelperVariables,
+        );
+        const rendered = loadedEjsEngine.renderEjsTemplate(activeOpening, {
+          statData: { ...(session.statData ?? {}) },
+          vars: { ...(session.variables ?? {}) },
+          scopedVariables: scopedForEjs,
+          card: c,
+          lorebooks: booksForEjs,
+          userName: config.userName || 'User',
+          lastMessageId: session.turnCount ?? 0,
+        });
+        if (rendered !== activeOpening) {
+          renderedOpening = rendered;
+        }
+      }
       return {
         id: c.id,
         name: c.name,
@@ -1142,6 +1233,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         firstMessage: c.firstMessage,
         allGreetings,
         activeGreetingIndex,
+        renderedOpening,
         tags: c.tags,
         avatar: c.avatar,
         // Full card payload for the ACTIVE card only: in-floor sandbox widgets call
@@ -1598,6 +1690,7 @@ server.registerTool(
       const storyKey = card
         ? resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default')
         : 'default';
+      await ensureEjsReadyForTurnDelta(storyKey);
       const delta = buildTurnDelta({
         storage,
         storyKey,
@@ -2059,6 +2152,7 @@ registerAppAction(
     if (knownStoryRevision && knownStoryRevision === getActiveStoryRevision(storage.getConfig()).revision) {
       return { content: [], structuredContent: { storyUnchanged: true } };
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: buildBootstrapPayload(),
@@ -3138,6 +3232,7 @@ registerAppAction(
       const cfg = storage.saveConfig({ activeCardId: card.id });
       syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: existingCard ? `Updated card ${card.name}` : `Imported card ${card.name}` }],
       structuredContent: importBootstrapPayload(card),
@@ -4202,6 +4297,7 @@ registerAppAction(
         storage.saveSession(session);
       }
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: 'config updated' }],
       structuredContent: buildBootstrapPayload(),
@@ -4347,6 +4443,7 @@ registerAppAction(
     if (storyLog.readTurns(storyKey).length === 0) {
       syncSessionToStoryKey(nextConfig, storyKey);
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `selected greeting ${clamped + 1}/${total}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4384,6 +4481,7 @@ registerAppAction(
       }
     }
     storage.saveCard(card);
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `edited greeting #${index}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4416,6 +4514,7 @@ registerAppAction(
       },
     });
     syncSessionToStoryKey(next, storyKey);
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `created new playthrough slot ${slotId}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4556,6 +4655,7 @@ registerAppAction(
       },
     });
     syncSessionToStoryKey(next, getActiveStoryKey(next));
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `switched to slot ${target}` }],
       structuredContent: buildBootstrapPayload(),
