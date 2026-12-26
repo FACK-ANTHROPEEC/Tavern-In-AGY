@@ -113,6 +113,18 @@ body {
   white-space: pre-wrap;
 }
 
+.editable-player-message {
+  position: relative;
+  padding-right: 42px;
+  overflow-wrap: anywhere;
+}
+
+.editable-player-message > .pencil-btn {
+  position: absolute;
+  right: 12px;
+  bottom: 8px;
+}
+
 .floor-actions {
   display: flex;
   align-items: center;
