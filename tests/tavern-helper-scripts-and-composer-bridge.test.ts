@@ -12,6 +12,7 @@ import { TavernStorage } from '../src/core/storage';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
+  ensureHostJQuery,
   installPanelBridge,
   replyToHelperControl,
   sanitizeHelperScriptForInlineStage,
@@ -831,5 +832,923 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     expect(th.getLoadedPresetName()).toBe('AltPresetV2');
     expect(await th.deletePreset('AltPresetV2')).toBe(true);
     expect(th.getPresetNames()).toEqual(['DefaultPreset']);
+  });
+
+  it('supports synchronous getTavernRegexes with scopedRegexes, opt.type, live sync messages, and SillyTavern direct properties', async () => {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-sync-regex-live',
+      charName: '明日方舟',
+      userName: '博士',
+      charWorldbookName: 'MainBook',
+      worldbookNames: ['MainBook'],
+      scopedRegexes: {
+        global: [
+          { id: 'g-1', script_name: '全局默认正则', enabled: true, scope: 'global' },
+          { id: 'g-2', script_name: '全局禁用正则', enabled: false, scope: 'global' },
+        ],
+        preset: [{ id: 'p-1', script_name: '预设正则', enabled: true, scope: 'preset' }],
+        character: [{ id: 'c-1', script_name: '角色正则', enabled: true, scope: 'character' }],
+      },
+    });
+    const script = extractMainShimScript(srcDoc);
+
+    const listeners: Array<(evt: unknown) => void> = [];
+    const savedRegexes: Record<string, Array<Record<string, unknown>>> = {
+      global: [
+        { id: 'g-1', script_name: '全局默认正则', enabled: true, scope: 'global' },
+        { id: 'g-2', script_name: '全局禁用正则', enabled: false, scope: 'global' },
+      ],
+      preset: [{ id: 'p-1', script_name: '预设正则', enabled: true, scope: 'preset' }],
+      character: [{ id: 'c-1', script_name: '角色正则', enabled: true, scope: 'character' }],
+    };
+    const controlCalls: Array<{ op: string; payload: Record<string, unknown> }> = [];
+
+    const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
+      controlCalls.push({ op, payload });
+      if (op === 'regexReplace') {
+        const sc = String(payload.scope || 'character');
+        savedRegexes[sc] = Array.isArray(payload.regexes) ? (payload.regexes as Array<Record<string, unknown>>) : [];
+        return { ok: true, data: { regexes: savedRegexes[sc] } };
+      }
+      return { ok: false, error: `unsupported ${op}` };
+    };
+
+    const hostCalls: string[] = [];
+    const parentContext = {
+      extensionSettings: { regex: [] },
+      saveSettingsDebounced() { hostCalls.push('saveSettingsDebounced'); },
+      async saveChat() { hostCalls.push('saveChat'); return true; },
+      async saveChatConditional() { hostCalls.push('saveChatConditional'); return true; },
+      async reloadCurrentChat() { hostCalls.push('reloadCurrentChat'); },
+      async getTokenCountAsync(text: unknown) { hostCalls.push(`tokens:${String(text)}`); return String(text).length * 2; },
+      async updateWorldInfoList() { hostCalls.push('updateWorldInfoList'); return ['MainBook', 'PlotBook']; },
+      chat: [{ name: '明日方舟', is_user: false, mes: 'g0', swipe_id: 0, swipes: ['g0', 'g1'] }],
+    };
+
+    const parentWindow: Record<string, unknown> = {
+      SillyTavern: { getContext: () => parentContext },
+      postMessage(msg: unknown) {
+        if (msg && typeof msg === 'object' && (msg as Record<string, unknown>).type === 'tavern:helperControl') {
+          replyToHelperControl(
+            {
+              postMessage(reply: unknown) {
+                for (const fn of listeners) fn({ source: parentWindow, data: reply });
+              },
+            } as unknown as Window,
+            msg as Record<string, unknown>,
+            controlHandler,
+          );
+        }
+      },
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (type === 'message') listeners.push(fn);
+      },
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      Event: class MockEvent {
+        type: string;
+        constructor(type: string) { this.type = type; }
+      },
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    const ctx = vm.createContext({
+      ...sandboxWindow,
+      globalThis: sandboxWindow,
+      self: sandboxWindow,
+      parent: parentWindow,
+      document: sandboxWindow.document,
+    });
+    vm.runInContext(script, ctx);
+
+    const th = sandboxWindow.TavernHelper as Record<string, any>;
+    const st = sandboxWindow.SillyTavern as Record<string, any>;
+
+    // 1. Synchronous getTavernRegexes with opt.type and .find()
+    const syncGlobal = th.getTavernRegexes({ type: 'global' });
+    expect(Array.isArray(syncGlobal)).toBe(true);
+    expect(syncGlobal.find((r: Record<string, unknown>) => r.script_name === '全局默认正则')).toMatchObject({
+      id: 'g-1',
+      enabled: true,
+    });
+    expect(th.getTavernRegexes({ type: 'global', enable_state: 'enabled' })).toHaveLength(1);
+    expect(th.getTavernRegexes({ type: 'char' })).toHaveLength(1);
+    expect(th.getTavernRegexes({ scope: 'all' })).toHaveLength(4);
+
+    // 2. updateTavernRegexesWith({ type: 'global' }) persists with scope:'global' and updates sync cache immediately
+    await th.updateTavernRegexesWith(
+      (list: Array<Record<string, unknown>>) => [
+        ...list,
+        { id: 'tri-tag', script_name: '三标签正则', enabled: true, scope: 'global', trim_strings: '' },
+      ],
+      { type: 'global' },
+    );
+    expect(controlCalls).toContainEqual(
+      expect.objectContaining({ op: 'regexReplace', payload: expect.objectContaining({ scope: 'global' }) }),
+    );
+    const afterUpdateGlobal = (sandboxWindow.getTavernRegexes as (opt: unknown) => Array<Record<string, unknown>>)({
+      type: 'global',
+    });
+    expect(Array.isArray(afterUpdateGlobal)).toBe(true);
+    expect(afterUpdateGlobal.find((r) => r.script_name === '三标签正则')).toMatchObject({ id: 'tri-tag', enabled: true });
+
+    // 3. Live sync messages update regex cache & worldbook names synchronously
+    for (const fn of listeners) {
+      fn({
+        source: parentWindow,
+        data: {
+          type: 'tavern:regexSync',
+          global: [{ id: 'g-sync', script_name: '同步正则', enabled: true, scope: 'global' }],
+        },
+      });
+      fn({
+        source: parentWindow,
+        data: {
+          type: 'tavern:worldbookNamesSync',
+          worldbookNames: ['MainBook', 'PlotBook'],
+          globalWorldbookNames: ['PlotBook'],
+        },
+      });
+    }
+    expect(th.getTavernRegexes({ type: 'global' }).map((r: any) => r.id)).toEqual(['g-sync']);
+    expect(th.getWorldbookNames()).toEqual(['MainBook', 'PlotBook']);
+    expect(th.getGlobalWorldbookNames()).toEqual(['PlotBook']);
+
+    // 4. SillyTavern direct properties + getContext() delegation
+    for (const key of [
+      'saveChat',
+      'saveChatConditional',
+      'deleteLastMessage',
+      'executeSlashCommandsWithOptions',
+      'eventSource',
+      'eventTypes',
+      'getRequestHeaders',
+      'reloadCurrentChat',
+      'getTokenCountAsync',
+      'updateWorldInfoList',
+    ]) {
+      expect(st[key], `SillyTavern.${key} should be defined`).toBeDefined();
+    }
+    await st.saveChat();
+    await st.saveChatConditional();
+    await st.reloadCurrentChat();
+    expect(await st.getTokenCountAsync('abc')).toBe(6);
+    expect(await st.updateWorldInfoList()).toEqual(['MainBook', 'PlotBook']);
+    expect(await st.getContext().updateWorldInfoList()).toEqual(['MainBook', 'PlotBook']);
+    expect(hostCalls).toEqual([
+      'saveChat',
+      'saveChatConditional',
+      'reloadCurrentChat',
+      'tokens:abc',
+      'updateWorldInfoList',
+      'updateWorldInfoList',
+    ]);
+  });
+
+  it('exposes Pinia 4 __VUE_* globals only for helperRuntime and dynamically forwards SillyTavern methods including async callGenericPopup', async () => {
+    // Non-helperRuntime frames must NOT pollute card widgets with __VUE_* globals
+    const nonHelperDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-non-helper-vue',
+      charName: '明日方舟',
+      userName: '博士',
+      statData: {},
+    });
+    const nonHelperWin: Record<string, unknown> = {
+      parent: { postMessage() {} },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    nonHelperWin.window = nonHelperWin;
+    vm.runInContext(
+      extractMainShimScript(nonHelperDoc),
+      vm.createContext({ ...nonHelperWin, globalThis: nonHelperWin, self: nonHelperWin }),
+    );
+    expect(nonHelperWin.__VUE_PROD_DEVTOOLS__).toBeUndefined();
+
+    // helperRuntime frames expose Pinia 4 __VUE_* globals and dynamic SillyTavern forwarding
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId: 'w-vue-and-st-forward',
+      charName: '明日方舟',
+      userName: '博士',
+      statData: {},
+      helperRuntime: true,
+    });
+    const script = extractMainShimScript(srcDoc);
+
+    const popupCalls: Array<{ content: unknown; type?: number; inputValue?: string }> = [];
+    const extWrites: Array<{ chid: unknown; key: string; val: unknown }> = [];
+
+    const parentContext = {
+      POPUP_TYPE: { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 },
+      POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null },
+      getWorldInfoNames() {
+        return ['明日方舟v0.6', '明日方舟剧情世界书'];
+      },
+      async callGenericPopup(content: unknown, type?: number, inputValue?: string) {
+        popupCalls.push({ content, type, inputValue });
+        if (type === 3) return `${inputValue ?? ''}-edited`;
+        return 1;
+      },
+      async writeExtensionField(chid: unknown, key: string, val: unknown) {
+        extWrites.push({ chid, key, val });
+      },
+      async writeExtensionFieldBulk(chid: unknown, fields: Record<string, unknown>) {
+        for (const [k, v] of Object.entries(fields)) extWrites.push({ chid, key: k, val: v });
+      },
+    };
+
+    const parentWindow: Record<string, unknown> = {
+      origin: 'https://abc.scf.usercontent.goog',
+      SillyTavern: { getContext: () => parentContext },
+      postMessage() {},
+    };
+
+    const sandboxWindow: Record<string, unknown> = {
+      parent: parentWindow,
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    sandboxWindow.window = sandboxWindow;
+    vm.runInContext(
+      script,
+      vm.createContext({
+        ...sandboxWindow,
+        globalThis: sandboxWindow,
+        self: sandboxWindow,
+        parent: parentWindow,
+        document: sandboxWindow.document,
+      }),
+    );
+
+    // 1. Pinia 4 / Vue 3 runtime flags
+    expect(sandboxWindow.__VUE_PROD_DEVTOOLS__).toBe(true);
+    expect(sandboxWindow.__VUE_OPTIONS_API__).toBe(true);
+    expect(sandboxWindow.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__).toBe(false);
+
+    // 2. Dynamic SillyTavern & SillyTavern.getContext() forwarding
+    const st = sandboxWindow.SillyTavern as Record<string, any>;
+    expect('getWorldInfoNames' in st).toBe(true);
+    expect('callGenericPopup' in st).toBe(true);
+    expect('POPUP_RESULT' in st).toBe(true);
+    expect(st.getWorldInfoNames()).toEqual(['明日方舟v0.6', '明日方舟剧情世界书']);
+    expect(st.getContext().getWorldInfoNames()).toEqual(['明日方舟v0.6', '明日方舟剧情世界书']);
+    expect(st.POPUP_RESULT).toEqual({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null });
+    expect(st.getContext().POPUP_RESULT).toEqual({ AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null });
+
+    expect(await st.callGenericPopup('确认更新世界书？', st.POPUP_TYPE.CONFIRM)).toBe(1);
+    expect(await st.getContext().callGenericPopup('输入备份标签', st.POPUP_TYPE.INPUT, 'v1.42')).toBe('v1.42-edited');
+    expect(popupCalls).toEqual([
+      { content: '确认更新世界书？', type: 2, inputValue: undefined },
+      { content: '输入备份标签', type: 3, inputValue: 'v1.42' },
+    ]);
+
+    await st.writeExtensionField(0, 'plot_mgr', { ver: '3.23' });
+    await st.getContext().writeExtensionFieldBulk(0, { extra_a: 1, extra_b: 2 });
+    expect(extWrites).toEqual([
+      { chid: 0, key: 'plot_mgr', val: { ver: '3.23' } },
+      { chid: 0, key: 'extra_a', val: 1 },
+      { chid: 0, key: 'extra_b', val: 2 },
+    ]);
+  });
+
+  it('supports updateScriptButtonsWith with sync & async updaters, per-script isolation, and host panel bridge forwarding', async () => {
+    const stageHtml = buildHelperScriptsStageHtml([
+      {
+        id: 'btn-script-a',
+        name: 'Button Script A',
+        button: { enabled: true, buttons: [{ name: '打开面板', visible: true }] },
+        content: `
+          const afterSync = updateScriptButtonsWith((btns) => [
+            ...btns,
+            { name: '检查更新', visible: true },
+          ]);
+          window.results.aAfterSync = afterSync;
+          const afterAsync = await TavernHelper.updateScriptButtonsWith(async (btns) => {
+            await Promise.resolve();
+            return btns.map((b) => (b.name === '打开面板' ? { ...b, visible: false } : b));
+          });
+          window.results.aAfterAsync = afterAsync;
+          window.results.aFinal = getScriptButtons();
+        `,
+      },
+      {
+        id: 'btn-script-b',
+        name: 'Button Script B',
+        button: { enabled: true, buttons: [{ name: '状态栏', visible: false }] },
+        content: `
+          window.results.bInitial = getScriptButtons();
+          window.results.bUpdated = await updateScriptButtonsWith(async (btns) => [
+            ...btns.map((b) => ({ ...b, visible: true })),
+            { name: 'B专属按钮', visible: true },
+          ]);
+        `,
+      },
+    ]);
+    const doc = buildSandboxedSrcDoc(stageHtml, {
+      widgetId: 'w-script-buttons-with',
+      charName: 'Alice',
+      userName: 'Master',
+      statData: {},
+      helperRuntime: true,
+    });
+    const scriptTags = [...doc.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((m) => m[1]);
+    const posted: Array<Record<string, unknown>> = [];
+    const results: Record<string, unknown> = {};
+    const sandboxWindow: Record<string, unknown> = {
+      parent: {
+        postMessage(msg: Record<string, unknown>) {
+          posted.push(msg);
+        },
+      },
+      document: {
+        nodeType: 9,
+        readyState: 'complete',
+        body: { scrollHeight: 100 },
+        documentElement: { scrollHeight: 100 },
+        getElementById: () => null,
+        querySelector: () => null,
+        querySelectorAll: () => [],
+        addEventListener: () => {},
+      },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      setTimeout,
+      clearTimeout,
+      console,
+      results,
+    };
+    sandboxWindow.window = sandboxWindow;
+    sandboxWindow.self = sandboxWindow;
+    const context = vm.createContext(sandboxWindow);
+    for (const code of scriptTags) vm.runInContext(code, context);
+    for (let i = 0; i < 6; i += 1) await Promise.resolve();
+
+    expect(results).toEqual({
+      aAfterSync: [
+        { name: '打开面板', visible: true },
+        { name: '检查更新', visible: true },
+      ],
+      aAfterAsync: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+      aFinal: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+      bInitial: [{ name: '状态栏', visible: false }],
+      bUpdated: [
+        { name: '状态栏', visible: true },
+        { name: 'B专属按钮', visible: true },
+      ],
+    });
+    expect(posted.filter((m) => m.type === 'tavern:scriptError')).toEqual([]);
+    const buttonSyncPosts = posted.filter((m) => m.type === 'tavern:scriptButtonsSync');
+    expect(buttonSyncPosts).toContainEqual({
+      widgetId: 'w-script-buttons-with',
+      type: 'tavern:scriptButtonsSync',
+      scriptId: 'btn-script-a',
+      buttons: [
+        { name: '打开面板', visible: false },
+        { name: '检查更新', visible: true },
+      ],
+    });
+    expect(buttonSyncPosts).toContainEqual({
+      widgetId: 'w-script-buttons-with',
+      type: 'tavern:scriptButtonsSync',
+      scriptId: 'btn-script-b',
+      buttons: [
+        { name: '状态栏', visible: true },
+        { name: 'B专属按钮', visible: true },
+      ],
+    });
+
+    // Verify installPanelBridge forwards updateScriptButtonsWith to the host window and cleans up
+    const fakeHostJQ = Object.assign(() => ({ off() {} }), {
+      noConflict: vi.fn(),
+      valHooks: {},
+      __tavernHostOwned: true,
+    });
+    const hostWin: Record<string, unknown> = { $: fakeHostJQ, jQuery: fakeHostJQ };
+    vi.stubGlobal('window', hostWin);
+    vi.stubGlobal('document', { nodeType: 9 });
+    try {
+      const cleanup = installPanelBridge({ contentWindow: sandboxWindow } as unknown as HTMLIFrameElement);
+      expect(typeof hostWin.updateScriptButtonsWith).toBe('function');
+      cleanup();
+      expect('updateScriptButtonsWith' in hostWin).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+});
+
+describe('IS_HELPER_RUNTIME host jQuery.valHooks.textarea cross-card & reload anti-leak regression', () => {
+  type TextareaHook = {
+    get?: (elem: any) => unknown;
+    set?: (elem: any, value: unknown) => unknown;
+  };
+
+  function createMockHostJQuery(
+    textarea: { id: string; value: string; dispatchEvent: (e: any) => boolean; ownerDocument?: any },
+    opts: { hostOwned?: boolean; initialTextareaHook?: TextareaHook } = {},
+  ) {
+    const offCalls: unknown[] = [];
+    const valHooks: Record<string, TextareaHook | undefined> = {};
+    if (opts.initialTextareaHook) {
+      valHooks.textarea = opts.initialTextareaHook;
+    }
+    const jq = Object.assign(
+      function hostJQ(selector: unknown) {
+        const matched = selector === '#send_textarea' || selector === textarea ? [textarea] : [];
+        return {
+          length: matched.length,
+          0: matched[0],
+          val(next?: unknown) {
+            if (arguments.length === 0) return matched[0]?.value ?? '';
+            const el = matched[0];
+            if (el) {
+              const hook = valHooks.textarea;
+              const handled = hook && typeof hook.set === 'function' ? hook.set.call(el, el, next) : undefined;
+              if (handled === undefined) el.value = next == null ? '' : String(next);
+            }
+            return this;
+          },
+          off() {
+            offCalls.push(selector);
+            return this;
+          },
+        };
+      },
+      {
+        noConflict: vi.fn(),
+        valHooks,
+        ...(opts.hostOwned ? { __tavernHostOwned: true } : {}),
+      },
+    ) as unknown as Record<string, any> & ((sel: unknown) => any);
+    return { jq, offCalls };
+  }
+
+  function mountHelperRealm(parentWindow: Record<string, unknown>, widgetId: string) {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId,
+      charName: `Char-${widgetId}`,
+      userName: 'Doctor',
+      statData: {},
+      helperRuntime: true,
+    });
+    const script = extractMainShimScript(srcDoc);
+    const windowListeners = new Map<string, Array<(evt: unknown) => void>>();
+
+    const sandboxDoc = {
+      nodeType: 9,
+      readyState: 'complete',
+      body: { scrollHeight: 100 },
+      documentElement: { scrollHeight: 100 },
+      createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const realmObj: Record<string, unknown> = {
+      parent: parentWindow,
+      document: sandboxDoc,
+      closed: false,
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type)!.push(fn);
+      },
+      removeEventListener(type: string, fn: (evt: unknown) => void) {
+        const list = windowListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(evt: { type: string }) {
+        for (const fn of [...(windowListeners.get(evt.type) ?? [])]) fn(evt);
+        return true;
+      },
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    realmObj.window = realmObj;
+    realmObj.self = realmObj;
+    realmObj.globalThis = realmObj;
+
+    const ctx = vm.createContext(realmObj);
+    // Define Event inside the child VM realm so we can detect cross-realm execution or dead-realm calls
+    vm.runInContext(
+      `
+      this.__deadTrap = false;
+      this.__eventConstructCount = 0;
+      this.Event = class ChildRealmEvent {
+        constructor(type, init) {
+          this.type = type;
+          this.bubbles = Boolean(init && init.bubbles);
+          globalThis.__eventConstructCount += 1;
+          if (globalThis.__deadTrap) {
+            globalThis.__deadTrapHit = (globalThis.__deadTrapHit || 0) + 1;
+          }
+        }
+      };
+      `,
+      ctx,
+    );
+    vm.runInContext(script, ctx);
+
+    const unmount = () => {
+      realmObj.__deadTrap = true;
+      (realmObj.dispatchEvent as (e: { type: string }) => void)({ type: 'pagehide' });
+      realmObj.closed = true;
+    };
+    const silentClose = () => {
+      realmObj.__deadTrap = true;
+      realmObj.closed = true;
+    };
+
+    return {
+      ctx,
+      win: realmObj,
+      RealmFunction: vm.runInContext('Function', ctx) as FunctionConstructor,
+      getDeadTrapHits: () => Number(realmObj.__deadTrapHit || 0),
+      unmount,
+      silentClose,
+    };
+  }
+
+  it('reuses host-Realm valHooks.textarea without iframe closures across card A -> card B -> reload when ensureHostJQuery() or installPanelBridge() is used, and does not override confirm/prompt or expose removed script_trees APIs', () => {
+    const dispatched: string[] = [];
+    const hostEventCtor = class HostEvent {
+      type: string;
+      bubbles: boolean;
+      constructor(type: string, init?: { bubbles?: boolean }) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+      }
+    };
+    const hostTextarea = {
+      id: 'send_textarea',
+      value: '',
+      ownerDocument: { defaultView: { Event: hostEventCtor } },
+      dispatchEvent(evt: { type: string }) {
+        dispatched.push(evt.type);
+        return true;
+      },
+    };
+
+    // --- Path 1: Host has already run ensureHostJQuery() ---
+    const { jq: hostJQ } = createMockHostJQuery(hostTextarea, { hostOwned: true });
+    let parentConfirmCalls = 0;
+    let parentPromptCalls = 0;
+    const hostWin: Record<string, unknown> = {
+      $: hostJQ,
+      jQuery: hostJQ,
+      Event: hostEventCtor,
+      confirm: () => {
+        parentConfirmCalls += 1;
+        return true;
+      },
+      prompt: () => {
+        parentPromptCalls += 1;
+        return 'from-host';
+      },
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (hostWin.document as Record<string, unknown>).defaultView = hostWin;
+    hostTextarea.ownerDocument = hostWin.document as any;
+
+    vi.stubGlobal('window', hostWin);
+    vi.stubGlobal('document', hostWin.document);
+    try {
+      ensureHostJQuery();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(hostJQ.__tavernComposerValHookInstalled).toBe(true);
+    expect(typeof hostWin.__tavernEnsureComposerValHook).toBe('function');
+    const hostHook = hostJQ.valHooks.textarea;
+    expect(hostHook?.set).toBeTypeOf('function');
+    expect(hostHook!.set instanceof Function).toBe(true);
+
+    // Card A mounts
+    const cardA = mountHelperRealm(hostWin, 'card-a-stage-1');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.__tavernTempValHookState).toBeUndefined();
+
+    // Verify removed APIs are NOT exposed and window.confirm/prompt are NOT forwarded to parent
+    const thA = cardA.win.TavernHelper as Record<string, unknown>;
+    expect('getScriptTrees' in cardA.win).toBe(false);
+    expect('replaceScriptTrees' in cardA.win).toBe(false);
+    expect('updateScriptTreesWith' in cardA.win).toBe(false);
+    expect('getScriptTrees' in thA).toBe(false);
+    expect('replaceScriptTrees' in thA).toBe(false);
+    expect('updateScriptTreesWith' in thA).toBe(false);
+    expect(cardA.win.confirm).toBeUndefined();
+    expect(cardA.win.prompt).toBeUndefined();
+    expect(parentConfirmCalls).toBe(0);
+    expect(parentPromptCalls).toBe(0);
+
+    (cardA.win.$ as (sel: string) => any)('#send_textarea').val('from-card-a');
+    expect(hostTextarea.value).toBe('from-card-a');
+    expect(dispatched).toEqual(['input']);
+
+    // Unmount Card A -> switch to Card B -> reload Card B
+    cardA.unmount();
+    const cardB = mountHelperRealm(hostWin, 'card-b-stage-1');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.valHooks.textarea.set instanceof cardA.RealmFunction).toBe(false);
+
+    cardB.unmount();
+    const cardBReload = mountHelperRealm(hostWin, 'card-b-stage-2');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.__tavernTempValHookState).toBeUndefined();
+
+    (cardBReload.win.$ as (sel: string) => any)('#send_textarea').val('from-card-b-reloaded');
+    expect(hostTextarea.value).toBe('from-card-b-reloaded');
+    expect(dispatched).toEqual(['input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardB.getDeadTrapHits()).toBe(0);
+
+    // Unmount Card B Reload -> host hook remains purely in host Realm with zero dead iframe closures
+    cardBReload.unmount();
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    hostJQ('#send_textarea').val('after-all-unmount');
+    expect(hostTextarea.value).toBe('after-all-unmount');
+    expect(dispatched).toEqual(['input', 'input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardBReload.getDeadTrapHits()).toBe(0);
+
+    // --- Path 2: Bare host jQuery paired with installPanelBridge() delegates to host Realm ---
+    dispatched.length = 0;
+    const { jq: bridgedJQ } = createMockHostJQuery(hostTextarea, { hostOwned: false });
+    const bridgedHostWin: Record<string, unknown> = {
+      $: bridgedJQ,
+      jQuery: bridgedJQ,
+      Event: hostEventCtor,
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (bridgedHostWin.document as Record<string, unknown>).defaultView = bridgedHostWin;
+    hostTextarea.ownerDocument = bridgedHostWin.document as any;
+
+    let teardownBridge!: () => void;
+    vi.stubGlobal('window', bridgedHostWin);
+    vi.stubGlobal('document', bridgedHostWin.document);
+    try {
+      const dummyFrame = { contentWindow: null } as unknown as HTMLIFrameElement;
+      teardownBridge = installPanelBridge(dummyFrame);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(typeof bridgedHostWin.__tavernEnsureComposerValHook).toBe('function');
+
+    const card = mountHelperRealm(bridgedHostWin, 'bridged-card-a');
+    expect(bridgedJQ.__tavernComposerValHookInstalled).toBe(true);
+    expect(bridgedJQ.__tavernTempValHookState).toBeUndefined();
+    expect(bridgedJQ.valHooks.textarea.set instanceof Function).toBe(true);
+    expect(bridgedJQ.valHooks.textarea.set instanceof card.RealmFunction).toBe(false);
+
+    (card.win.$ as (sel: string) => any)('#send_textarea').val('via-host-delegation');
+    expect(hostTextarea.value).toBe('via-host-delegation');
+    expect(dispatched).toEqual(['input']);
+
+    card.unmount();
+    vi.stubGlobal('window', bridgedHostWin);
+    vi.stubGlobal('document', bridgedHostWin.document);
+    try {
+      teardownBridge();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect('__tavernEnsureComposerValHook' in bridgedHostWin).toBe(false);
+  });
+
+  it('uses single-stage reversible temp valHooks on bare parent.jQuery without permanent flags or closure chaining across overlapping card switch, sandbox reload, silent close, and full teardown', () => {
+    const dispatched: string[] = [];
+    const origSetCalls: Array<{ id: string; value: unknown }> = [];
+    const hostEventCtor = class HostEvent {
+      type: string;
+      bubbles: boolean;
+      constructor(type: string, init?: { bubbles?: boolean }) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+      }
+    };
+    const hostTextarea = {
+      id: 'send_textarea',
+      value: '',
+      ownerDocument: { defaultView: { Event: hostEventCtor } },
+      dispatchEvent(evt: { type: string }) {
+        dispatched.push(evt.type);
+        return true;
+      },
+    };
+    const origTextareaHook: TextareaHook = {
+      set(elem: any, value: unknown) {
+        origSetCalls.push({ id: elem?.id ?? '', value });
+        return undefined;
+      },
+    };
+
+    // Bare parent.jQuery WITHOUT ensureHostJQuery() and WITHOUT __tavernEnsureComposerValHook
+    const { jq: bareJQ } = createMockHostJQuery(hostTextarea, {
+      hostOwned: false,
+      initialTextareaHook: origTextareaHook,
+    });
+    const bareHostWin: Record<string, unknown> = {
+      $: bareJQ,
+      jQuery: bareJQ,
+      Event: hostEventCtor,
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (bareHostWin.document as Record<string, unknown>).defaultView = bareHostWin;
+    hostTextarea.ownerDocument = bareHostWin.document as any;
+
+    // 1. Mount Card A on bare parent.jQuery -> must NOT set permanent __tavernComposerValHookInstalled or state object
+    const cardA = mountHelperRealm(bareHostWin, 'bare-card-a');
+    expect(bareJQ.__tavernComposerValHookInstalled).toBeUndefined();
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+    expect(bareJQ.valHooks.textarea).not.toBe(origTextareaHook);
+    expect(bareJQ.valHooks.textarea.__tavernOrigValHook).toBe(origTextareaHook);
+
+    (cardA.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-a');
+    expect(hostTextarea.value).toBe('bare-from-a');
+    expect(dispatched).toEqual(['input']);
+    expect(origSetCalls).toEqual([{ id: 'send_textarea', value: 'bare-from-a' }]);
+
+    // 2. Overlapping card switch: Card B mounts BEFORE Card A unmounts, directly unwrapping origTextareaHook without chaining Card A
+    const cardB = mountHelperRealm(bareHostWin, 'bare-card-b');
+    cardA.unmount();
+
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+    expect(bareJQ.valHooks.textarea.set instanceof cardA.RealmFunction).toBe(false);
+    expect(bareJQ.valHooks.textarea.set instanceof cardB.RealmFunction).toBe(true);
+    expect(bareJQ.valHooks.textarea.__tavernOrigValHook).toBe(origTextareaHook);
+
+    (cardB.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-b');
+    expect(hostTextarea.value).toBe('bare-from-b');
+    expect(dispatched).toEqual(['input', 'input']);
+    expect(origSetCalls).toEqual([
+      { id: 'send_textarea', value: 'bare-from-a' },
+      { id: 'send_textarea', value: 'bare-from-b' },
+    ]);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+
+    // 3. Unmount Card B -> must cleanly restore original valHooks.textarea
+    cardB.unmount();
+    expect(bareJQ.valHooks.textarea).toBe(origTextareaHook);
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+
+    // 4. Sandbox reload (Card B2) -> must NOT skip installation due to a stale flag
+    const cardBReload = mountHelperRealm(bareHostWin, 'bare-card-b-reload');
+    expect(bareJQ.valHooks.textarea).not.toBe(origTextareaHook);
+    (cardBReload.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-b-reload');
+    expect(hostTextarea.value).toBe('bare-from-b-reload');
+    expect(dispatched).toEqual(['input', 'input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardB.getDeadTrapHits()).toBe(0);
+
+    // Full teardown restores everything cleanly
+    cardBReload.unmount();
+    expect(bareJQ.valHooks.textarea).toBe(origTextareaHook);
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+
+    // 5. Bare parent.jQuery with NO original valHooks.textarea + silent close (no pagehide fired)
+    const { jq: emptyBareJQ } = createMockHostJQuery(hostTextarea, { hostOwned: false });
+    expect('textarea' in emptyBareJQ.valHooks).toBe(false);
+    const emptyHostWin: Record<string, unknown> = {
+      ...bareHostWin,
+      $: emptyBareJQ,
+      jQuery: emptyBareJQ,
+    };
+    const cardC = mountHelperRealm(emptyHostWin, 'bare-card-c');
+    expect('textarea' in emptyBareJQ.valHooks).toBe(true);
+
+    // Silently close Card C without firing pagehide; next valHooks call must self-detach and not run dead Card C closure
+    cardC.silentClose();
+    dispatched.length = 0;
+    const silentRes = emptyBareJQ.valHooks.textarea.set(hostTextarea, 'after-silent-close');
+    expect(silentRes).toBeUndefined();
+    expect('textarea' in emptyBareJQ.valHooks).toBe(false);
+    expect('__tavernTempValHookState' in emptyBareJQ).toBe(false);
+    expect(dispatched).toEqual([]);
+    expect(cardC.getDeadTrapHits()).toBe(0);
+  });
+
+  it('keeps shared waitGlobalInitialized pending entry alive for iframe B when iframe A unmounts early, and cleans up once the last waiter exits', async () => {
+    const sharedHostWin: Record<string, unknown> = {
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: () => null,
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (sharedHostWin.document as Record<string, unknown>).defaultView = sharedHostWin;
+
+    const frameA = mountHelperRealm(sharedHostWin, 'wait-global-a');
+    const frameB = mountHelperRealm(sharedHostWin, 'wait-global-b');
+    const framePublisher = mountHelperRealm(sharedHostWin, 'wait-global-pub');
+
+    const waitA1 = (frameA.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+    // Duplicate wait on the same name from iframe A must only increment waiters once
+    const waitA2 = (frameA.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+    const waitB = (frameB.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+
+    const pendingMap = sharedHostWin.__TAVERN_PENDING_GLOBALS__ as Map<string, { waiters: number }>;
+    expect(typeof pendingMap?.get).toBe('function');
+    expect(pendingMap.get('SharedPlotApi')?.waiters).toBe(2);
+
+    // Unmount iframe A before SharedPlotApi is initialized: pending entry must survive for iframe B!
+    frameA.unmount();
+    expect(pendingMap.has('SharedPlotApi')).toBe(true);
+    expect(pendingMap.get('SharedPlotApi')?.waiters).toBe(1);
+
+    // Publisher initializes SharedPlotApi -> iframe B must resolve cleanly (not hang!) and dead iframe A must not be written
+    const apiPayload = { version: '3.24', ready: true };
+    (framePublisher.win.initializeGlobal as (name: string, val: unknown) => void)('SharedPlotApi', apiPayload);
+
+    await expect(waitB).resolves.toEqual(apiPayload);
+    await expect(waitA1).resolves.toEqual(apiPayload);
+    await expect(waitA2).resolves.toEqual(apiPayload);
+    expect(frameB.win.SharedPlotApi).toEqual(apiPayload);
+    expect('SharedPlotApi' in frameA.win).toBe(false);
+    expect(pendingMap.has('SharedPlotApi')).toBe(false);
+
+    // Unresolved wait: when the last waiter exits, the pending entry and empty bare-host maps are cleaned up
+    void (frameB.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('OrphanApi');
+    expect(pendingMap.get('OrphanApi')?.waiters).toBe(1);
+    frameB.unmount();
+    expect(pendingMap.has('OrphanApi')).toBe(false);
+
+    framePublisher.unmount();
+    expect('__TAVERN_SHARED_GLOBALS__' in sharedHostWin).toBe(false);
+    expect('__TAVERN_PENDING_GLOBALS__' in sharedHostWin).toBe(false);
   });
 });

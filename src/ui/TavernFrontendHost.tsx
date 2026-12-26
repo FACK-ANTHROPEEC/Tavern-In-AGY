@@ -39,6 +39,9 @@ export interface CardFrontendPayload {
   lorebookSettings?: Record<string, unknown>;
   charWorldbookName?: string | null;
   charData?: SandboxCharData;
+  globalRegexes?: Record<string, unknown>[];
+  presetRegexes?: Record<string, unknown>[];
+  charRegexes?: Record<string, unknown>[];
 }
 
 interface TavernFrontendHostProps {

@@ -52,8 +52,10 @@ import { RewriteSettings, type RewriteSummary } from './RewriteSettings';
 import { ManagedExtensionsSettings } from './ManagedExtensionsSettings';
 import {
   createAutoCardUpdaterBridge,
+  createResilientPublicReadFetch,
   createStApiFetch,
   executeManagedExtensionModuleGraph,
+  resolveEffectiveHostBaseUrl,
   rewriteStInternalModuleScript,
 } from './st-api-proxy';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
@@ -120,6 +122,45 @@ const ST_POPUP_TYPE = {
   DISPLAY: 4,
   CROP: 5,
 } as const;
+
+const ST_POPUP_RESULT = {
+  AFFIRMATIVE: 1,
+  NEGATIVE: 0,
+  CANCELLED: null,
+} as const;
+
+function extractPopupMessageText(content: unknown): string {
+  if (content == null) return '';
+  if (typeof content === 'string') {
+    if (/<[a-z][\s\S]*>/i.test(content) && typeof DOMParser !== 'undefined') {
+      try {
+        const doc = new DOMParser().parseFromString(
+          content.replace(/<br\s*\/?>/gi, '\n'),
+          'text/html',
+        );
+        const txt = doc.body?.textContent?.trim();
+        if (txt) return txt;
+      } catch {
+        // fall back to raw string
+      }
+    }
+    return content;
+  }
+  if (typeof Node !== 'undefined' && content instanceof Node) {
+    return content.textContent?.trim() ?? '';
+  }
+  if (typeof content === 'object') {
+    const jqLike = content as { text?: () => unknown; 0?: unknown };
+    if (typeof jqLike.text === 'function') {
+      const t = jqLike.text();
+      if (typeof t === 'string') return t.trim();
+    }
+    if (typeof Node !== 'undefined' && jqLike[0] instanceof Node) {
+      return (jqLike[0] as Node).textContent?.trim() ?? '';
+    }
+  }
+  return String(content);
+}
 
 function hostUuidv4(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
@@ -278,7 +319,12 @@ function ensureHostDomCompatShims(): void {
               isExtAsset = true;
             } else {
               try {
-                const base = new URL(document.baseURI);
+                const base = new URL(
+                  resolveEffectiveHostBaseUrl(
+                    document.baseURI,
+                    typeof window.origin === 'string' ? window.origin : undefined,
+                  ),
+                );
                 isExtAsset =
                   `${scheme}://${authority}` === base.origin.toLowerCase() ||
                   (`${scheme}:` === base.protocol.toLowerCase() &&
@@ -986,6 +1032,62 @@ export function AppView() {
   useEffect(() => {
     if (helperNotice && noticeDialog.current && !noticeDialog.current.open) noticeDialog.current.showModal();
   }, [helperNotice]);
+  const [scriptModal, setScriptModal] = useState<{
+    kind: 'confirm' | 'prompt' | 'notice';
+    message: string;
+    asyncResolve: (val: unknown) => void;
+  } | null>(null);
+  const [scriptPromptDraft, setScriptPromptDraft] = useState('');
+  const scriptModalDialog = useRef<HTMLDialogElement>(null);
+  const activeScriptModalRef = useRef<typeof scriptModal>(null);
+  activeScriptModalRef.current = scriptModal;
+  const openOrReplaceScriptModal = useCallback(
+    (
+      next: {
+        kind: 'confirm' | 'prompt' | 'notice';
+        message: string;
+        asyncResolve: (val: unknown) => void;
+      } | null,
+    ) => {
+      setScriptModal((prev) => {
+        if (prev && prev !== next) {
+          prev.asyncResolve(
+            prev.kind === 'prompt'
+              ? ST_POPUP_RESULT.CANCELLED
+              : prev.kind === 'notice'
+                ? ST_POPUP_RESULT.AFFIRMATIVE
+                : ST_POPUP_RESULT.NEGATIVE,
+          );
+        }
+        return next;
+      });
+    },
+    [],
+  );
+  useEffect(() => {
+    const dialog = scriptModalDialog.current;
+    if (scriptModal && dialog && !dialog.open) {
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
+    }
+  }, [scriptModal]);
+  useEffect(() => {
+    return () => {
+      const pending = activeScriptModalRef.current;
+      if (pending) {
+        pending.asyncResolve(
+          pending.kind === 'prompt'
+            ? ST_POPUP_RESULT.CANCELLED
+            : pending.kind === 'notice'
+              ? ST_POPUP_RESULT.AFFIRMATIVE
+              : ST_POPUP_RESULT.NEGATIVE,
+        );
+      }
+    };
+  }, []);
   const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
   const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
   const [subagentSwitching, setSubagentSwitching] = useState(false);
@@ -1019,6 +1121,70 @@ export function AppView() {
   const runtimeRef = useRef<MvuZodRuntimeHandle>(null);
   const [runtimeRevision, setRuntimeRevision] = useState(0);
   const [runtimeReady, setRuntimeReady] = useState(false);
+  const frontendRef = useRef<CardFrontendPayload | null>(null);
+  const callToolRef = useRef<
+    ((
+      name: string,
+      args: Record<string, unknown>,
+      options?: { throwOnError?: boolean; timeout?: number },
+    ) => Promise<BootstrapData | undefined>) | null
+  >(null);
+  const collectAvailableWorldbookNames = useCallback((overrideData?: BootstrapData | null): string[] => {
+    const curData = overrideData ?? latestDataForProxyRef.current;
+    const curFrontend = frontendRef.current;
+    const names = new Set<string>();
+    const add = (value: string | null | undefined) => {
+      const trimmed = typeof value === 'string' ? value.trim() : '';
+      if (trimmed) names.add(trimmed);
+    };
+    if (curData) {
+      const curCard = curData.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (curCard?.hasEmbeddedLorebook) add(curCard.embeddedLorebookName);
+      add(curCard?.charWorldbookName);
+      for (const name of curData.globalWorldbookNames ?? []) add(name);
+      add(curData.chatWorldbookName);
+      for (const lb of curData.lorebooks ?? []) add(lb.name);
+    }
+    if (!overrideData) {
+      for (const name of curFrontend?.worldbookNames ?? []) add(name);
+      add(curFrontend?.charWorldbookName);
+    }
+    return Array.from(names);
+  }, []);
+  const syncWorldbookNamesState = useCallback(
+    (names?: string[], globalNames?: string[]) => {
+      const nextNames = Array.isArray(names) ? names : undefined;
+      const nextGlobal = Array.isArray(globalNames) ? globalNames : undefined;
+      if (!nextNames && !nextGlobal) return;
+      if (frontendRef.current) {
+        frontendRef.current = {
+          ...frontendRef.current,
+          ...(nextNames ? { worldbookNames: nextNames } : {}),
+          ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+        };
+      }
+      setCardFrontend((prev) =>
+        prev
+          ? {
+              ...prev,
+              payload: {
+                ...prev.payload,
+                ...(nextNames ? { worldbookNames: nextNames } : {}),
+                ...(nextGlobal ? { globalWorldbookNames: nextGlobal } : {}),
+              },
+            }
+          : prev,
+      );
+      if (nextNames) {
+        runtimeRef.current?.syncWorldbookNames?.(nextNames, nextGlobal);
+      } else if (nextGlobal) {
+        runtimeRef.current?.syncWorldbookNames?.(collectAvailableWorldbookNames(), nextGlobal);
+      }
+    },
+    [collectAvailableWorldbookNames],
+  );
   const [rollingBack, setRollingBack] = useState(false);
   const pendingUserTextRef = useRef<string | null>(null);
   const submissionIdRef = useRef<string | null>(null);
@@ -1160,7 +1326,29 @@ export function AppView() {
         if (payload.scope === 'preset') invalidatePresetFullCache();
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '保存正则失败' };
-        if (sc.changed) scheduleBootstrapSync();
+        if (sc.changed) {
+          if (Array.isArray(sc.regexes)) {
+            const nextRegexes = sc.regexes as Record<string, unknown>[];
+            const rawScope = String(payload.scope ?? sc.scope ?? '');
+            const field: 'globalRegexes' | 'presetRegexes' | 'charRegexes' | null =
+              rawScope === 'global'
+                ? 'globalRegexes'
+                : rawScope === 'preset'
+                  ? 'presetRegexes'
+                  : rawScope === 'character' || rawScope === 'char' || rawScope === 'scoped'
+                    ? 'charRegexes'
+                    : null;
+            if (field) {
+              if (frontendRef.current) {
+                frontendRef.current = { ...frontendRef.current, [field]: nextRegexes };
+              }
+              setCardFrontend((prev) =>
+                prev ? { ...prev, payload: { ...prev.payload, [field]: nextRegexes } } : prev,
+              );
+            }
+          }
+          scheduleBootstrapSync();
+        }
         return { ok: true, data: sc };
       }
       if (op === 'worldbookCreate') {
@@ -1170,15 +1358,25 @@ export function AppView() {
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '创建世界书失败' };
+        if (Array.isArray(sc.worldbookNames)) {
+          syncWorldbookNamesState(sc.worldbookNames as string[]);
+        }
         if (sc.created) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
       if (op === 'worldbookDelete') {
+        const targetName = String(payload.name ?? '').trim();
         const res = await callAppTool(app, 'story_app_delete_worldbook', {
-          name: String(payload.name ?? ''),
+          name: targetName,
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '删除世界书失败' };
+        for (const k of Array.from(worldbookCacheRef.current.keys())) {
+          if (k.endsWith(`\0${targetName}`)) worldbookCacheRef.current.delete(k);
+        }
+        if (Array.isArray(sc.worldbookNames)) {
+          syncWorldbookNamesState(sc.worldbookNames as string[]);
+        }
         if (sc.deleted) scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
@@ -1198,6 +1396,12 @@ export function AppView() {
         });
         const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
         if (res?.isError) return { ok: false, error: '重绑全局世界书失败' };
+        if (Array.isArray(sc.worldbookNames) || Array.isArray(sc.globalWorldbookNames)) {
+          syncWorldbookNamesState(
+            Array.isArray(sc.worldbookNames) ? (sc.worldbookNames as string[]) : undefined,
+            Array.isArray(sc.globalWorldbookNames) ? (sc.globalWorldbookNames as string[]) : undefined,
+          );
+        }
         scheduleBootstrapSync();
         return { ok: true, data: sc };
       }
@@ -1324,7 +1528,7 @@ export function AppView() {
     } catch (err) {
       return { ok: false, error: err instanceof Error ? err.message : String(err) };
     }
-  }, [invalidatePresetFullCache, scheduleBootstrapSync]);
+  }, [invalidatePresetFullCache, scheduleBootstrapSync, syncWorldbookNamesState]);
   const handleExportFile = useCallback<SandboxExportHandler>(async (payload) => {
     const app = appRef.current;
     if (!app) return;
@@ -1929,6 +2133,7 @@ export function AppView() {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
+        latestDataForProxyRef.current = sc;
         setData(sc);
         if (name === 'story_app_bootstrap') {
           setCardAvatarRefresh((rev) => rev + 1);
@@ -1954,6 +2159,7 @@ export function AppView() {
       return undefined;
     }
   }
+  callToolRef.current = callTool;
 
   async function handleSelectDirectorSubagent(raw: string): Promise<void> {
     const currentType: 'self' | 'story-writer' | 'story-writer-enhanced' =
@@ -2936,6 +3142,7 @@ export function AppView() {
     cardFrontend.payload.cardId === (activeCard?.id ?? '') &&
     (!('presetId' in cardFrontend.payload) || (cardFrontend.payload.presetId ?? null) === (activePreset?.id ?? null))
     ? cardFrontend.payload : null;
+  frontendRef.current = frontend;
   const cardKey = data?.config.activeCardId ?? '';
   const slotKey = data?.activeChatSlot ?? 'default';
   const savedSnapshots = useMemo(() => new Map<string, Record<string, unknown> | null>(), [cardKey, slotKey]);
@@ -3016,6 +3223,8 @@ export function AppView() {
   const revisions = useMemo(() => new Map<string, string>(), [cardKey, slotKey]);
   const opening = activeCard?.allGreetings?.[activeCard.activeGreetingIndex ?? 0] ?? activeCard?.firstMessage;
   const chatBuffer = useMemo(() => [] as Array<{ name: string; is_user: boolean; is_system: boolean; mes: string; message: string }>, [cardKey, slotKey]);
+  const chatBufferRef = useRef(chatBuffer);
+  chatBufferRef.current = chatBuffer;
   const chatView = useMemo(() => buildChatRows({
     opening,
     characterName: activeCard?.name || 'Character',
@@ -3067,24 +3276,97 @@ export function AppView() {
     revisions.set(name, result.revision);
     return result.value as NativeWorldInfo;
   }
-  async function persistWorldbook(target: WorldbookTarget, name: string, document: NativeWorldInfo, revision: string) {
+  async function persistWorldbookWithReceipt(
+    target: WorldbookTarget,
+    name: string,
+    document: NativeWorldInfo,
+    opts: { revision?: string; createIfMissing?: boolean },
+  ): Promise<{
+    saved: true;
+    created?: boolean;
+    bookId?: string;
+    bookName?: string;
+    revision: string;
+    worldbookNames?: string[];
+  }> {
     const app = appRef.current;
     if (!app) throw new Error('酒馆面板尚未连接');
     const payload = await stageUploadText(JSON.stringify(document), '世界书 ' + name);
     if (!payload) throw new Error('世界书上传未完成');
-    const result = await callAppTool(app, 'story_app_save_worldinfo', { ...target, revision, ...payload });
-    const receipt = result.structuredContent as { saved?: boolean; revision?: string } | undefined;
-    if (result.isError || !receipt?.saved || !receipt.revision) throw new Error(result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败');
+    const result = await callAppTool(app, 'story_app_save_worldinfo', {
+      ...target,
+      ...(opts.revision ? { revision: opts.revision } : {}),
+      ...(opts.createIfMissing ? { createIfMissing: true } : {}),
+      ...payload,
+    });
+    const receipt = result.structuredContent as
+      | {
+          saved?: boolean;
+          created?: boolean;
+          bookId?: string;
+          bookName?: string;
+          revision?: string;
+          worldbookNames?: string[];
+        }
+      | undefined;
+    if (result.isError || !receipt?.saved || !receipt.revision) {
+      throw new Error(
+        result.content?.flatMap(x => x.type === 'text' ? [x.text] : []).join(' ') || '世界书保存失败',
+      );
+    }
+    return { ...receipt, saved: true, revision: receipt.revision };
+  }
+  async function persistWorldbook(target: WorldbookTarget, name: string, document: NativeWorldInfo, revision: string) {
+    const receipt = await persistWorldbookWithReceipt(target, name, document, { revision });
     return receipt.revision;
   }
   async function saveWorldInfo(name: string, document: NativeWorldInfo, _immediately = false) {
     if (!revisions.has(name)) await loadWorldInfo(name);
     const revision = revisions.get(name);
-    if (!revision) throw new Error('找不到要保存的世界书');
-    const savedRevision = await persistWorldbook({ bookName: name, cardId: cardKey }, name, document, revision);
-    revisions.set(name, savedRevision);
+    const receipt = revision
+      ? await persistWorldbookWithReceipt({ bookName: name, cardId: cardKey }, name, document, { revision })
+      : await persistWorldbookWithReceipt({ bookName: name, cardId: cardKey }, name, document, { createIfMissing: true });
+    revisions.set(name, receipt.revision);
     invalidateWorldbookCache(name);
-    await reloadWorldInfoEditor(name);
+    if (receipt.created || Array.isArray(receipt.worldbookNames)) {
+      const nextNames = Array.isArray(receipt.worldbookNames)
+        ? receipt.worldbookNames
+        : Array.from(new Set([...collectAvailableWorldbookNames(), name]));
+      syncWorldbookNamesState(nextNames);
+      if (receipt.created) {
+        scheduleBootstrapSync();
+      } else {
+        await reloadWorldInfoEditor(name);
+      }
+    } else {
+      await reloadWorldInfoEditor(name);
+    }
+  }
+  async function deleteWorldInfo(name: string): Promise<boolean> {
+    const trimmed = String(name ?? '').trim();
+    if (!trimmed) return false;
+    const app = appRef.current;
+    if (!app) throw new Error('酒馆面板尚未连接');
+    const res = await callAppTool(app, 'story_app_delete_worldbook', { name: trimmed });
+    if (res?.isError) {
+      throw new Error(
+        res.content?.flatMap((x) => (x.type === 'text' ? [x.text] : [])).join(' ') || '删除世界书失败',
+      );
+    }
+    const sc = (res?.structuredContent ?? {}) as {
+      deleted?: boolean;
+      worldbookNames?: string[];
+    };
+    revisions.delete(trimmed);
+    invalidateWorldbookCache(trimmed);
+    const nextNames = Array.isArray(sc.worldbookNames)
+      ? sc.worldbookNames
+      : collectAvailableWorldbookNames().filter((n) => n !== trimmed);
+    syncWorldbookNamesState(nextNames);
+    if (sc.deleted !== false) {
+      scheduleBootstrapSync();
+    }
+    return Boolean(sc.deleted);
   }
   async function loadEditableWorldbook(target: WorldbookTarget) {
     const app = appRef.current;
@@ -3299,14 +3581,95 @@ export function AppView() {
         ...enabledManagedNames,
       ]),
     );
+    const syncChatZeroSwipeIfMutated = async (): Promise<boolean> => {
+      const curData = latestDataForProxyRef.current;
+      const curCard = curData?.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (!curCard) return false;
+      const greetings =
+        curCard.allGreetings && curCard.allGreetings.length > 0
+          ? curCard.allGreetings
+          : [curCard.firstMessage];
+      const row0 = chatBuffer[0] as { swipe_id?: unknown } | undefined;
+      const requestedSwipe =
+        typeof row0?.swipe_id === 'number' && Number.isInteger(row0.swipe_id)
+          ? row0.swipe_id
+          : null;
+      const currentIdx = Math.max(0, Math.min(greetings.length - 1, curCard.activeGreetingIndex ?? 0));
+      if (
+        requestedSwipe === null ||
+        requestedSwipe < 0 ||
+        requestedSwipe >= greetings.length ||
+        requestedSwipe === currentIdx
+      ) {
+        return false;
+      }
+      await handleSelectGreeting(requestedSwipe);
+      return true;
+    };
+    const updateWorldInfoList = async (): Promise<string[]> => {
+      const freshData = await callToolRef.current?.('story_app_bootstrap', {});
+      const sourceData = freshData ?? latestDataForProxyRef.current;
+      const freshNames = collectAvailableWorldbookNames(sourceData);
+      const freshGlobalNames = sourceData?.globalWorldbookNames ?? [];
+      syncWorldbookNamesState(freshNames, freshGlobalNames);
+      return freshNames;
+    };
     return {
       name1, name2, chatId, getCurrentChatId: () => chatId, characterId: activeCard ? 0 : undefined, groupId: null,
       characters: activeCard ? [{ ...charData, avatar: frontend?.charData?.avatar || activeCard.avatar || name2 + '.png', data: charData }] : [],
-      chat: chatBuffer, loadWorldInfo, saveWorldInfo, reloadWorldInfoEditor,
+      chat: chatBuffer, loadWorldInfo, saveWorldInfo, deleteWorldInfo, reloadWorldInfoEditor, updateWorldInfoList,
+      getWorldInfoNames: () => collectAvailableWorldbookNames(),
+      writeExtensionField: async (characterId: unknown, key: string, value: unknown): Promise<void> => {
+        if (!key || typeof key !== 'string') return;
+        const app = appRef.current;
+        if (!app || String(characterId ?? '0') !== '0') return;
+        const res = await callAppTool(app, 'story_app_merge_card_attributes', {
+          patch: { data: { extensions: { [key]: value } } },
+        });
+        if (!res?.isError) {
+          if (frontendRef.current) {
+            frontendRef.current = {
+              ...frontendRef.current,
+              customExtensions: { ...frontendRef.current.customExtensions, [key]: value },
+            };
+          }
+          scheduleBootstrapSync();
+        }
+      },
+      writeExtensionFieldBulk: async (
+        characterId: unknown,
+        fields: Record<string, unknown>,
+      ): Promise<void> => {
+        if (!fields || typeof fields !== 'object' || Array.isArray(fields)) return;
+        const app = appRef.current;
+        if (!app || String(characterId ?? '0') !== '0') return;
+        const res = await callAppTool(app, 'story_app_merge_card_attributes', {
+          patch: { data: { extensions: fields } },
+        });
+        if (!res?.isError) {
+          if (frontendRef.current) {
+            frontendRef.current = {
+              ...frontendRef.current,
+              customExtensions: { ...frontendRef.current.customExtensions, ...fields },
+            };
+          }
+          scheduleBootstrapSync();
+        }
+      },
       rowTarget: (row: typeof chatBuffer[number]) => chatView.targets[chatBuffer.indexOf(row)],
       rowExtras, extensionSettings, extensionNames, saveSettingsDebounced, onlineStatus: 'connected',
-      saveChat: async () => { await persistExtensionSettingsNow(); return true; },
-      saveChatConditional: async () => { await persistExtensionSettingsNow(); return true; },
+      saveChat: async () => {
+        await persistExtensionSettingsNow();
+        await syncChatZeroSwipeIfMutated();
+        return true;
+      },
+      saveChatConditional: async () => {
+        await persistExtensionSettingsNow();
+        await syncChatZeroSwipeIfMutated();
+        return true;
+      },
       deleteLastMessage: async () => {
         const lastIdx = chatBuffer.length - 1;
         if (lastIdx > 0) {
@@ -3338,8 +3701,51 @@ export function AppView() {
       uuidv4: hostUuidv4,
       isMobile: () => false,
       POPUP_TYPE: ST_POPUP_TYPE,
-      callGenericPopup: async (..._args: unknown[]) => 0,
-      reloadCurrentChat: async () => {},
+      POPUP_RESULT: ST_POPUP_RESULT,
+      callGenericPopup: async (
+        content: unknown,
+        type?: number,
+        inputValue?: string,
+      ): Promise<unknown> => {
+        if (companionMode) {
+          return type === ST_POPUP_TYPE.INPUT ? ST_POPUP_RESULT.CANCELLED : ST_POPUP_RESULT.NEGATIVE;
+        }
+        const message = extractPopupMessageText(content);
+        const kind: 'confirm' | 'prompt' | 'notice' =
+          type === ST_POPUP_TYPE.CONFIRM
+            ? 'confirm'
+            : type === ST_POPUP_TYPE.INPUT
+              ? 'prompt'
+              : 'notice';
+        const initialDraft = inputValue == null ? '' : String(inputValue);
+        if (kind === 'prompt') {
+          setScriptPromptDraft(initialDraft);
+        }
+        return new Promise<unknown>((resolve) => {
+          let settled = false;
+          const settle = (val: unknown) => {
+            if (settled) return;
+            settled = true;
+            resolve(val);
+          };
+          openOrReplaceScriptModal({
+            kind,
+            message,
+            asyncResolve: settle,
+          });
+        });
+      },
+      reloadCurrentChat: async () => {
+        const switched = await syncChatZeroSwipeIfMutated();
+        const freshChatId = latestDataForProxyRef.current?.activeChatSlot || chatId;
+        if (!switched) {
+          await callToolRef.current?.('story_app_bootstrap', {});
+          emitHostEvent(ST_EVENT_TYPES.CHAT_CHANGED, [latestDataForProxyRef.current?.activeChatSlot || freshChatId]);
+          emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+        } else {
+          emitHostEvent(ST_EVENT_TYPES.CHAT_CHANGED, [freshChatId]);
+        }
+      },
       substituteParams: (s: unknown) => String(s ?? ''),
       substituteParamsExtended: (s: unknown) => String(s ?? ''),
       renderExtensionTemplateAsync: async (
@@ -3497,7 +3903,10 @@ export function AppView() {
       'onlineStatus', 'getCurrentChatId', 'characters', 'chat', 'chatMetadata', 'chatCompletionSettings',
       'eventSource', 'eventTypes', 'getRequestHeaders', 'ToolManager', 'registerFunctionTool',
       'unregisterFunctionTool', 'canPerformToolCalls',
-      'uuidv4', 'isMobile', 'POPUP_TYPE', 'callGenericPopup', 'reloadCurrentChat',
+      'uuidv4', 'isMobile', 'POPUP_TYPE', 'POPUP_RESULT', 'callGenericPopup',
+      'reloadCurrentChat', 'updateWorldInfoList', 'getWorldInfoNames',
+      'loadWorldInfo', 'saveWorldInfo', 'reloadWorldInfoEditor',
+      'writeExtensionField', 'writeExtensionFieldBulk',
       'substituteParams', 'substituteParamsExtended', 'renderExtensionTemplateAsync', 't',
       'generateRaw', 'generateQuietPrompt',
       'registerSlashCommand', 'SlashCommandParser', 'SlashCommand',
@@ -3568,12 +3977,20 @@ export function AppView() {
         },
       });
     }
+    const effectiveBaseUrl = resolveEffectiveHostBaseUrl(
+      document.baseURI,
+      typeof window.origin === 'string' ? window.origin : undefined,
+    );
+    const resilientFetch = createResilientPublicReadFetch(originalFetch.bind(window));
     const stFetch = createStApiFetch(
-      originalFetch.bind(window),
+      resilientFetch,
       {
         getApp: () => appRef.current,
         readWorldInfo: (name) => contextReader.current().loadWorldInfo(name),
         saveWorldInfo: (name, doc) => contextReader.current().saveWorldInfo(name, doc),
+        deleteWorldInfo: (name) => contextReader.current().deleteWorldInfo(name),
+        getWorldbookNames: collectAvailableWorldbookNames,
+        getPresetNames: () => (latestDataForProxyRef.current?.presets ?? []).map((p) => p.name),
         getActiveCard: () => {
           const cur = latestDataForProxyRef.current;
           if (!cur?.config.activeCardId) return null;
@@ -3598,9 +4015,9 @@ export function AppView() {
         getChatBuffer: () => contextReader.current().chat as unknown as Array<Record<string, unknown>>,
         onAfterSaveChat: () => { saveSettingsDebounced(); },
       },
-      document.baseURI,
+      effectiveBaseUrl,
     );
-    window.fetch = createChatApiFetch(stFetch, handleApiProxy, document.baseURI);
+    window.fetch = createChatApiFetch(stFetch, handleApiProxy, effectiveBaseUrl);
     const uninstallExportBridge = installWindowExportBridge(window, handleExportFile);
 
     return () => {
@@ -3609,7 +4026,7 @@ export function AppView() {
       if (previousEjsTemplate) host.EjsTemplate = previousEjsTemplate; else delete host.EjsTemplate;
       window.fetch = originalFetch;
     };
-  }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
+  }, [handleApiProxy, handleExportFile, saveSettingsDebounced, collectAvailableWorldbookNames]);
 
   const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
   hostMountEnabledRef.current = hostMountEnabled;
@@ -3824,7 +4241,12 @@ export function AppView() {
           const executed = await executeManagedExtensionModuleGraph(
             { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
             sc.modules,
-            window.location.origin,
+            new URL(
+              resolveEffectiveHostBaseUrl(
+                document.baseURI,
+                typeof window.origin === 'string' ? window.origin : undefined,
+              ),
+            ).origin,
           );
           if (!isExtStillDesired(ext.id)) {
             executed.dispose();
@@ -4016,6 +4438,56 @@ export function AppView() {
       void eventSource.emit(event, ...args).catch(() => {});
     },
     [broadcastScopedVars, eventSource],
+  );
+
+  const handleSelectGreeting = useCallback(
+    async (targetIdx: number) => {
+      if (!Number.isFinite(targetIdx)) return;
+      const curData = latestDataForProxyRef.current;
+      const curCard = curData?.config.activeCardId
+        ? curData.cards.find((c) => c.id === curData.config.activeCardId) ?? null
+        : null;
+      if (!curCard) return;
+      const greetings =
+        curCard.allGreetings && curCard.allGreetings.length > 0
+          ? curCard.allGreetings
+          : [curCard.firstMessage];
+      if (greetings.length === 0) return;
+      const prevIdx = Math.max(0, Math.min(greetings.length - 1, curCard.activeGreetingIndex ?? 0));
+      const prevOpening = greetings[prevIdx] || curCard.firstMessage || '';
+      const wrapped = ((Math.trunc(targetIdx) % greetings.length) + greetings.length) % greetings.length;
+      setJumpingGreeting(false);
+      setEditingOpening(false);
+      const ok = await callToolRef.current?.('story_app_select_greeting', { index: wrapped });
+      if (ok) {
+        latestDataForProxyRef.current = ok;
+        const nextOpening = greetings[wrapped] || '';
+        const row0 = chatBufferRef.current[0] as
+          | { swipe_id?: number; mes?: string; message?: string }
+          | undefined;
+        if (row0) {
+          row0.swipe_id = wrapped;
+          row0.mes = nextOpening;
+          row0.message = nextOpening;
+        }
+        const updatedCard =
+          ok.cards.find((c) => c.id === ok.config.activeCardId) ?? {
+            ...curCard,
+            activeGreetingIndex: wrapped,
+          };
+        emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
+        emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
+        emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [
+          {
+            input: prevOpening,
+            output: nextOpening,
+            character: updatedCard,
+          },
+        ]);
+        setStatusMsg(`已切换至第 ${wrapped + 1}/${greetings.length} 个开场白`);
+      }
+    },
+    [emitHostEvent],
   );
 
   // Global cross-iframe event relay: forward eventEmit() from one sandbox iframe to all peer iframes & host eventSource
@@ -4239,13 +4711,25 @@ export function AppView() {
     if (!app) return;
     invalidateWorldbookCache(bookName);
     try {
-      const res = await callAppTool(app, 'story_app_replace_worldbook', {
-        bookName,
-        entries,
-        allowEmpty,
-        cardId,
-        receiptOnly: true,
-      });
+      const serialized = JSON.stringify(entries);
+      let replaceArgs: Record<string, unknown>;
+      if (serialized.length > 240_000) {
+        const staged = await stageUploadText(serialized, '世界书 ' + bookName);
+        if (!staged) {
+          setStatusMsg((prev) =>
+            prev.startsWith('上传失败') || prev.startsWith('分片上传失败')
+              ? prev
+              : `操作失败: 世界书 ${bookName} 上传未完成`,
+          );
+          return;
+        }
+        replaceArgs = staged.uploadId
+          ? { bookName, uploadId: staged.uploadId, allowEmpty, cardId, receiptOnly: true }
+          : { bookName, entries, allowEmpty, cardId, receiptOnly: true };
+      } else {
+        replaceArgs = { bookName, entries, allowEmpty, cardId, receiptOnly: true };
+      }
+      const res = await callAppTool(app, 'story_app_replace_worldbook', replaceArgs);
       if (res?.isError) {
         const errText =
           (res.content ?? [])
@@ -4471,6 +4955,58 @@ export function AppView() {
     return groups;
   }, [activePreset, presetSearch]);
 
+  const runtimeFrontend =
+    needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
+  const panelScope =
+    hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
+      ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data?.config.userName])
+      : undefined;
+  const currentTurns = data?.storyTurns ?? [];
+  const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
+  let panelNarrative = opening ?? '';
+  if (panelScope) {
+    for (let i = allStoryTurns.length - 1; i >= 0; i--) {
+      if (!allStoryTurns[i].userOnly) {
+        panelNarrative = allStoryTurns[i].narrative;
+        break;
+      }
+    }
+  }
+  const compatMesTextRef = useRef<HTMLDivElement | null>(null);
+  const [compatMesTextHasExternalUi, setCompatMesTextHasExternalUi] = useState(false);
+
+  useEffect(() => {
+    if (!panelScope) return;
+    const host = compatMesTextRef.current;
+    if (!host) return;
+    host.querySelectorAll('img[data-tavern-probe-img="1"]').forEach((node) => node.remove());
+    for (const url of extractLatestImageUrls(panelNarrative)) {
+      const img = document.createElement('img');
+      img.dataset.tavernProbeImg = '1';
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = url;
+      img.style.display = 'none';
+      host.appendChild(img);
+    }
+  }, [panelScope, panelNarrative]);
+
+  useEffect(() => {
+    setCompatMesTextHasExternalUi(false);
+    if (!panelScope) return;
+    const host = compatMesTextRef.current;
+    if (!host) return;
+    const checkExternalUi = () =>
+      Array.from(host.children).some((el) => el.getAttribute('data-tavern-probe-img') !== '1');
+    setCompatMesTextHasExternalUi(checkExternalUi());
+    if (typeof MutationObserver === 'undefined') return;
+    const observer = new MutationObserver(() => {
+      setCompatMesTextHasExternalUi(checkExternalUi());
+    });
+    observer.observe(host, { childList: true });
+    return () => observer.disconnect();
+  }, [panelScope]);
+
   if (companionMode && companionNeedsPair) {
     const submitPair = async (e: React.FormEvent) => {
       e.preventDefault();
@@ -4557,21 +5093,9 @@ export function AppView() {
       data.sessionState.affection !== 0,
   );
 
-  const runtimeFrontend = needsScriptHistory && historicalIds !== '[]' && hydratedSnapshots !== savedSnapshots ? null : frontend;
-  const panelScope = hostMountEnabled && activeCard && runtimeFrontend?.helperScripts.length
-    ? JSON.stringify([enabledHelperSig, slotKey, runtimeRevision, data.config.userName])
-    : undefined;
   const enableRegexBeautify = data.config.enableRegexBeautify !== false;
   const unknownTagMode = data.config.unknownTagMode ?? 'fold';
   const visibleFloorLimit = Math.max(2, Math.min(200, data.config.visibleFloorLimit ?? 10));
-  const currentTurns = data.storyTurns ?? [];
-  const allStoryTurns = earlierPage ? [...earlierPage.turns, ...currentTurns] : currentTurns;
-  let panelNarrative = opening ?? '';
-  if (panelScope) {
-    for (let i = allStoryTurns.length - 1; i >= 0; i--) {
-      if (!allStoryTurns[i].userOnly) { panelNarrative = allStoryTurns[i].narrative; break; }
-    }
-  }
   const floorScopeKey = `${data.config.activeCardId ?? ''}:${data.activeChatSlot ?? 'default'}`;
   const floorStatMap = (() => {
     let bucket = floorStatCacheRef.current.get(floorScopeKey);
@@ -4659,6 +5183,105 @@ export function AppView() {
           <button className="btn" onClick={() => noticeDialog.current?.close()}>关闭</button>
         </dialog>
       )}
+      {scriptModal && (
+        <dialog
+          ref={scriptModalDialog}
+          aria-label={
+            scriptModal.kind === 'confirm'
+              ? '脚本操作确认'
+              : scriptModal.kind === 'prompt'
+                ? '脚本输入提示'
+                : '脚本提示'
+          }
+          className="card-box helper-notice"
+          onClose={() => {
+            if (scriptModalDialog.current?.open) return;
+            setScriptModal((prev) => {
+              if (prev) {
+                prev.asyncResolve(
+                  prev.kind === 'prompt'
+                    ? ST_POPUP_RESULT.CANCELLED
+                    : prev.kind === 'notice'
+                      ? ST_POPUP_RESULT.AFFIRMATIVE
+                      : ST_POPUP_RESULT.NEGATIVE,
+                );
+              }
+              return null;
+            });
+          }}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>
+            {scriptModal.kind === 'confirm'
+              ? '脚本操作确认'
+              : scriptModal.kind === 'prompt'
+                ? '脚本输入提示'
+                : '脚本提示'}
+          </strong>
+          <p style={{ margin: '0 0 12px', lineHeight: 1.6, whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>
+            {scriptModal.message}
+          </p>
+          {scriptModal.kind === 'prompt' && (
+            <input
+              className="input"
+              type="text"
+              autoFocus
+              style={{ width: '100%', marginBottom: 12 }}
+              value={scriptPromptDraft}
+              onChange={(e) => setScriptPromptDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  scriptModal.asyncResolve(scriptPromptDraft);
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
+                  }
+                  setScriptModal(null);
+                }
+              }}
+            />
+          )}
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8 }}>
+            {scriptModal.kind !== 'notice' && (
+              <button
+                type="button"
+                className="btn"
+                onClick={() => {
+                  scriptModal.asyncResolve(
+                    scriptModal.kind === 'prompt'
+                      ? ST_POPUP_RESULT.CANCELLED
+                      : ST_POPUP_RESULT.NEGATIVE,
+                  );
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
+                  }
+                  setScriptModal(null);
+                }}
+              >
+                取消
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-primary"
+              onClick={() => {
+                scriptModal.asyncResolve(
+                  scriptModal.kind === 'prompt' ? scriptPromptDraft : ST_POPUP_RESULT.AFFIRMATIVE,
+                );
+                if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                  scriptModalDialog.current.close();
+                }
+                setScriptModal(null);
+              }}
+            >
+              {scriptModal.kind === 'confirm'
+                ? '确认执行'
+                : scriptModal.kind === 'notice'
+                  ? '关闭'
+                  : '确定'}
+            </button>
+          </div>
+        </dialog>
+      )}
       {enhancedConfirmOpen && (
         <dialog
           ref={enhancedConfirmDialog}
@@ -4741,6 +5364,7 @@ export function AppView() {
         onSettlementPreview={readOnly ? showSettlementPreview : undefined}
         onGetWorldbook={handleGetWorldbook}
         onReplaceWorldbook={handleReplaceWorldbook}
+        onSelectGreeting={handleSelectGreeting}
         onMutateMessages={readOnly ? undefined : handleMutateMessages}
         onSchemaCountChange={setMvuSchemaCount}
         onScriptError={handleScriptError}
@@ -4922,10 +5546,26 @@ export function AppView() {
 
         </>
       )}
-      {(tab === 'chat' || panelScope) && <div className="chat-stream" style={tab === 'chat' ? undefined : { display: 'none' }}>
-        {tab === 'chat' && (
-          <>
-            {!activeCard && (
+      {(tab === 'chat' || panelScope) && (() => {
+        const showOpeningChrome = tab === 'chat' && hiddenFloors === 0 && Boolean(activeCard && opening);
+        const allOpeningGreetings = activeCard
+          ? (activeCard.allGreetings && activeCard.allGreetings.length > 0
+              ? activeCard.allGreetings
+              : [activeCard.firstMessage])
+          : [];
+        const openingGreetingIdx = allOpeningGreetings.length > 0
+          ? Math.max(0, Math.min(allOpeningGreetings.length - 1, activeCard?.activeGreetingIndex ?? 0))
+          : 0;
+        const currentOpeningText = allOpeningGreetings[openingGreetingIdx] || activeCard?.firstMessage || '';
+        const displayOpeningText = activeCard?.renderedOpening ?? currentOpeningText;
+        const hidePlaceholderOpening =
+          compatMesTextHasExternalUi &&
+          openingGreetingIdx === 0 &&
+          (/\[开局占位符\]|请检测是否正确安装酒馆助手/.test(currentOpeningText) ||
+            (currentOpeningText.length < 300 && /占位|酒馆助手/.test(currentOpeningText)));
+        return (
+          <div className="chat-stream" style={tab === 'chat' ? undefined : { display: 'none' }}>
+            {tab === 'chat' && !activeCard && (
               <div className="story-paper">
                 <div className="story-prose">
                   <p>欢迎来到暖墨书房。请先前往顶部「角色」与「预设」页导入角色卡与社区预设，即可在此直接落笔开演。</p>
@@ -4941,7 +5581,7 @@ export function AppView() {
               </div>
             )}
 
-            {hiddenFloors > 0 && (
+            {tab === 'chat' && hiddenFloors > 0 && (
               <button
                 className="load-more-floors-btn"
                 disabled={loadingEarlier}
@@ -4951,36 +5591,20 @@ export function AppView() {
               </button>
             )}
 
-            {hiddenFloors === 0 && activeCard && opening && (() => {
-              const allGreetings = activeCard.allGreetings && activeCard.allGreetings.length > 0
-                ? activeCard.allGreetings
-                : [activeCard.firstMessage];
-              const gIdx = Math.max(0, Math.min(allGreetings.length - 1, activeCard.activeGreetingIndex ?? 0));
-              const currentOpening = allGreetings[gIdx] || activeCard.firstMessage;
-              const displayOpening = activeCard.renderedOpening ?? currentOpening;
-              const selectGreeting = async (targetIdx: number) => {
-                const wrapped = ((targetIdx % allGreetings.length) + allGreetings.length) % allGreetings.length;
-                setJumpingGreeting(false);
-                setEditingOpening(false);
-                const ok = await callTool('story_app_select_greeting', { index: wrapped });
-                if (ok) {
-                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_SWIPED, [0]);
-                  emitHostEvent(ST_EVENT_TYPES.MESSAGE_UPDATED, [0]);
-                  emitHostEvent(ST_EVENT_TYPES.CHARACTER_FIRST_MESSAGE_SELECTED, [{
-                    input: currentOpening,
-                    output: allGreetings[wrapped] || '',
-                    character: activeCard,
-                  }]);
-                }
-                setStatusMsg(`已切换至第 ${wrapped + 1}/${allGreetings.length} 个开场白`);
-              };
-              return (
-                <div className="story-paper">
+            {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0. */}
+            {(showOpeningChrome || panelScope) && (
+              <div
+                className={showOpeningChrome ? 'story-paper' : 'st-compat-opening-shell'}
+                style={tab === 'chat' ? undefined : { display: 'none' }}
+              >
+                {showOpeningChrome && activeCard && (
                   <div className="row">
                     <span className="muted">#0 · 开场白 · {activeCard.name}</span>
                     <div className="floor-actions floor-actions-visible">
                       <span className="badge">
-                        {allGreetings.length > 1 ? `Opening ${gIdx + 1}/${allGreetings.length}` : 'Opening'}
+                        {allOpeningGreetings.length > 1
+                          ? `Opening ${openingGreetingIdx + 1}/${allOpeningGreetings.length}`
+                          : 'Opening'}
                       </span>
                       {!editingOpening ? (
                         <button
@@ -4988,7 +5612,7 @@ export function AppView() {
                           title="编辑本层开场白正文"
                           onClick={() => {
                             setEditingOpening(true);
-                            setEditingOpeningDraft(currentOpening);
+                            setEditingOpeningDraft(currentOpeningText);
                           }}
                         >
                           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
@@ -5002,7 +5626,7 @@ export function AppView() {
                             className="btn btn-xs btn-primary"
                             onClick={async () => {
                               const ok = await callTool('story_app_edit_greeting', {
-                                index: gIdx,
+                                index: openingGreetingIdx,
                                 content: editingOpeningDraft,
                               });
                               if (ok) {
@@ -5025,115 +5649,137 @@ export function AppView() {
                       )}
                     </div>
                   </div>
-                  {editingOpening ? (
-                    <textarea
-                      className="textarea"
-                      style={{ minHeight: 140 }}
-                      value={editingOpeningDraft}
-                      onChange={(e) => setEditingOpeningDraft(e.target.value)}
-                    />
-                  ) : allStoryTurns.length > 0 && !showSavedOpening ? (
-                    <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
-                  ) : (
-                    <FloorRenderer
-                      cardContext={floorCardContext}
-                      onApiProxy={handleApiProxy}
-                      onHelperControl={handleHelperControl}
-                      onExportFile={handleExportFile}
-                      key={`opening-${activeCard.id}-${gIdx}`}
-                      narrative={displayOpening
-                        .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
-                        .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
-                      messageId={0}
-                      depth={allStoryTurns.length}
-                      regexScripts={data.activeDisplayRegexScripts ?? []}
-                      enableRegex={enableRegexBeautify}
-                      proseBeautifierScripts={activeProseBeautifierScripts}
-                      unknownTagMode={unknownTagMode}
-                      charName={activeCard.name}
-                      userName={data.config.userName || 'User'}
-                      statData={data.statData ?? {}}
-                      scopedVariables={activeScopedVars}
-                      storyTurns={turnsWithCachedStat}
-                      greetings={allGreetings}
-                      activeGreetingIndex={gIdx}
-                      worldbookNames={frontend?.worldbookNames}
-                      charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
-                      onSendMessage={sendTextToChat}
-                      onSetInput={(txt) => {
-                        composerTextRef.current = txt;
-                        setComposerText(txt);
-                        setStatusMsg('已将选项填入下方输入框');
-                      }}
-                      onUpdateStatData={handleSilentStatUpdate}
-                      onGetWorldbook={handleGetWorldbook}
-                      onReplaceWorldbook={handleReplaceWorldbook}
-                      onMutateMessages={handleMutateMessages}
-                      onSelectGreeting={selectGreeting}
-                    />
-                  )}
-                  {allGreetings.length > 1 && (
-                    <div className="greeting-swipe-bar">
-                      <button
-                        className="btn btn-xs"
-                        title="上一个开场白"
-                        onClick={() => selectGreeting(gIdx - 1)}
+                )}
+
+                <div className="st-opening-body">
+                  {panelScope && (
+                    <div key={panelScope} id="chat" className="st-compat-chat-host">
+                      <div
+                        className="mes"
+                        {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name ?? '' }}
                       >
-                        ‹
-                      </button>
-                      {jumpingGreeting ? (
-                        <form
-                          style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
-                          onSubmit={(e) => {
-                            e.preventDefault();
-                            const n = parseInt(jumpGreetingInput, 10);
-                            if (Number.isFinite(n) && n >= 1 && n <= allGreetings.length) {
-                              selectGreeting(n - 1);
-                            } else {
-                              setJumpingGreeting(false);
-                            }
-                          }}
-                        >
-                          <input
-                            type="number"
-                            className="input"
-                            style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
-                            min={1}
-                            max={allGreetings.length}
-                            autoFocus
-                            value={jumpGreetingInput}
-                            onChange={(e) => setJumpGreetingInput(e.target.value)}
-                            onBlur={() => setJumpingGreeting(false)}
-                            onKeyDown={(e) => {
-                              if (e.key === 'Escape') setJumpingGreeting(false);
-                            }}
-                          />
-                          <span className="muted">/ {allGreetings.length}</span>
-                        </form>
-                      ) : (
-                        <button
-                          className="greeting-counter-btn"
-                          title="点击输入序号直接跳转到指定开场白"
-                          onClick={() => {
-                            setJumpGreetingInput(String(gIdx + 1));
-                            setJumpingGreeting(true);
-                          }}
-                        >
-                          {gIdx + 1}/{allGreetings.length}
-                        </button>
-                      )}
-                      <button
-                        className="btn btn-xs"
-                        title="下一个开场白"
-                        onClick={() => selectGreeting(gIdx + 1)}
-                      >
-                        ›
-                      </button>
+                        <div className="mes_block">
+                          <div ref={compatMesTextRef} className="mes_text" />
+                        </div>
+                      </div>
                     </div>
                   )}
+
+                  {showOpeningChrome && activeCard && (
+                    editingOpening ? (
+                      <textarea
+                        className="textarea"
+                        style={{ minHeight: 140 }}
+                        value={editingOpeningDraft}
+                        onChange={(e) => setEditingOpeningDraft(e.target.value)}
+                      />
+                    ) : allStoryTurns.length > 0 && !showSavedOpening ? (
+                      <button className="btn btn-xs" onClick={() => setShowSavedOpening(true)}>展开开场白</button>
+                    ) : hidePlaceholderOpening ? null : (
+                      <FloorRenderer
+                        cardContext={floorCardContext}
+                        onApiProxy={handleApiProxy}
+                        onHelperControl={handleHelperControl}
+                        onExportFile={handleExportFile}
+                        key={`opening-${activeCard.id}-${openingGreetingIdx}`}
+                        narrative={displayOpeningText
+                          .replace(/\{\{char\}\}|<char>/gi, activeCard.name)
+                          .replace(/\{\{user\}\}|<user>/gi, data.config.userName || 'User')}
+                        messageId={0}
+                        depth={allStoryTurns.length}
+                        regexScripts={data.activeDisplayRegexScripts ?? []}
+                        enableRegex={enableRegexBeautify}
+                        proseBeautifierScripts={activeProseBeautifierScripts}
+                        unknownTagMode={unknownTagMode}
+                        charName={activeCard.name}
+                        userName={data.config.userName || 'User'}
+                        statData={data.statData ?? {}}
+                        scopedVariables={activeScopedVars}
+                        storyTurns={turnsWithCachedStat}
+                        greetings={allOpeningGreetings}
+                        activeGreetingIndex={openingGreetingIdx}
+                        worldbookNames={frontend?.worldbookNames}
+                        charWorldbookName={activeCard.charWorldbookName || frontend?.charWorldbookName}
+                        onSendMessage={sendTextToChat}
+                        onSetInput={(txt) => {
+                          composerTextRef.current = txt;
+                          setComposerText(txt);
+                          setStatusMsg('已将选项填入下方输入框');
+                        }}
+                        onUpdateStatData={handleSilentStatUpdate}
+                        onGetWorldbook={handleGetWorldbook}
+                        onReplaceWorldbook={handleReplaceWorldbook}
+                        onMutateMessages={handleMutateMessages}
+                        onSelectGreeting={handleSelectGreeting}
+                      />
+                    )
+                  )}
                 </div>
-              );
-            })()}
+
+                {showOpeningChrome && allOpeningGreetings.length > 1 && (
+                  <div className="greeting-swipe-bar">
+                    <button
+                      className="btn btn-xs"
+                      title="上一个开场白"
+                      onClick={() => void handleSelectGreeting(openingGreetingIdx - 1)}
+                    >
+                      ‹
+                    </button>
+                    {jumpingGreeting ? (
+                      <form
+                        style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const n = parseInt(jumpGreetingInput, 10);
+                          if (Number.isFinite(n) && n >= 1 && n <= allOpeningGreetings.length) {
+                            void handleSelectGreeting(n - 1);
+                          } else {
+                            setJumpingGreeting(false);
+                          }
+                        }}
+                      >
+                        <input
+                          type="number"
+                          className="input"
+                          style={{ width: 54, height: 22, padding: '1px 5px', fontSize: 11, textAlign: 'center' }}
+                          min={1}
+                          max={allOpeningGreetings.length}
+                          autoFocus
+                          value={jumpGreetingInput}
+                          onChange={(e) => setJumpGreetingInput(e.target.value)}
+                          onBlur={() => setJumpingGreeting(false)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Escape') setJumpingGreeting(false);
+                          }}
+                        />
+                        <span className="muted">/ {allOpeningGreetings.length}</span>
+                      </form>
+                    ) : (
+                      <button
+                        className="greeting-counter-btn"
+                        title="点击输入序号直接跳转到指定开场白"
+                        onClick={() => {
+                          setJumpGreetingInput(String(openingGreetingIdx + 1));
+                          setJumpingGreeting(true);
+                        }}
+                      >
+                        {openingGreetingIdx + 1}/{allOpeningGreetings.length}
+                      </button>
+                    )}
+                    <button
+                      className="btn btn-xs"
+                      title="下一个开场白"
+                      onClick={() => void handleSelectGreeting(openingGreetingIdx + 1)}
+                    >
+                      ›
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
+
+            {tab === 'chat' && (
+              <>
 
             {visible.fullEntries.map(({ turn: t, includeUserFull }, idx, arr) => {
               const isEditing = editingTurnId === t.turnId;
@@ -5339,23 +5985,12 @@ export function AppView() {
               </>
             )}
 
-          </>
-        )}
-        {/* Keep the mount alive across tabs. A stage change discards the whole subtree. */}
-        {panelScope && (
-          <div key={panelScope} id="chat" className="st-compat-chat-host">
-            <div className="mes" {...{ mesid: '0', is_user: 'false', is_system: 'false', ch_name: activeCard?.name }}>
-              <div className="mes_block">
-                <div className="mes_text" hidden>
-                  {extractLatestImageUrls(panelNarrative)
-                    .map((url, i) => <img loading="lazy" key={i} src={url} alt="" />)}
-                </div>
-              </div>
-            </div>
+              </>
+            )}
+            {tab === 'chat' && <div ref={chatEndRef} />}
           </div>
-        )}
-        {tab === 'chat' && <div ref={chatEndRef} />}
-      </div>}
+        );
+      })()}
       {tab === 'chat' && (
         <>
           <div id="send_form" className={`composer-dock${companionMode && mobileToolsOpen ? ' cm-tools-open' : ''}`}>
