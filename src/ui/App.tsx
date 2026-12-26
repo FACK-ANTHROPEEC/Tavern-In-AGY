@@ -565,7 +565,7 @@ interface BootstrapData {
   };
 }
 
-const UI_VERSION = '0.14.3';
+const UI_VERSION = '0.14.4';
 
 export const UPLOAD_CHUNK_SIZE = 64 * 1024;
 export const UPLOAD_CHUNK_CONCURRENCY = 4;

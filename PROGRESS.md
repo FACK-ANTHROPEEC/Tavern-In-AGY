@@ -2,15 +2,15 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：**v0.14.3+dev**（本地 `dev` 已合入 PR #23，并与防多窗口手机/IM 抢单修复、4 项实战隐性 Bug 修复融合完毕，已覆写安装至本地插件目录待实测，尚未推送远程或发版）。
+- **当前阶段**：**v0.14.4**（已合入 PR #23 并与防多窗口手机/IM 抢单修复、代理与 Fake-IP 兼容、384 MiB 上传安全上限及全套实战加固一并发布）。
 - **最近完成**：
-  - **PR #23 合入 + 实战隐性 Bug 加固 (`dev` 本地已提交、未推远端)**：
+  - **PR #23 合入 + 实战加固 (`v0.14.4`)**：
     1. 合入 PR #23（CarbonAnime）：将大文件分片上传与 ST `.jsonl` 导入上限放宽至 **384 MiB 单次 / 512 MiB 全局在途**（稀疏 `Map` + 5 分钟滑动续期 + `unref()` 自动清扫孤儿分片定时器 + 前端零拷贝超限拦截 + 4 并发 UTF-16 代理对安全上传 + 10 分钟导入超时）；新增原生 ST 风格扩展在线安装（GitHub/Git/ZIP/JS）与一键检查/原位更新；托管扩展执行引擎全面切换为零 `blob:`/`data:`/`eval` 的 CSP 安全内联 `<script type="module">` 图谱执行器（`st-api-proxy.ts` + `export-bridge.ts`）；
     2. `src/core/ext-installer.ts`：补齐 **Clash/Mihomo/Sing-box TUN Fake-IP（`198.18.0.0/15`）域名放行**（字面量裸 IP 依然拦截）与零依赖 **HTTP `CONNECT` 代理隧道**（自动识别 `HTTPS_PROXY`/`HTTP_PROXY` 及 Windows 注册表系统代理并注入 `git` 子进程，遵守 `NO_PROXY`/`ProxyOverride`；裸 Socket 立即挂 `'error'` 防护与 `CONNECT` `response`/`close` 快速失败，杜绝 MCP 进程崩溃）；
     3. `src/ui/App.tsx`：修复停用单个扩展或关闭总开关时残留 `<style>` / 模块图注册表及在途异步竞态；并将 `paneId` / `rpRelayToken` 持久化至单标签页隔离的 `sessionStorage`，避免在 `/rp` 窗口刷新侧边栏导致手机接管断连；
     4. `src/core/storage.ts` + `src/agy/mcp-server.ts`：为 `listManagedExtensions()` 目录树扫描增加基于 `mtimeMs` + 30 秒软 TTL 的内存缓存，`slimForPanelOpen` 跳过扩展扫盘守住秒开；`story_app_upload_chunk` 增设 60 秒 `abortedUploadIds` 防 4 并发超限后僵尸分片重燃；
     5. `src/ui/companion-client.ts`：合并透传 `options.timeout` 与 `options.signal`，防止手机端长操作或半开连接无界挂起。
-  - **多窗口接管凭证与防抢单修复 (`dev` 本地已提交)**：
+  - **多窗口接管凭证与防抢单修复 (`v0.14.4`)**：
     1. `src/core/relay-lease.ts` + `hook-pre-invocation.ts` + `mcp-server.ts`：`/rp` 签发一次性 `rpRelayToken` 由紧随其后的 `story_open_panel` 专属领走；`story_app_companion_poll_inbox` 与 `story_app_im_poll_inbox` 服务端严格校验 `paneId` / `rpRelayToken`，未开 `/rp` 的开发窗口侧边栏严禁上报在线心跳或拉取手机/IM 消息；重启后在已绑定 `/rp` 窗口发出一楼即自动晋升 `verifiedRelayPaneId`，未绑定窗口误触则自动拉黑并回传手机端失败提示；`/rp off` 立即撤销接管并清零 `desktopRelayOnline`；
     2. 顺手修复 `mcp-server.ts` `buildBootstrapPayload({ slimForPanelOpen: true })` 在 `ensureHeavySubsystems()` 未就绪时访问 `buildSanitizedImBridgeStatus(storage)` 的冷启动竞态；
     3. `App.tsx` / `CompanionWebSettings.tsx` / `CompanionMobileChrome.tsx`：桌面侧边栏生成 `paneId`、捕获 `rpRelayToken` 立即重拉轮询，并在未绑定窗口展示「当前窗口未开 /rp（不抢单）」提示；新增 `tests/relay-lease.test.ts`。

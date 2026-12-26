@@ -1,6 +1,6 @@
 {
   "name": "tavern-in-agy",
-  "version": "0.14.3",
+  "version": "0.14.4",
   "license": "Apache-2.0",
   "description": "Local interactive fiction and character-card roleplay studio plugin built natively for Antigravity (MCP App + Local MCP Server + Lifecycle Hooks)",
   "type": "module",
