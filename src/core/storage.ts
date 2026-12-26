@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import zlib from 'node:zlib';
 import { readUserPersonas } from './user-personas.js';
 import {
   addCardMediaOrigins,
@@ -10,6 +9,15 @@ import {
   mergeTavernHelperScripts,
 } from './card-parser.js';
 import {
+  checkRemoteExtensionUpdate,
+  downloadExtensionPayloadFromUrl,
+  EXT_MAX_ARCHIVE_BYTES,
+  extractGitRepoFromHomePage,
+  extractZipBufferSafe,
+  scopeExtensionArchiveEntries,
+  type ExtensionInstallOptions,
+} from './ext-installer.js';
+import {
   createDefaultConfig,
   createDefaultState,
   type CharacterCard,
@@ -17,6 +25,8 @@ import {
   type ImBridgeSecrets,
   type Lorebook,
   type ManagedExtensionInfo,
+  type ManagedExtensionSourceMeta,
+  type ManagedExtensionUpdateCheck,
   type PendingForkContext,
   type PeriodicAnalyzerSecrets,
   type Preset,
@@ -30,6 +40,68 @@ import {
 import type { StoryAnalyzerState } from './analyzer-engine.js';
 import type { RewriteDocument } from './rewrite-engine.js';
 import type { StoryTableDatabaseState } from './table-db-types.js';
+
+export class ManagedExtensionPathTraversalError extends Error {
+  readonly statusCode = 400;
+  constructor(message = '非法扩展资源路径（禁止路径穿越）') {
+    super(message);
+    this.name = 'ManagedExtensionPathTraversalError';
+  }
+}
+
+const MANAGED_EXT_SOURCE_FILE = '.tavern-source.json';
+
+const MANAGED_EXT_TEXT_MIMES: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.svg': 'image/svg+xml; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.yaml': 'text/yaml; charset=utf-8',
+  '.yml': 'text/yaml; charset=utf-8',
+};
+
+const MANAGED_EXT_BINARY_MIMES: Record<string, string> = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+  '.bmp': 'image/bmp',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.ogg': 'audio/ogg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4',
+  '.webm': 'video/webm',
+  '.wasm': 'application/wasm',
+};
+
+function sanitizeManifestHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return undefined;
+    if (parsed.username || parsed.password) return undefined;
+    return parsed.toString();
+  } catch {
+    return undefined;
+  }
+}
 
 export const DEFAULT_PLUGIN_DATA_DIR = path.join(
   os.homedir(),
@@ -180,7 +252,7 @@ function readJsonSafe<T>(filePath: string): T | null {
   if (!fs.existsSync(filePath)) return null;
   for (let attempt = 0; attempt < 4; attempt++) {
     try {
-      return JSON.parse(fs.readFileSync(filePath, 'utf8')) as T;
+      return JSON.parse(fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '')) as T;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException)?.code;
       if (attempt < 3 && (code === 'EPERM' || code === 'EACCES' || code === 'EBUSY' || err instanceof SyntaxError)) {
@@ -1178,7 +1250,15 @@ export class TavernStorage {
         return;
       }
       for (const name of names) {
-        if (!name || name === '.' || name === '..' || name === '.git' || name === 'node_modules' || name.endsWith('.tmp')) {
+        if (
+          !name ||
+          name === '.' ||
+          name === '..' ||
+          name === '.git' ||
+          name === 'node_modules' ||
+          name.endsWith('.tmp') ||
+          (depth === 0 && (name.startsWith('.tmp-') || name.startsWith('.bak-')))
+        ) {
           continue;
         }
         const childAbs = path.join(absDir, name);
@@ -1208,43 +1288,143 @@ export class TavernStorage {
     return rel !== '' && rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel);
   }
 
+  private static isRealPathInsideDir(baseDir: string, targetPath: string): boolean {
+    if (!TavernStorage.isPathInsideDir(baseDir, targetPath)) return false;
+    try {
+      const realBase = fs.realpathSync(baseDir);
+      const realTarget = fs.realpathSync(targetPath);
+      return TavernStorage.isPathInsideDir(realBase, realTarget);
+    } catch {
+      return false;
+    }
+  }
+
+  private scanManagedExtensionFiles(extDir: string): {
+    moduleFiles: string[];
+    totalAssetBytes: number;
+  } {
+    const moduleFiles: string[] = [];
+    let totalAssetBytes = 0;
+
+    const walk = (absDir: string, relPrefix: string) => {
+      let names: string[];
+      try {
+        names = fs.readdirSync(absDir).sort();
+      } catch {
+        return;
+      }
+      for (const name of names) {
+        if (
+          !name ||
+          name === '.' ||
+          name === '..' ||
+          name === '.git' ||
+          name === '__MACOSX' ||
+          name === 'node_modules' ||
+          name === MANAGED_EXT_SOURCE_FILE
+        ) {
+          continue;
+        }
+        const absPath = path.join(absDir, name);
+        let st: fs.Stats;
+        try {
+          st = fs.lstatSync(absPath);
+        } catch {
+          continue;
+        }
+        if (st.isSymbolicLink()) continue;
+        const relPath = relPrefix ? `${relPrefix}/${name}` : name;
+        if (st.isDirectory()) {
+          walk(absPath, relPath);
+        } else if (st.isFile()) {
+          if (relPath !== 'manifest.json') {
+            totalAssetBytes += st.size;
+          }
+          if (/\.(?:js|mjs)$/i.test(name)) {
+            moduleFiles.push(relPath);
+          }
+        }
+      }
+    };
+
+    walk(extDir, '');
+    return { moduleFiles, totalAssetBytes };
+  }
+
+  private readManagedExtensionSourceMeta(extDir: string): ManagedExtensionSourceMeta | null {
+    return readJsonSafe<ManagedExtensionSourceMeta>(path.join(extDir, MANAGED_EXT_SOURCE_FILE));
+  }
+
   listManagedExtensions(): ManagedExtensionInfo[] {
     const baseDir = this.subPath('managed-extensions');
     if (!fs.existsSync(baseDir)) return [];
     const cfgMap = this.getConfig().managedExtensions ?? {};
     const out: ManagedExtensionInfo[] = [];
     for (const entry of fs.readdirSync(baseDir).sort()) {
-      if (!entry || entry === '.' || entry === '..') continue;
-      const dir = path.join(baseDir, entry);
+      if (!entry || entry === '.' || entry === '..' || entry.startsWith('.')) continue;
+      const dir = path.resolve(baseDir, entry);
       if (!TavernStorage.isPathInsideDir(baseDir, dir)) continue;
-      if (!fs.statSync(dir).isDirectory()) continue;
-      const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
-      if (!manifest || typeof manifest.js !== 'string') continue;
-      const jsClean = manifest.js.split('?')[0];
-      const jsPath = path.resolve(dir, jsClean);
-      if (!TavernStorage.isPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) {
+      let dirStat: fs.Stats;
+      try {
+        dirStat = fs.lstatSync(dir);
+      } catch {
         continue;
       }
-      const cssClean = typeof manifest.css === 'string' ? manifest.css.split('?')[0] : undefined;
+      if (!dirStat.isDirectory() || dirStat.isSymbolicLink()) continue;
+      const manifest = readJsonSafe<Record<string, unknown>>(path.join(dir, 'manifest.json'));
+      if (!manifest || typeof manifest.js !== 'string') continue;
+      const jsClean = manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+      if (!jsClean) continue;
+      const jsPath = path.resolve(dir, jsClean);
+      if (!TavernStorage.isRealPathInsideDir(dir, jsPath) || !fs.existsSync(jsPath) || !fs.statSync(jsPath).isFile()) {
+        continue;
+      }
+      const cssClean =
+        typeof manifest.css === 'string'
+          ? manifest.css.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
+          : undefined;
       const cssPath = cssClean ? path.resolve(dir, cssClean) : undefined;
       const validCss =
+        cssClean &&
         cssPath &&
-        TavernStorage.isPathInsideDir(dir, cssPath) &&
+        TavernStorage.isRealPathInsideDir(dir, cssPath) &&
         fs.existsSync(cssPath) &&
         fs.statSync(cssPath).isFile()
           ? cssClean
           : undefined;
-      const sizeBytes = fs.statSync(jsPath).size + (validCss && cssPath ? fs.statSync(cssPath).size : 0);
+
+      const { moduleFiles, totalAssetBytes } = this.scanManagedExtensionFiles(dir);
+      const fallbackBytes =
+        fs.statSync(jsPath).size + (validCss && cssPath ? fs.statSync(cssPath).size : 0);
+      const sizeBytes = totalAssetBytes > 0 ? totalAssetBytes : fallbackBytes;
+
+      const homePage =
+        sanitizeManifestHttpUrl(manifest.homePage) ?? sanitizeManifestHttpUrl(manifest.homepage);
+      const sourceMeta = this.readManagedExtensionSourceMeta(dir);
+      const isDirectUrlSource =
+        sourceMeta?.sourceType === 'zip-url' || sourceMeta?.sourceType === 'js-url';
+      const homeRepo = isDirectUrlSource ? null : extractGitRepoFromHomePage(homePage);
+      const repoUrl = sourceMeta?.repoUrl || homeRepo?.repoUrl;
+      const branch = sourceMeta?.branch || homeRepo?.branch;
       out.push({
         id: entry,
         displayName: String(manifest.display_name || entry),
         version: String(manifest.version || '1.0.0'),
         author: typeof manifest.author === 'string' ? manifest.author : undefined,
         description: typeof manifest.description === 'string' ? manifest.description : undefined,
+        ...(homePage ? { homePage } : {}),
         jsFile: jsClean,
         cssFile: validCss,
         enabled: Boolean(cfgMap[entry]?.enabled),
         sizeBytes,
+        moduleCount: Math.max(1, moduleFiles.length),
+        ...(sourceMeta?.sourceType ? { sourceType: sourceMeta.sourceType } : {}),
+        ...(repoUrl ? { repoUrl } : {}),
+        ...(sourceMeta?.downloadUrl ? { downloadUrl: sourceMeta.downloadUrl } : {}),
+        ...(branch ? { branch } : {}),
+        ...(sourceMeta?.commitSha ? { commitSha: sourceMeta.commitSha } : {}),
+        ...(sourceMeta?.installedAt ? { installedAt: sourceMeta.installedAt } : {}),
+        ...(sourceMeta?.updatedAt ? { updatedAt: sourceMeta.updatedAt } : {}),
       });
     }
     return out;
@@ -1257,15 +1437,177 @@ export class TavernStorage {
     if (!info) return null;
     const dir = this.subPath('managed-extensions', safeExtId);
     const jsPath = path.resolve(dir, info.jsFile);
-    if (!TavernStorage.isPathInsideDir(dir, jsPath)) return null;
+    if (!TavernStorage.isRealPathInsideDir(dir, jsPath)) return null;
     const js = fs.readFileSync(jsPath, 'utf8');
     let css = '';
     if (info.cssFile) {
       const cssPath = path.resolve(dir, info.cssFile);
-      if (!TavernStorage.isPathInsideDir(dir, cssPath)) return null;
+      if (!TavernStorage.isRealPathInsideDir(dir, cssPath)) return null;
       css = fs.readFileSync(cssPath, 'utf8');
     }
     return { info, js, css };
+  }
+
+  getManagedExtensionModuleBundle(id: string): {
+    info: ManagedExtensionInfo;
+    entryJsFile: string;
+    modules: Record<string, string>;
+    css: string;
+  } | null {
+    const safeExtId = String(id || '').replace(/[^a-zA-Z0-9_\-\.]/g, '');
+    if (!safeExtId || safeExtId !== id || safeExtId === '.' || safeExtId.includes('..')) {
+      return null;
+    }
+    const info = this.listManagedExtensions().find((item) => item.id === safeExtId);
+    if (!info) return null;
+    const dir = path.resolve(this.subPath('managed-extensions', safeExtId));
+    const { moduleFiles } = this.scanManagedExtensionFiles(dir);
+    const modules: Record<string, string> = {};
+    for (const rel of moduleFiles) {
+      const abs = path.resolve(dir, rel);
+      if (!TavernStorage.isRealPathInsideDir(dir, abs)) continue;
+      modules[rel] = fs.readFileSync(abs, 'utf8');
+    }
+    const entryJsFile = info.jsFile.replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '');
+    if (!(entryJsFile in modules)) {
+      const entryAbs = path.resolve(dir, entryJsFile);
+      if (!TavernStorage.isRealPathInsideDir(dir, entryAbs) || !fs.existsSync(entryAbs)) return null;
+      modules[entryJsFile] = fs.readFileSync(entryAbs, 'utf8');
+    }
+    let css = '';
+    if (info.cssFile) {
+      const cssPath = path.resolve(dir, info.cssFile);
+      if (!TavernStorage.isRealPathInsideDir(dir, cssPath)) return null;
+      css = fs.readFileSync(cssPath, 'utf8');
+    }
+    return { info, entryJsFile, modules, css };
+  }
+
+  readManagedExtensionStaticFile(
+    id: string,
+    relPath: string,
+  ): { mimeType: string; encoding: 'utf8' | 'base64'; content: string } | null {
+    const rawId = String(id ?? '').trim();
+    if (
+      !rawId ||
+      rawId === '.' ||
+      rawId === '..' ||
+      rawId.includes('..') ||
+      /[^a-zA-Z0-9_\-\.]/.test(rawId)
+    ) {
+      throw new ManagedExtensionPathTraversalError('非法扩展 ID');
+    }
+
+    const rawRel = String(relPath ?? '').trim();
+    if (!rawRel) {
+      throw new ManagedExtensionPathTraversalError('扩展资源相对路径不能为空');
+    }
+    const withoutQuery = rawRel.split(/[?#]/, 1)[0];
+    if (
+      !withoutQuery ||
+      withoutQuery.includes('\\') ||
+      /^[A-Za-z]:/.test(withoutQuery) ||
+      withoutQuery.startsWith('/')
+    ) {
+      throw new ManagedExtensionPathTraversalError('非法扩展资源路径');
+    }
+    const rawSegments = withoutQuery.split('/');
+    const segments: string[] = [];
+    for (const rawSeg of rawSegments) {
+      if (!rawSeg) {
+        throw new ManagedExtensionPathTraversalError('非法扩展资源路径（禁止路径穿越）');
+      }
+      let seg: string;
+      try {
+        seg = decodeURIComponent(rawSeg);
+      } catch {
+        throw new ManagedExtensionPathTraversalError('扩展资源路径包含无效的 URL 编码');
+      }
+      if (
+        !seg ||
+        seg === '.' ||
+        seg === '..' ||
+        seg.includes('/') ||
+        seg.includes('\\') ||
+        /^[A-Za-z]:/.test(seg) ||
+        /[\x00-\x1f]/.test(seg)
+      ) {
+        throw new ManagedExtensionPathTraversalError('非法扩展资源路径（禁止路径穿越）');
+      }
+      segments.push(seg);
+    }
+    if (segments.length === 0 || segments[segments.length - 1] === MANAGED_EXT_SOURCE_FILE) {
+      throw new ManagedExtensionPathTraversalError('非法扩展资源路径（禁止路径穿越）');
+    }
+
+    const baseDir = path.resolve(this.subPath('managed-extensions'));
+    let extDir = path.resolve(baseDir, rawId);
+    if (!TavernStorage.isPathInsideDir(baseDir, extDir)) {
+      throw new ManagedExtensionPathTraversalError('非法扩展目录');
+    }
+    if (!fs.existsSync(extDir) && fs.existsSync(baseDir)) {
+      // Fallback when an extension imported from a branch archive (e.g. `MyExt-main.zip`)
+      // or differing in casing hardcodes `scripts/extensions/third-party/MyExt/...`.
+      const lowerId = rawId.toLowerCase();
+      const candidates = this.listManagedExtensions().filter((item) => {
+        const itemLower = item.id.toLowerCase();
+        if (
+          itemLower === lowerId ||
+          itemLower === `${lowerId}-main` ||
+          itemLower === `${lowerId}-master`
+        ) {
+          return true;
+        }
+        const repoTail = item.repoUrl?.split('/').pop()?.replace(/\.git$/i, '')?.toLowerCase();
+        return Boolean(repoTail && repoTail === lowerId);
+      });
+      if (candidates.length === 1) {
+        const resolvedCandidateDir = path.resolve(baseDir, candidates[0].id);
+        if (TavernStorage.isPathInsideDir(baseDir, resolvedCandidateDir)) {
+          extDir = resolvedCandidateDir;
+        }
+      }
+    }
+    const targetPath = path.resolve(extDir, segments.join('/'));
+    if (!TavernStorage.isPathInsideDir(extDir, targetPath)) {
+      throw new ManagedExtensionPathTraversalError('非法扩展资源路径（越出扩展根目录）');
+    }
+    if (!fs.existsSync(extDir) || !fs.existsSync(targetPath)) {
+      return null;
+    }
+
+    const extLstat = fs.lstatSync(extDir);
+    if (extLstat.isSymbolicLink() || !extLstat.isDirectory()) {
+      throw new ManagedExtensionPathTraversalError('非法符号链接路径穿越');
+    }
+    const realBaseDir = fs.realpathSync(baseDir);
+    const realExtDir = fs.realpathSync(extDir);
+    if (!TavernStorage.isPathInsideDir(realBaseDir, realExtDir)) {
+      throw new ManagedExtensionPathTraversalError('非法符号链接路径穿越');
+    }
+    const realTarget = fs.realpathSync(targetPath);
+    if (!TavernStorage.isPathInsideDir(realExtDir, realTarget)) {
+      throw new ManagedExtensionPathTraversalError('非法符号链接路径穿越');
+    }
+    if (!fs.statSync(realTarget).isFile()) {
+      return null;
+    }
+
+    const ext = path.extname(targetPath).toLowerCase();
+    const textMime = MANAGED_EXT_TEXT_MIMES[ext];
+    if (textMime) {
+      return {
+        mimeType: textMime,
+        encoding: 'utf8',
+        content: fs.readFileSync(targetPath, 'utf8'),
+      };
+    }
+    const binMime = MANAGED_EXT_BINARY_MIMES[ext] ?? 'application/octet-stream';
+    return {
+      mimeType: binMime,
+      encoding: 'base64',
+      content: fs.readFileSync(targetPath).toString('base64'),
+    };
   }
 
   private sanitizeManagedExtId(raw: string): string {
@@ -1280,125 +1622,32 @@ export class TavernStorage {
 
   /**
    * Minimal pure-Node ZIP reader supporting Store (method 0) and Deflate (method 8)
-   * with strict path-traversal and 30 MB total decompressed size limits.
+   * with strict path-traversal and 50 MB / 1200 files decompressed safety limits.
    */
   private extractZipEntriesSafe(zipBuf: Buffer): Array<{ relPath: string; data: Buffer }> {
-    const MAX_TOTAL_BYTES = 30 * 1024 * 1024;
-    const MAX_FILES = 600;
-    let eocdOffset = -1;
-    const minOffset = Math.max(0, zipBuf.length - 65557);
-    for (let i = zipBuf.length - 22; i >= minOffset; i -= 1) {
-      if (zipBuf.readUInt32LE(i) === 0x06054b50) {
-        eocdOffset = i;
-        break;
-      }
-    }
-    if (eocdOffset < 0) {
-      throw new Error('无效的 ZIP 扩展压缩包（未找到目录尾）');
-    }
-    const cdSize = zipBuf.readUInt32LE(eocdOffset + 12);
-    const cdOffset = zipBuf.readUInt32LE(eocdOffset + 16);
-    if (cdOffset + cdSize > zipBuf.length) {
-      throw new Error('ZIP 目录索引越界');
-    }
-
-    const entries: Array<{ relPath: string; data: Buffer }> = [];
-    let cursor = cdOffset;
-    let totalBytes = 0;
-    while (cursor < cdOffset + cdSize) {
-      if (cursor + 46 > zipBuf.length || zipBuf.readUInt32LE(cursor) !== 0x02014b50) break;
-      const compression = zipBuf.readUInt16LE(cursor + 10);
-      const compSize = zipBuf.readUInt32LE(cursor + 20);
-      const uncompSize = zipBuf.readUInt32LE(cursor + 24);
-      const nameLen = zipBuf.readUInt16LE(cursor + 28);
-      const extraLen = zipBuf.readUInt16LE(cursor + 30);
-      const commentLen = zipBuf.readUInt16LE(cursor + 32);
-      const localHeaderOffset = zipBuf.readUInt32LE(cursor + 42);
-      const rawName = zipBuf.subarray(cursor + 46, cursor + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
-      cursor += 46 + nameLen + extraLen + commentLen;
-
-      if (!rawName || rawName.endsWith('/')) continue;
-      const parts = rawName.split('/').filter(Boolean);
-      if (
-        rawName.startsWith('/') ||
-        /^[A-Za-z]:/.test(rawName) ||
-        parts.some((p) => p === '.' || p === '..' || p === '__MACOSX' || p === '.git')
-      ) {
-        continue;
-      }
-      if (entries.length >= MAX_FILES) {
-        throw new Error(`ZIP 扩展包文件数量超过上限 (${MAX_FILES})`);
-      }
-      if (
-        compSize === 0xffffffff ||
-        uncompSize === 0xffffffff ||
-        localHeaderOffset === 0xffffffff
-      ) {
-        throw new Error(`暂不支持 ZIP64 扩展条目: ${rawName}`);
-      }
-      if (uncompSize > MAX_TOTAL_BYTES || totalBytes + uncompSize > MAX_TOTAL_BYTES) {
-        throw new Error('ZIP 扩展包解压体积超过 30 MB 安全上限');
-      }
-      if (localHeaderOffset + 30 > zipBuf.length || zipBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
-        throw new Error(`ZIP 条目损坏: ${rawName}`);
-      }
-      const lhNameLen = zipBuf.readUInt16LE(localHeaderOffset + 26);
-      const lhExtraLen = zipBuf.readUInt16LE(localHeaderOffset + 28);
-      const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
-      if (dataStart > zipBuf.length || dataStart + compSize > zipBuf.length) {
-        throw new Error(`ZIP 条目数据区越界: ${rawName}`);
-      }
-      const compSlice = zipBuf.subarray(dataStart, dataStart + compSize);
-      let data: Buffer;
-      if (compression === 0) {
-        data = Buffer.from(compSlice);
-      } else if (compression === 8) {
-        data = zlib.inflateRawSync(compSlice, { maxOutputLength: MAX_TOTAL_BYTES - totalBytes + 1 });
-      } else {
-        throw new Error(`暂不支持的 ZIP 压缩算法 (${compression}): ${rawName}`);
-      }
-      totalBytes += data.byteLength;
-      if (totalBytes > MAX_TOTAL_BYTES) {
-        throw new Error('ZIP 扩展包解压体积超过 30 MB 安全上限');
-      }
-      entries.push({ relPath: parts.join('/'), data });
-    }
-    return entries;
+    return extractZipBufferSafe(zipBuf);
   }
 
   installManagedExtensionZip(zipBase64: string, filename = 'extension.zip'): { info: ManagedExtensionInfo; warning?: string } {
     const cleanB64 = String(zipBase64 || '').replace(/^data:[^;]+;base64,/, '');
     const zipBuf = Buffer.from(cleanB64, 'base64');
     if (zipBuf.byteLength === 0) throw new Error('扩展压缩包内容为空');
-    if (zipBuf.byteLength > 25 * 1024 * 1024) throw new Error('扩展压缩包超过 25 MB 上限');
+    if (zipBuf.byteLength > EXT_MAX_ARCHIVE_BYTES) {
+      throw new Error('扩展压缩包超过 50 MB 上限');
+    }
 
     const rawEntries = this.extractZipEntriesSafe(zipBuf);
     if (rawEntries.length === 0) throw new Error('压缩包中未发现可安装的扩展文件');
+    const scopedFiles = scopeExtensionArchiveEntries(rawEntries);
+    const now = new Date().toISOString();
 
-    const manifestCandidates = rawEntries
-      .filter((e) => e.relPath === 'manifest.json' || e.relPath.endsWith('/manifest.json'))
-      .sort((a, b) => a.relPath.split('/').length - b.relPath.split('/').length);
-
-    let rootPrefix = '';
-    if (manifestCandidates.length > 0) {
-      const mRel = manifestCandidates[0].relPath;
-      rootPrefix = mRel === 'manifest.json' ? '' : mRel.slice(0, mRel.length - 'manifest.json'.length);
-    } else {
-      const firstSegs = new Set(rawEntries.map((e) => e.relPath.split('/')[0]));
-      if (firstSegs.size === 1 && rawEntries.every((e) => e.relPath.includes('/'))) {
-        rootPrefix = `${[...firstSegs][0]}/`;
-      }
-    }
-
-    const scopedFiles: Array<{ relPath: string; data: Buffer }> = [];
-    for (const e of rawEntries) {
-      if (rootPrefix && !e.relPath.startsWith(rootPrefix)) continue;
-      const stripped = rootPrefix ? e.relPath.slice(rootPrefix.length) : e.relPath;
-      if (!stripped) continue;
-      scopedFiles.push({ relPath: stripped, data: e.data });
-    }
-
-    return this.writeManagedExtensionBundle(scopedFiles, filename);
+    return this.writeManagedExtensionBundle(scopedFiles, filename, {
+      sourceMeta: {
+        sourceType: 'local',
+        installedAt: now,
+        updatedAt: now,
+      },
+    });
   }
 
   installManagedExtensionFiles(
@@ -1413,7 +1662,7 @@ export class TavernStorage {
     if (files.length > MAX_FILES) {
       throw new Error(`扩展文件数量超过上限 (${MAX_FILES})`);
     }
-    const scopedFiles: Array<{ relPath: string; data: Buffer }> = [];
+    const rawEntries: Array<{ relPath: string; data: Buffer }> = [];
     let totalBytes = 0;
     for (const f of files) {
       const rawName = String(f.name || '').replace(/\\/g, '/').trim();
@@ -1422,7 +1671,13 @@ export class TavernStorage {
         .split('/')
         .filter((p) => p && p !== '.' && p !== '..' && !/^[A-Za-z]:$/.test(p))
         .join('/');
-      if (!cleanRel) continue;
+      if (
+        !cleanRel ||
+        cleanRel === MANAGED_EXT_SOURCE_FILE ||
+        cleanRel.endsWith(`/${MANAGED_EXT_SOURCE_FILE}`)
+      ) {
+        continue;
+      }
       const data = f.encoding === 'base64'
         ? Buffer.from(String(f.content || '').replace(/^data:[^;]+;base64,/, ''), 'base64')
         : Buffer.from(String(f.content || ''), 'utf8');
@@ -1430,23 +1685,114 @@ export class TavernStorage {
       if (totalBytes > MAX_TOTAL_BYTES) {
         throw new Error('扩展文件总体积超过 30 MB 安全上限');
       }
-      scopedFiles.push({ relPath: cleanRel, data });
+      rawEntries.push({ relPath: cleanRel, data });
     }
-    if (scopedFiles.length === 0) {
+    if (rawEntries.length === 0) {
       throw new Error('未发现有效的扩展文件');
     }
-    return this.writeManagedExtensionBundle(scopedFiles, fallbackName);
+    const scopedFiles = scopeExtensionArchiveEntries(rawEntries);
+    const now = new Date().toISOString();
+    return this.writeManagedExtensionBundle(scopedFiles, fallbackName, {
+      sourceMeta: {
+        sourceType: 'local',
+        installedAt: now,
+        updatedAt: now,
+      },
+    });
+  }
+
+  async installManagedExtensionFromUrl(
+    url: string,
+    opts?: ExtensionInstallOptions,
+  ): Promise<{ info: ManagedExtensionInfo; warning?: string }> {
+    const payload = await downloadExtensionPayloadFromUrl(url, opts);
+    return this.writeManagedExtensionBundle(payload.files, payload.fallbackName, {
+      sourceMeta: payload.sourceMeta,
+    });
+  }
+
+  async checkManagedExtensionUpdates(
+    id?: string,
+    opts?: ExtensionInstallOptions,
+  ): Promise<ManagedExtensionUpdateCheck[]> {
+    const all = this.listManagedExtensions();
+    const targets = id ? all.filter((item) => item.id === id) : all;
+    if (id && targets.length === 0) {
+      throw new Error(`找不到托管扩展: ${id}`);
+    }
+    const checks: ManagedExtensionUpdateCheck[] = [];
+    for (const item of targets) {
+      const extDir = this.subPath('managed-extensions', item.id);
+      const sourceMeta = this.readManagedExtensionSourceMeta(extDir);
+      const result = await checkRemoteExtensionUpdate(item, {
+        ...opts,
+        sourceMeta,
+      });
+      checks.push(result);
+    }
+    return checks;
+  }
+
+  async updateManagedExtension(
+    id: string,
+    opts?: ExtensionInstallOptions,
+  ): Promise<ManagedExtensionInfo> {
+    const safeExtId = String(id || '').replace(/[^a-zA-Z0-9_\-\.]/g, '');
+    if (!safeExtId || safeExtId !== id || safeExtId.includes('..')) {
+      throw new Error(`非法的扩展 ID: ${id}`);
+    }
+    const existing = this.listManagedExtensions().find((item) => item.id === safeExtId);
+    if (!existing) {
+      throw new Error(`找不到托管扩展: ${id}`);
+    }
+    const extDir = this.subPath('managed-extensions', existing.id);
+    const prevMeta = this.readManagedExtensionSourceMeta(extDir);
+    const isDirectUrlSource =
+      existing.sourceType === 'zip-url' || existing.sourceType === 'js-url';
+    const sourceUrl = isDirectUrlSource
+      ? existing.downloadUrl
+      : existing.repoUrl || existing.downloadUrl;
+    if (!sourceUrl) {
+      throw new Error(`扩展「${existing.displayName}」缺少关联仓库或下载地址，无法在线更新`);
+    }
+
+    const payload = await downloadExtensionPayloadFromUrl(sourceUrl, {
+      ...opts,
+      branch: opts?.branch ?? existing.branch,
+    });
+    const now = new Date().toISOString();
+    const mergedMeta: ManagedExtensionSourceMeta = {
+      ...payload.sourceMeta,
+      installedAt: prevMeta?.installedAt ?? existing.installedAt ?? payload.sourceMeta.installedAt,
+      updatedAt: now,
+    };
+    const { info } = this.writeManagedExtensionBundle(payload.files, existing.id, {
+      targetExtId: existing.id,
+      preserveEnabled: true,
+      sourceMeta: mergedMeta,
+    });
+    return info;
   }
 
   private writeManagedExtensionBundle(
-    files: Array<{ relPath: string; data: Buffer }>,
+    rawFiles: Array<{ relPath: string; data: Buffer }>,
     fallbackName: string,
+    opts?: {
+      targetExtId?: string;
+      preserveEnabled?: boolean;
+      sourceMeta?: ManagedExtensionSourceMeta;
+    },
   ): { info: ManagedExtensionInfo; warning?: string } {
+    const files = rawFiles.filter(
+      (f) =>
+        f.relPath !== MANAGED_EXT_SOURCE_FILE &&
+        !f.relPath.endsWith(`/${MANAGED_EXT_SOURCE_FILE}`),
+    );
     const manifestEntry = files.find((f) => f.relPath === 'manifest.json');
     let manifest: Record<string, unknown> | null = null;
     if (manifestEntry) {
       try {
-        manifest = JSON.parse(manifestEntry.data.toString('utf8')) as Record<string, unknown>;
+        manifest = JSON.parse(manifestEntry.data.toString('utf8').replace(/^\uFEFF/, '')) as Record<string, unknown>;
       } catch {
         throw new Error('manifest.json 解析失败，请检查 JSON 语法');
       }
@@ -1465,16 +1811,28 @@ export class TavernStorage {
       files.push({ relPath: 'manifest.json', data: Buffer.from(JSON.stringify(manifest, null, 2), 'utf8') });
     }
 
-    const jsClean = typeof manifest.js === 'string' ? manifest.js.split('?')[0].replace(/^(?:\.\/|\/)+/, '') : '';
+    const jsClean =
+      typeof manifest.js === 'string'
+        ? manifest.js.split('?')[0].replace(/\\/g, '/').replace(/^(?:\.\/|\/)+/, '')
+        : '';
     if (!jsClean || !files.some((f) => f.relPath === jsClean)) {
       throw new Error(`manifest.json 指定的入口脚本不存在: ${jsClean || '(空)'}`);
     }
 
     const baseIdHint =
+      (opts?.targetExtId && opts.targetExtId.trim()) ||
       (typeof manifest.id === 'string' && manifest.id.trim()) ||
       fallbackName.replace(/\.(?:zip|js|mjs|json)$/i, '') ||
       String(manifest.display_name || 'st-extension');
-    const extId = this.sanitizeManagedExtId(baseIdHint);
+    const extId = opts?.targetExtId
+      ? opts.targetExtId.replace(/[^a-zA-Z0-9_\-\.]/g, '')
+      : this.sanitizeManagedExtId(baseIdHint);
+    if (!extId || extId.includes('..')) {
+      throw new Error('非法的扩展 ID');
+    }
+
+    const prevCfgMap = this.getConfig().managedExtensions ?? {};
+    const prevEnabled = Boolean(prevCfgMap[extId]?.enabled);
 
     const baseDir = this.subPath('managed-extensions');
     fs.mkdirSync(baseDir, { recursive: true });
@@ -1482,8 +1840,15 @@ export class TavernStorage {
     if (!TavernStorage.isPathInsideDir(baseDir, targetDir)) {
       throw new Error('非法的扩展 ID');
     }
-    const stagingDir = path.resolve(baseDir, `.tmp-${extId}-${Date.now()}`);
+    const prevSourceMeta = fs.existsSync(targetDir)
+      ? this.readManagedExtensionSourceMeta(targetDir)
+      : null;
+
+    const swapNonce = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const stagingDir = path.resolve(baseDir, `.tmp-${extId}-${swapNonce}`);
+    const backupDir = path.resolve(baseDir, `.bak-${extId}-${swapNonce}`);
     fs.mkdirSync(stagingDir, { recursive: true });
+    let movedExistingToBackup = false;
     try {
       for (const f of files) {
         const dest = path.resolve(stagingDir, f.relPath);
@@ -1491,30 +1856,58 @@ export class TavernStorage {
         fs.mkdirSync(path.dirname(dest), { recursive: true });
         fs.writeFileSync(dest, f.data);
       }
+      if (opts?.sourceMeta) {
+        const metaToWrite: ManagedExtensionSourceMeta = {
+          ...opts.sourceMeta,
+          installedAt: prevSourceMeta?.installedAt ?? opts.sourceMeta.installedAt,
+        };
+        fs.writeFileSync(
+          path.join(stagingDir, MANAGED_EXT_SOURCE_FILE),
+          JSON.stringify(metaToWrite, null, 2),
+          'utf8',
+        );
+      } else if (prevSourceMeta) {
+        fs.writeFileSync(
+          path.join(stagingDir, MANAGED_EXT_SOURCE_FILE),
+          JSON.stringify(prevSourceMeta, null, 2),
+          'utf8',
+        );
+      }
       if (fs.existsSync(targetDir)) {
-        fs.rmSync(targetDir, { recursive: true, force: true });
+        renameWithRetry(targetDir, backupDir);
+        movedExistingToBackup = true;
       }
       renameWithRetry(stagingDir, targetDir);
+      if (movedExistingToBackup) {
+        try {
+          fs.rmSync(backupDir, { recursive: true, force: true });
+        } catch {
+          // ignore best-effort backup cleanup
+        }
+      }
     } catch (err) {
+      if (movedExistingToBackup && !fs.existsSync(targetDir) && fs.existsSync(backupDir)) {
+        try {
+          renameWithRetry(backupDir, targetDir);
+        } catch {
+          // ignore rollback failure
+        }
+      }
       try { fs.rmSync(stagingDir, { recursive: true, force: true }); } catch { /* ignore */ }
       throw err;
     }
 
     const cfgMap = this.getConfig().managedExtensions ?? {};
-    if (!(extId in cfgMap)) {
+    if (opts?.preserveEnabled) {
+      this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: prevEnabled } } });
+    } else if (!(extId in cfgMap)) {
       this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: false } } });
     }
 
     const info = this.listManagedExtensions().find((item) => item.id === extId);
     if (!info) throw new Error('扩展写入完成但校验失败');
 
-    const entryJsText = fs.readFileSync(path.resolve(targetDir, info.jsFile), 'utf8');
-    const hasLocalRelativeImports = /(?:from\s+|import\s*\(\s*)['"]\.\/(?!scripts\/|script\.js)[^'"]+\.(?:js|mjs)['"]/i.test(entryJsText);
-    const warning = hasLocalRelativeImports
-      ? '该扩展为多文件未打包源码，侧栏内直接加载可能存在相对子模块限制；建议使用单文件 bundle 构建版。'
-      : undefined;
-
-    return { info, warning };
+    return { info };
   }
 
   deleteManagedExtension(id: string): boolean {

@@ -865,16 +865,51 @@ export interface RewriteEngineSettings {
   skipUserMessages?: boolean;
 }
 
+export type ManagedExtensionSourceType = 'git' | 'zip-url' | 'js-url' | 'local';
+
+export interface ManagedExtensionSourceMeta {
+  sourceType: ManagedExtensionSourceType;
+  repoUrl?: string;
+  downloadUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  etag?: string;
+  installedAt: string;
+  updatedAt: string;
+}
+
 export interface ManagedExtensionInfo {
   id: string;
   displayName: string;
   version: string;
   author?: string;
   description?: string;
+  homePage?: string;
   jsFile: string;
   cssFile?: string;
   enabled: boolean;
   sizeBytes: number;
+  moduleCount?: number;
+  sourceType?: ManagedExtensionSourceType;
+  repoUrl?: string;
+  downloadUrl?: string;
+  branch?: string;
+  commitSha?: string;
+  installedAt?: string;
+  updatedAt?: string;
+}
+
+export interface ManagedExtensionUpdateCheck {
+  id: string;
+  checkable: boolean;
+  hasUpdate: boolean;
+  currentVersion: string;
+  remoteVersion?: string;
+  currentCommitSha?: string;
+  remoteCommitSha?: string;
+  repoUrl?: string;
+  branch?: string;
+  error?: string;
 }
 
 export type CompanionBindMode = 'lan' | 'loopback';

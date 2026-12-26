@@ -10,6 +10,16 @@ import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { applyRegexScripts } from '../src/core/regex-engine.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { prepareGlobalHelperImport } from '../src/ui/GlobalHelperManager.js';
+import type { AppRpcClient, AppToolResult } from '../src/ui/app-rpc.js';
+import {
+  buildUploadChunkRanges,
+  CHAT_HISTORY_IMPORT_TIMEOUT_MS,
+  normalizeAppToolTimeout,
+  resolveImportedChatTurnCount,
+  stageUploadTextWithApp,
+  UPLOAD_CHUNK_CONCURRENCY,
+  UPLOAD_CHUNK_SIZE,
+} from '../src/ui/App.js';
 
 describe('TavernHelper MCP actions end-to-end integration', () => {
   const uri = 'ui://story-studio/app.html';
@@ -707,7 +717,7 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
     expect(gh1Full.content).toContain('alpha-cdn.example');
   });
 
-  it('enforces upload chunk limits (blank id, OOB chunkIndex, incomplete consume, per-chunk, single & cross-session 20 MiB, 16 sessions) and direct jsonText 20 MiB cap', async () => {
+  it('enforces structural upload guards while allowing >20 MiB payloads, >200 chunks, sliding TTL, direct >20 MiB jsonText, and >20 MiB .jsonl chat imports', async () => {
     // 1. Blank uploadId & chunkIndex >= totalChunks rejected
     expect(
       (await callRaw('story_app_upload_chunk', { uploadId: '   ', chunkIndex: 0, totalChunks: 1, data: '{}' })).isError,
@@ -721,57 +731,388 @@ describe('TavernHelper MCP actions end-to-end integration', () => {
       (await callRaw('story_app_upload_chunk', { uploadId: 'oversize-1', chunkIndex: 0, totalChunks: 1, data: 'a'.repeat(512 * 1024 + 1) })).isError,
     ).toBe(true);
 
-    // 3. Single-session total bytes > 20 MiB rejected (41 chunks x 512 KiB = 20.5 MiB)
-    const halfMiB = 'b'.repeat(512 * 1024);
-    for (let i = 0; i < 40; i++) {
-      await call('story_app_upload_chunk', { uploadId: 'big-session', chunkIndex: i, totalChunks: 41, data: halfMiB });
+    // 3. Single-session total bytes > 20 MiB succeeds (42 chunks x 512 KiB = 21 MiB) and consumes cleanly
+    const halfMiBSpaces = ' '.repeat(512 * 1024);
+    for (let i = 0; i < 42; i++) {
+      const data =
+        i === 0
+          ? '[' + ' '.repeat(512 * 1024 - 1)
+          : i === 41
+            ? ' '.repeat(512 * 1024 - 1) + ']'
+            : halfMiBSpaces;
+      const chunkRes = await call('story_app_upload_chunk', {
+        uploadId: 'big-session',
+        chunkIndex: i,
+        totalChunks: 42,
+        data,
+      });
+      expect(chunkRes.received).toBe(i + 1);
     }
+    const bigConsumed = await call('story_app_replace_regexes', {
+      scope: 'global',
+      uploadId: 'big-session',
+      receiptOnly: true,
+    });
+    expect(bigConsumed.ok).toBe(true);
+
+    // 4. > 200 chunks (205 chunks) upload succeeds, duplicate retry doesn't double-count, and consumes cleanly
+    for (let i = 0; i < 205; i++) {
+      const data = i === 0 ? '[' : i === 204 ? ']' : ' ';
+      const chunkRes = await call('story_app_upload_chunk', {
+        uploadId: 'many-chunks',
+        chunkIndex: i,
+        totalChunks: 205,
+        data,
+      });
+      expect(chunkRes.received).toBe(i + 1);
+      expect(chunkRes.totalChunks).toBe(205);
+    }
+    const dupRetry = await call('story_app_upload_chunk', {
+      uploadId: 'many-chunks',
+      chunkIndex: 0,
+      totalChunks: 205,
+      data: '[',
+    });
+    expect(dupRetry.received).toBe(205);
+    const manyConsumed = await call('story_app_replace_regexes', {
+      scope: 'global',
+      uploadId: 'many-chunks',
+      receiptOnly: true,
+    });
+    expect(manyConsumed.ok).toBe(true);
+
+    // 4b. Huge totalChunks (2^32, legal under z.number().int().min(1)) uses lazy sparse storage without RangeError/OOM
+    const hugeTotalRes = await call('story_app_upload_chunk', {
+      uploadId: 'sparse-2pow32',
+      chunkIndex: 0,
+      totalChunks: 4_294_967_296,
+      data: '[',
+    });
+    expect(hugeTotalRes.received).toBe(1);
+    expect(hugeTotalRes.totalChunks).toBe(4_294_967_296);
+    const hugeTotalMissing = await callRaw('story_app_replace_regexes', {
+      scope: 'global',
+      uploadId: 'sparse-2pow32',
+      receiptOnly: true,
+    });
+    expect(hugeTotalMissing.isError).toBe(true);
+    expect(JSON.stringify(hugeTotalMissing.content)).toContain('missing chunk 2/4294967296');
+    // Reset & consume sparse-2pow32 so the 16-session cap test below has exact deterministic session count
+    await call('story_app_upload_chunk', {
+      uploadId: 'sparse-2pow32',
+      chunkIndex: 0,
+      totalChunks: 1,
+      data: '[]',
+    });
     expect(
-      (await callRaw('story_app_upload_chunk', { uploadId: 'big-session', chunkIndex: 40, totalChunks: 41, data: halfMiB })).isError,
+      (await call('story_app_replace_regexes', { scope: 'global', uploadId: 'sparse-2pow32', receiptOnly: true })).ok,
     ).toBe(true);
 
-    // Failed UI uploads are retried under a new ID. The abandoned partial
-    // upload must not block even a two-byte retry for the next five minutes.
-    await call('story_app_upload_chunk', { uploadId: 'retry', chunkIndex: 0, totalChunks: 1, data: '[]' });
-    await call('story_app_replace_regexes', { scope: 'global', uploadId: 'retry' });
-
-    // 4. Cross-session global 20 MiB cap: Session A = 15 MiB (30 x 512 KiB) + Session B = 5 MiB (10 x 512 KiB) ok, +0.5 MiB fails
-    for (let i = 0; i < 30; i++) {
-      await call('story_app_upload_chunk', { uploadId: 'big-session', chunkIndex: i, totalChunks: 30, data: halfMiB });
-    }
-    for (let i = 0; i < 10; i++) {
-      await call('story_app_upload_chunk', { uploadId: 'cross-session-b', chunkIndex: i, totalChunks: 12, data: halfMiB });
-    }
-    const crossOver = await callRaw('story_app_upload_chunk', {
-      uploadId: 'cross-session-b',
-      chunkIndex: 10,
-      totalChunks: 12,
-      data: halfMiB,
+    // 5. Direct jsonText exceeding 20 MiB UTF-8 succeeds without total byte limit rejection
+    const largeDirectJsonText = '[' + ' '.repeat(21 * 1024 * 1024) + ']';
+    const directRes = await call('story_app_replace_regexes', {
+      scope: 'global',
+      jsonText: largeDirectJsonText,
+      receiptOnly: true,
     });
-    expect(crossOver.isError).toBe(true);
+    expect(directRes.ok).toBe(true);
+    expect(directRes.count).toBe(0);
 
-    // Shrink big-session & cross-session-b so they don't hold 20 MiB, then test incomplete chunk consumption
-    await call('story_app_upload_chunk', { uploadId: 'big-session', chunkIndex: 0, totalChunks: 1, data: '[]' });
-    await call('story_app_upload_chunk', { uploadId: 'cross-session-b', chunkIndex: 0, totalChunks: 1, data: '[]' });
+    // 6. Sliding updatedAt TTL: active uploads spanning >5 min survive while idle sessions expire
+    const baseNow = Date.now();
+    let fakeNow = baseNow;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => fakeNow);
+    try {
+      await call('story_app_upload_chunk', { uploadId: 'sliding-ttl', chunkIndex: 0, totalChunks: 2, data: '[' });
+      await call('story_app_upload_chunk', { uploadId: 'idle-ttl', chunkIndex: 0, totalChunks: 2, data: '[' });
+      fakeNow = baseNow + 4 * 60_000;
+      await call('story_app_upload_chunk', { uploadId: 'sliding-ttl', chunkIndex: 1, totalChunks: 2, data: ']' });
+      fakeNow = baseNow + 8 * 60_000;
+      const slidingOk = await call('story_app_replace_regexes', {
+        scope: 'global',
+        uploadId: 'sliding-ttl',
+        receiptOnly: true,
+      });
+      expect(slidingOk.ok).toBe(true);
+      const idleErr = await callRaw('story_app_replace_regexes', {
+        scope: 'global',
+        uploadId: 'idle-ttl',
+        receiptOnly: true,
+      });
+      expect(idleErr.isError).toBe(true);
+      expect(JSON.stringify(idleErr.content)).toContain('not found or expired');
+    } finally {
+      nowSpy.mockRestore();
+    }
 
-    // 5. Incomplete chunk consumption rejected with missing chunk error
+    // 7. End-to-end >20 MiB .jsonl chat history import via actual UI stageUploadTextWithApp (64 KiB chunks, >200 chunks, concurrency 4)
+    await call('story_app_import_card', {
+      filename: 'HugeChatCard.json',
+      setActive: true,
+      jsonText: JSON.stringify({
+        data: {
+          name: 'HugeChatChar',
+          avatar: 'HugeChatChar.png',
+          first_mes: 'Welcome to the long story.',
+        },
+      }),
+    });
+    const turnCount = 44;
+    const filler = 'A'.repeat(500 * 1024);
+    const jsonlLines: string[] = [
+      JSON.stringify({ user_name: 'Reader', character_name: 'HugeChatChar', chat_metadata: {} }),
+    ];
+    for (let t = 0; t < turnCount; t++) {
+      jsonlLines.push(JSON.stringify({ name: 'Reader', is_user: true, mes: `Prompt ${t}` }));
+      jsonlLines.push(JSON.stringify({ name: 'HugeChatChar', is_user: false, mes: `${filler} 😀 turn-${t}` }));
+    }
+    const hugeJsonl = jsonlLines.join('\n');
+    expect(Buffer.byteLength(hugeJsonl, 'utf8')).toBeGreaterThan(20 * 1024 * 1024);
+
+    const uiRpcAdapter: AppRpcClient = {
+      callServerTool: (params, options) =>
+        client.callTool(params, undefined, options) as Promise<AppToolResult>,
+    };
+    const progressMessages: string[] = [];
+    const stagedChat = await stageUploadTextWithApp(
+      uiRpcAdapter,
+      hugeJsonl,
+      '聊天记录 huge-chat.jsonl',
+      (msg) => progressMessages.push(msg),
+      { uploadId: 'huge-chat-upload' },
+    );
+    expect(stagedChat).toEqual({ uploadId: 'huge-chat-upload' });
+    expect(progressMessages[0]).toMatch(/\(0\/\d+\)/);
+    const totalUploadedChunks = Number(progressMessages[0].match(/\(0\/(\d+)\)/)?.[1] ?? 0);
+    expect(totalUploadedChunks).toBeGreaterThan(200);
+    expect(progressMessages[progressMessages.length - 1]).toBe(
+      `正在分片上传聊天记录 huge-chat.jsonl (${totalUploadedChunks}/${totalUploadedChunks})...`,
+    );
+
+    const importedChat = await call('story_app_import_chat_history', {
+      filename: 'huge-chat.jsonl',
+      uploadId: stagedChat!.uploadId,
+    });
+    expect(
+      resolveImportedChatTurnCount({
+        activeChatSlot: importedChat.activeChatSlot,
+        chatSlots: importedChat.chatSlots,
+        storyTurns: importedChat.storyTurns,
+      }),
+    ).toBe(turnCount);
+    expect(importedChat.storyTurns.length).toBeGreaterThan(0);
+    expect(importedChat.storyTurns.length).toBeLessThan(turnCount);
+    expect(importedChat.storyTurns[importedChat.storyTurns.length - 1]?.narrative).toContain(`😀 turn-${turnCount - 1}`);
+
+    // 8. Incomplete chunk consumption rejected with missing chunk error
     await call('story_app_upload_chunk', { uploadId: 'incomplete-1', chunkIndex: 0, totalChunks: 2, data: '[' });
     const incompleteErr = await callRaw('story_app_replace_regexes', { scope: 'global', uploadId: 'incomplete-1' });
     expect(incompleteErr.isError).toBe(true);
     expect(JSON.stringify(incompleteErr.content)).toContain('missing chunk 2/2');
 
-    // Currently 3 active sessions exist (`big-session`, `cross-session-b`, `incomplete-1`); add 13 more -> 16 total, 17th fails
-    for (let i = 0; i < 13; i++) {
+    // 9. 16 concurrent pending upload sessions cap enforced (1 active `incomplete-1` + 15 more = 16, 17th fails)
+    for (let i = 0; i < 15; i++) {
       await call('story_app_upload_chunk', { uploadId: `cap-session-${i}`, chunkIndex: 0, totalChunks: 1, data: '{}' });
     }
     expect(
       (await callRaw('story_app_upload_chunk', { uploadId: 'cap-session-overflow', chunkIndex: 0, totalChunks: 1, data: '{}' })).isError,
     ).toBe(true);
+  }, 30_000);
 
-    // 6. Minor-4: Direct jsonText exceeding 20 MiB UTF-8 is rejected
-    const oversizedJsonText = '"' + 'x'.repeat(20 * 1024 * 1024) + '"';
-    const overDirect = await callRaw('story_app_replace_regexes', { scope: 'global', jsonText: oversizedJsonText });
-    expect(overDirect.isError).toBe(true);
-    expect(JSON.stringify(overDirect.content)).toContain('total byte limit');
-  });
+  it('verifies UI stageUploadTextWithApp concurrency, surrogate-safe chunking, per-chunk abort without cancel-flood, timeout helper, and turn count resolution', async () => {
+    expect(UPLOAD_CHUNK_SIZE).toBe(64 * 1024);
+    expect(UPLOAD_CHUNK_CONCURRENCY).toBe(4);
+    expect(CHAT_HISTORY_IMPORT_TIMEOUT_MS).toBe(600_000);
+
+    // 1. Timeout normalization helper
+    expect(normalizeAppToolTimeout(600_000)).toEqual({ timeout: 600_000 });
+    expect(normalizeAppToolTimeout(undefined)).toBeUndefined();
+    expect(normalizeAppToolTimeout(0)).toBeUndefined();
+    expect(normalizeAppToolTimeout(-50)).toBeUndefined();
+    expect(normalizeAppToolTimeout(Number.NaN)).toBeUndefined();
+    expect(normalizeAppToolTimeout(Number.POSITIVE_INFINITY)).toBeUndefined();
+
+    // 2. Imported turn count resolution prefers active slot turnCount (including 0) over truncated bootstrap storyTurns
+    expect(
+      resolveImportedChatTurnCount({
+        activeChatSlot: 'slot-2',
+        chatSlots: [
+          { slotId: 'default', storyKey: 'c', label: '1', turnCount: 5, updatedAt: '' },
+          { slotId: 'slot-2', storyKey: 'c__slot_slot-2', label: '2', turnCount: 420, updatedAt: '' },
+        ],
+        storyTurns: [{ turnId: 't1', index: 420, narrative: 'tail', createdAt: '' }],
+      }),
+    ).toBe(420);
+    expect(
+      resolveImportedChatTurnCount({
+        activeChatSlot: 'default',
+        chatSlots: [{ slotId: 'default', storyKey: 'c', label: '1', turnCount: 0, updatedAt: '' }],
+        storyTurns: [{ turnId: 't1', index: 1, narrative: 'stale', createdAt: '' }],
+      }),
+    ).toBe(0);
+    expect(
+      resolveImportedChatTurnCount({
+        activeChatSlot: 'default',
+        chatSlots: undefined,
+        storyTurns: [
+          { turnId: 't1', index: 1, narrative: 'a', createdAt: '' },
+          { turnId: 't2', index: 2, narrative: 'b', createdAt: '' },
+        ],
+      }),
+    ).toBe(2);
+
+    // 3. Surrogate-pair safe slicing preserves emojis across exact 64 KiB boundary through UTF-8 roundtrip (Go encoding/json)
+    const surrogateBoundaryText = 'a'.repeat(UPLOAD_CHUNK_SIZE - 1) + '😀🌸' + 'b'.repeat(UPLOAD_CHUNK_SIZE - 2) + '𠀀' + 'c'.repeat(128);
+    const ranges = buildUploadChunkRanges(surrogateBoundaryText, UPLOAD_CHUNK_SIZE);
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder('utf-8');
+    const roundtripped = ranges
+      .map(([start, end]) => {
+        const piece = surrogateBoundaryText.slice(start, end);
+        expect(piece.length).toBeLessThanOrEqual(UPLOAD_CHUNK_SIZE);
+        expect(piece.length).toBeGreaterThan(0);
+        return decoder.decode(encoder.encode(piece));
+      })
+      .join('');
+    expect(roundtripped).toBe(surrogateBoundaryText);
+
+    // 4. Concurrency=4, fast abort on first error, queued chunks never started, first error preserved
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const startedIndices: number[] = [];
+    const abortedIndices: number[] = [];
+    const deferredChunks = new Map<number, { resolve: (res: AppToolResult) => void; reject: (err: unknown) => void }>();
+
+    const mockApp: AppRpcClient = {
+      callServerTool: ({ arguments: rawArgs }, options) => {
+        const inner = (rawArgs?.params ?? {}) as { chunkIndex: number };
+        const idx = inner.chunkIndex;
+        startedIndices.push(idx);
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+
+        return new Promise<AppToolResult>((resolve, reject) => {
+          const finish = (fn: () => void) => {
+            inFlight -= 1;
+            fn();
+          };
+          options?.signal?.addEventListener('abort', () => {
+            abortedIndices.push(idx);
+            finish(() => reject(new Error(`aborted-${idx}`)));
+          });
+
+          // Complete first 4 chunks cleanly, then fail chunk 5 while chunks 4, 6, 7 are in flight
+          if (idx < 4) {
+            queueMicrotask(() => finish(() => resolve({ content: [{ type: 'text', text: 'ok' }] })));
+            return;
+          }
+          if (idx === 5) {
+            setTimeout(() => {
+              finish(() => resolve({ content: [{ type: 'text', text: 'disk full' }], isError: true }));
+            }, 15);
+            return;
+          }
+          deferredChunks.set(idx, {
+            resolve: (r) => finish(() => resolve(r)),
+            reject: (e) => finish(() => reject(e)),
+          });
+        });
+      },
+    };
+
+    const statuses: string[] = [];
+    const failResult = await stageUploadTextWithApp(
+      mockApp,
+      'x'.repeat(120),
+      '测试文件',
+      (msg) => statuses.push(msg),
+      { chunkSize: 10, concurrency: 4, uploadId: 'mock-abort-test' },
+    );
+    expect(failResult).toBeNull();
+    expect(maxInFlight).toBe(4);
+    // Chunks 0..3 completed BEFORE chunk 5 failed -> MUST NOT be aborted!
+    for (const completedIdx of [0, 1, 2, 3, 5]) {
+      expect(abortedIndices).not.toContain(completedIdx);
+    }
+    // Only the other in-flight chunks (4, 6, 7) are aborted; queued chunks 8..11 never started
+    expect(abortedIndices.sort((a, b) => a - b)).toEqual([4, 6, 7]);
+    expect(startedIndices.every((idx) => idx <= 7)).toBe(true);
+    expect(statuses[statuses.length - 1]).toBe('上传失败: disk full');
+
+    // 4b. Thrown transport error path in stageUploadTextWithApp sets first failure message and aborts
+    const throwStatuses: string[] = [];
+    const throwApp: AppRpcClient = {
+      callServerTool: ({ arguments: rawArgs }) => {
+        const inner = (rawArgs?.params ?? {}) as { chunkIndex: number };
+        if (inner.chunkIndex === 1) {
+          return Promise.reject(new Error('network reset'));
+        }
+        return Promise.resolve({ content: [{ type: 'text', text: 'ok' }] });
+      },
+    };
+    const throwRes = await stageUploadTextWithApp(
+      throwApp,
+      'z'.repeat(40),
+      '断连测试',
+      (m) => throwStatuses.push(m),
+      { chunkSize: 10, concurrency: 2, uploadId: 'throw-test' },
+    );
+    expect(throwRes).toBeNull();
+    expect(throwStatuses[throwStatuses.length - 1]).toContain('分片上传失败 (2/4)');
+    expect(throwStatuses[throwStatuses.length - 1]).toContain('network reset');
+
+    // 5. Real MCP Client + InMemoryTransport check: aborting after completed chunks emits 0 spurious notifications/cancelled for completed requests
+    const spyClient = new Client({ name: 'cancel-spy', version: '1' });
+    const [spyServerTrans, spyClientTrans] = InMemoryTransport.createLinkedPair();
+    const cancelledRequestIds: unknown[] = [];
+    const origSend = spyClientTrans.send.bind(spyClientTrans);
+    spyClientTrans.send = async (msg, sendOpts) => {
+      if (msg && 'method' in msg && msg.method === 'notifications/cancelled') {
+        cancelledRequestIds.push((msg as { params?: { requestId?: unknown } }).params?.requestId);
+      }
+      return origSend(msg, sendOpts);
+    };
+    const [freshServerMod] = await Promise.all([
+      (async () => {
+        vi.resetModules();
+        const mod = await import('../src/agy/mcp-server.js');
+        await mod.server.connect(spyServerTrans);
+        await spyClient.connect(spyClientTrans);
+        return mod;
+      })(),
+    ]);
+    try {
+      let completedCount = 0;
+      const realPlusFailApp: AppRpcClient = {
+        callServerTool: async (params, opts) => {
+          const inner = (params.arguments?.params ?? {}) as { chunkIndex?: number };
+          if (inner.chunkIndex === 15) {
+            return {
+              content: [{ type: 'text', text: 'injected failure at chunk 15' }],
+              isError: true,
+            };
+          }
+          const result = (await spyClient.callTool(params, undefined, opts)) as AppToolResult;
+          completedCount += 1;
+          return result;
+        },
+      };
+      const spyStatuses: string[] = [];
+      const res = await stageUploadTextWithApp(
+        realPlusFailApp,
+        'y'.repeat(300),
+        '取消风暴回归',
+        (m) => spyStatuses.push(m),
+        { chunkSize: 10, concurrency: 4, uploadId: 'no-cancel-storm' },
+      );
+      expect(res).toBeNull();
+      expect(completedCount).toBeGreaterThanOrEqual(12);
+      // At most concurrency - 1 (= 3) in-flight requests could be cancelled — NEVER all 12+ completed requests!
+      expect(cancelledRequestIds.length).toBeLessThanOrEqual(UPLOAD_CHUNK_CONCURRENCY - 1);
+      expect(spyStatuses[spyStatuses.length - 1]).toBe('上传失败: injected failure at chunk 15');
+    } finally {
+      await spyClient.close();
+      await freshServerMod.server.close();
+    }
+  }, 30_000);
 });

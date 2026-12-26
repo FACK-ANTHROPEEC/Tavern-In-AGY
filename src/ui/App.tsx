@@ -8,6 +8,7 @@ import type {
   ImQueuedInboundMessage,
   ImTargetRef,
   ManagedExtensionInfo,
+  ManagedExtensionUpdateCheck,
   MemoryPluginConfig,
   PromptPaddingConfig,
   RegexScript,
@@ -52,7 +53,7 @@ import { ManagedExtensionsSettings } from './ManagedExtensionsSettings';
 import {
   createAutoCardUpdaterBridge,
   createStApiFetch,
-  rewriteManagedExtensionModuleJs,
+  executeManagedExtensionModuleGraph,
   rewriteStInternalModuleScript,
 } from './st-api-proxy';
 import { createChatApiFetch, type SandboxApiProxy, type SandboxProxyResult } from './sandbox-api-proxy';
@@ -69,7 +70,7 @@ import {
 } from './world-info';
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
-import { callAppTool } from './app-rpc';
+import { callAppTool, type AppRpcClient } from './app-rpc';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { applyRegexScripts } from '../core/regex-engine';
@@ -222,9 +223,34 @@ function createHostSlashCommandRegistry() {
 function ensureHostDomCompatShims(): void {
   if (typeof window === 'undefined') return;
   ensureHostJQuery();
+  type HostJQueryStatic = {
+    fn?: Record<string, unknown>;
+    ajaxTransport?: (
+      dataType: string,
+      handler: (options: {
+        url?: string;
+        type?: string;
+        headers?: Record<string, string>;
+      }) =>
+        | {
+            send: (
+              reqHeaders: Record<string, string>,
+              completeCallback: (
+                status: number,
+                statusText: string,
+                responses?: Record<string, unknown>,
+                headers?: string,
+              ) => void,
+            ) => void;
+            abort: () => void;
+          }
+        | undefined,
+    ) => void;
+    __tavernExtTransportInstalled?: boolean;
+  };
   const host = window as unknown as {
-    jQuery?: { fn?: Record<string, unknown> };
-    $?: { fn?: Record<string, unknown> };
+    jQuery?: HostJQueryStatic;
+    $?: HostJQueryStatic;
     toastr?: Record<string, unknown>;
   };
   for (const jq of [host.jQuery, host.$]) {
@@ -236,6 +262,68 @@ function ensureHostDomCompatShims(): void {
           };
         }
       }
+    }
+    if (jq && typeof jq.ajaxTransport === 'function' && !jq.__tavernExtTransportInstalled) {
+      jq.__tavernExtTransportInstalled = true;
+      jq.ajaxTransport('+script +*', (options) => {
+        const rawUrl = String(options?.url ?? '').trim();
+        const normalized = rawUrl.replace(/^(?:\.\/)+/, '');
+        let isExtAsset = /^\/?scripts\/extensions\//i.test(normalized);
+        if (!isExtAsset) {
+          const fullMatch = /^([a-zA-Z][a-zA-Z\d+\-.]*):\/\/([^/?#]*)(\/[^?#]*)/.exec(normalized);
+          if (fullMatch && /^\/scripts\/extensions\//i.test(fullMatch[3])) {
+            const scheme = fullMatch[1].toLowerCase();
+            const authority = fullMatch[2].toLowerCase();
+            if ((scheme === 'https' || scheme === 'http') && authority === 'tavern.local') {
+              isExtAsset = true;
+            } else {
+              try {
+                const base = new URL(document.baseURI);
+                isExtAsset =
+                  `${scheme}://${authority}` === base.origin.toLowerCase() ||
+                  (`${scheme}:` === base.protocol.toLowerCase() &&
+                    authority === base.host.toLowerCase());
+              } catch {
+                // ignore unparseable document.baseURI
+              }
+            }
+          }
+        }
+        if (!isExtAsset) return undefined;
+
+        let controller: AbortController | null = null;
+        return {
+          send(reqHeaders, complete) {
+            controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+            void window
+              .fetch(rawUrl, {
+                method: options.type || 'GET',
+                headers: reqHeaders,
+                signal: controller?.signal,
+              })
+              .then(async (res) => {
+                const text = await res.text();
+                const contentType = res.headers.get('Content-Type') || '';
+                complete(
+                  res.status,
+                  res.statusText || (res.ok ? 'OK' : 'Error'),
+                  { text },
+                  contentType ? `Content-Type: ${contentType}` : '',
+                );
+              })
+              .catch((err) => {
+                if (controller?.signal.aborted) return;
+                complete(
+                  500,
+                  err instanceof Error ? err.message : 'Extension Asset Fetch Error',
+                );
+              });
+          },
+          abort() {
+            controller?.abort();
+          },
+        };
+      });
     }
   }
   if (!host.toastr) {
@@ -479,6 +567,144 @@ interface BootstrapData {
 
 const UI_VERSION = '0.14.3';
 
+export const UPLOAD_CHUNK_SIZE = 64 * 1024;
+export const UPLOAD_CHUNK_CONCURRENCY = 4;
+export const CHAT_HISTORY_IMPORT_TIMEOUT_MS = 600_000;
+
+export function normalizeAppToolTimeout(timeout?: number): { timeout: number } | undefined {
+  return typeof timeout === 'number' && Number.isFinite(timeout) && timeout > 0
+    ? { timeout }
+    : undefined;
+}
+
+export function resolveImportedChatTurnCount(
+  ok: Pick<BootstrapData, 'activeChatSlot' | 'chatSlots' | 'storyTurns'>,
+): number {
+  const activeSlotId = ok.activeChatSlot || 'default';
+  const activeSlot = ok.chatSlots?.find((slot) => slot.slotId === activeSlotId);
+  return activeSlot?.turnCount ?? ok.storyTurns?.length ?? 0;
+}
+
+/**
+ * Splits a string into UTF-16 index ranges of at most `chunkSize` code units without
+ * splitting valid UTF-16 surrogate pairs across chunk boundaries (which would otherwise be
+ * corrupted to U+FFFD by UTF-8 JSON intermediaries such as Go's `encoding/json`).
+ */
+export function buildUploadChunkRanges(
+  text: string,
+  chunkSize = UPLOAD_CHUNK_SIZE,
+): Array<[number, number]> {
+  const safeSize = Math.max(1, Math.floor(chunkSize));
+  const ranges: Array<[number, number]> = [];
+  for (let offset = 0; offset < text.length; ) {
+    let end = Math.min(offset + safeSize, text.length);
+    if (end - offset > 1 && end < text.length) {
+      const lastCode = text.charCodeAt(end - 1);
+      const nextCode = text.charCodeAt(end);
+      if (lastCode >= 0xd800 && lastCode <= 0xdbff && nextCode >= 0xdc00 && nextCode <= 0xdfff) {
+        end -= 1;
+      }
+    }
+    ranges.push([offset, end]);
+    offset = end;
+  }
+  return ranges;
+}
+
+export async function stageUploadTextWithApp(
+  app: AppRpcClient,
+  text: string,
+  label: string,
+  onStatus: (msg: string) => void,
+  opts?: { chunkSize?: number; concurrency?: number; uploadId?: string },
+): Promise<{ jsonText?: string; uploadId?: string } | null> {
+  const chunkSize = Math.max(1, Math.floor(opts?.chunkSize ?? UPLOAD_CHUNK_SIZE));
+  if (text.length <= chunkSize) {
+    return { jsonText: text };
+  }
+  const ranges = buildUploadChunkRanges(text, chunkSize);
+  const totalChunks = ranges.length;
+  const uploadId =
+    opts?.uploadId ?? `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const concurrency = Math.max(
+    1,
+    Math.min(Math.floor(opts?.concurrency ?? UPLOAD_CHUNK_CONCURRENCY), totalChunks),
+  );
+  let nextIndex = 0;
+  let completedChunks = 0;
+  let failureMessage: string | null = null;
+  // Track only currently in-flight chunk controllers: MCP SDK's Protocol.request never removes
+  // abort listeners on completion, so sharing a single AbortController across thousands of chunks
+  // leaks every chunk closure and blasts spurious `notifications/cancelled` frames on error.
+  const inFlightControllers = new Set<AbortController>();
+
+  const abortInFlight = () => {
+    for (const controller of inFlightControllers) {
+      controller.abort();
+    }
+    inFlightControllers.clear();
+  };
+
+  onStatus(`正在分片上传${label} (0/${totalChunks})...`);
+
+  const uploadWorker = async (): Promise<void> => {
+    while (!failureMessage) {
+      const chunkIndex = nextIndex++;
+      if (chunkIndex >= totalChunks) return;
+      const [start, end] = ranges[chunkIndex];
+      const slice = text.slice(start, end);
+      const chunkController = new AbortController();
+      inFlightControllers.add(chunkController);
+      try {
+        const res = await callAppTool(
+          app,
+          'story_app_upload_chunk',
+          {
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            data: slice,
+          },
+          { signal: chunkController.signal },
+        );
+        inFlightControllers.delete(chunkController);
+        if (res?.isError) {
+          const errText =
+            (res.content ?? [])
+              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+              .filter(Boolean)
+              .join(' ') || '分片上传失败';
+          if (!failureMessage) {
+            failureMessage = `上传失败: ${errText}`;
+            abortInFlight();
+          }
+          return;
+        }
+        completedChunks += 1;
+        if (!failureMessage) {
+          onStatus(`正在分片上传${label} (${completedChunks}/${totalChunks})...`);
+        }
+      } catch (err) {
+        inFlightControllers.delete(chunkController);
+        if (!failureMessage) {
+          failureMessage = `分片上传失败 (${chunkIndex + 1}/${totalChunks}): ${String(err)}`;
+          abortInFlight();
+        }
+        return;
+      } finally {
+        inFlightControllers.delete(chunkController);
+      }
+    }
+  };
+
+  await Promise.all(Array.from({ length: concurrency }, () => uploadWorker()));
+  if (failureMessage) {
+    onStatus(failureMessage);
+    return null;
+  }
+  return { uploadId };
+}
+
 type TabKey = 'chat' | 'personas' | 'cards' | 'presets' | 'lorebooks' | 'memory' | 'state';
 type RegexScope = 'global' | 'preset' | 'card';
 
@@ -516,9 +742,55 @@ export function AppView() {
   const [mobileToolsOpen, setMobileToolsOpen] = useState<boolean>(false);
   const [loadedManagedExtIds, setLoadedManagedExtIds] = useState<string[]>([]);
   const [managedExtErrors, setManagedExtErrors] = useState<Record<string, string>>({});
+  const [managedExtUpdateChecks, setManagedExtUpdateChecks] = useState<
+    Record<string, ManagedExtensionUpdateCheck>
+  >({});
   const managedExtLoadedRef = useRef<Set<string>>(new Set());
   const managedExtLoadingRef = useRef<Set<string>>(new Set());
   const managedExtAttemptedRef = useRef<Set<string>>(new Set());
+  const managedExtGraphCleanupsRef = useRef<Map<string, () => void>>(new Map());
+  const managedExtMountedRef = useRef(true);
+  const disposeManagedExtGraphs = useCallback((extId?: string) => {
+    if (!extId) {
+      for (const cleanup of managedExtGraphCleanupsRef.current.values()) {
+        try {
+          cleanup();
+        } catch {
+          // ignore
+        }
+      }
+      managedExtGraphCleanupsRef.current.clear();
+      return;
+    }
+    const cleanup = managedExtGraphCleanupsRef.current.get(extId);
+    if (cleanup) {
+      try {
+        cleanup();
+      } catch {
+        // ignore
+      }
+      managedExtGraphCleanupsRef.current.delete(extId);
+    }
+  }, []);
+  const removeManagedExtStyleTags = useCallback((extId?: string) => {
+    if (typeof document === 'undefined') return;
+    const styles = document.head.querySelectorAll<HTMLStyleElement>(
+      'style[data-tavern-managed-ext]',
+    );
+    styles.forEach((el) => {
+      if (!extId || el.dataset.tavernManagedExt === extId) {
+        el.remove();
+      }
+    });
+  }, []);
+  useEffect(() => {
+    managedExtMountedRef.current = true;
+    return () => {
+      managedExtMountedRef.current = false;
+      disposeManagedExtGraphs();
+      removeManagedExtStyleTags();
+    };
+  }, [disposeManagedExtGraphs, removeManagedExtStyleTags]);
   const clearManagedExtAttempted = useCallback((extId?: string) => {
     if (!extId) {
       managedExtAttemptedRef.current.clear();
@@ -1538,7 +1810,7 @@ export function AppView() {
   }, [companionRelayActive, relayTokenEpoch]);
 
   async function callTool(
-    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
+    name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean; timeout?: number },
   ): Promise<BootstrapData | undefined> {
     const app = appRef.current;
     if (!app) {
@@ -1560,7 +1832,8 @@ export function AppView() {
       if (isPresetMutation) {
         invalidatePresetFullCache();
       }
-      const res = await callAppTool(app, name, args);
+      const callOptions = normalizeAppToolTimeout(options?.timeout);
+      const res = await callAppTool(app, name, args, callOptions);
       if (isPresetMutation) {
         invalidatePresetFullCache();
       }
@@ -1651,39 +1924,15 @@ export function AppView() {
     text: string,
     label: string,
   ): Promise<{ jsonText?: string; uploadId?: string } | null> {
-    const CHUNK_SIZE = 180 * 1024;
-    if (text.length <= CHUNK_SIZE) {
+    if (text.length <= UPLOAD_CHUNK_SIZE) {
       return { jsonText: text };
     }
     const app = appRef.current;
-    if (!app) return null;
-    const uploadId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    const totalChunks = Math.ceil(text.length / CHUNK_SIZE);
-    for (let i = 0; i < totalChunks; i += 1) {
-      setStatusMsg(`正在分片上传${label} (${i + 1}/${totalChunks})...`);
-      const slice = text.slice(i * CHUNK_SIZE, (i + 1) * CHUNK_SIZE);
-      try {
-        const res = await callAppTool(app, 'story_app_upload_chunk', {
-          uploadId,
-          chunkIndex: i,
-          totalChunks,
-          data: slice,
-        });
-        if (res?.isError) {
-          const errText =
-            (res.content ?? [])
-              .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
-              .filter(Boolean)
-              .join(' ') || '分片上传失败';
-          setStatusMsg(`上传失败: ${errText}`);
-          return null;
-        }
-      } catch (err) {
-        setStatusMsg(`分片上传失败 (${i + 1}/${totalChunks}): ${String(err)}`);
-        return null;
-      }
+    if (!app) {
+      setStatusMsg('上传失败: 酒馆面板尚未连接');
+      return null;
     }
-    return { uploadId };
+    return stageUploadTextWithApp(app, text, label, setStatusMsg);
   }
 
   async function sendTextToChat(
@@ -2060,16 +2309,228 @@ export function AppView() {
     }
   }
 
+  async function installManagedExtensionFromUrl(url: string, branch?: string): Promise<boolean> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('在线安装托管扩展失败: 酒馆侧栏尚未连接');
+      return false;
+    }
+    const cleanUrl = url.trim();
+    if (!cleanUrl) return false;
+    try {
+      setStatusMsg(`正在下载托管扩展: ${cleanUrl} ...`);
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'installUrl',
+          url: cleanUrl,
+          ...(branch?.trim() ? { branch: branch.trim() } : {}),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            installed?: ManagedExtensionInfo;
+            warning?: string;
+            extensions?: ManagedExtensionInfo[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '在线下载扩展失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      if (sc.installed?.id) {
+        const installedId = sc.installed.id;
+        clearManagedExtAttempted(installedId);
+        setManagedExtUpdateChecks((prev) => {
+          if (!(installedId in prev)) return prev;
+          const next = { ...prev };
+          delete next[installedId];
+          return next;
+        });
+      }
+      setStatusMsg(
+        sc.warning
+          ? `已在线安装扩展「${sc.installed?.displayName ?? cleanUrl}」（默认关闭）· 提示：${sc.warning}`
+          : `已在线安装托管扩展「${sc.installed?.displayName ?? cleanUrl}」（默认关闭，请手动启用）`,
+      );
+      return true;
+    } catch (err) {
+      setStatusMsg(`在线安装托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
+  async function checkManagedExtensionUpdates(id?: string): Promise<void> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('检查扩展更新失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    try {
+      setStatusMsg('正在检查托管扩展更新...');
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'checkUpdate',
+          ...(id ? { id } : {}),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            checks?: ManagedExtensionUpdateCheck[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '检查更新失败');
+      }
+      const list = sc.checks ?? [];
+      setManagedExtUpdateChecks((prev) => {
+        const next = { ...prev };
+        for (const item of list) {
+          next[item.id] = item;
+        }
+        return next;
+      });
+      const hasUpdateCount = list.filter((c) => c.hasUpdate).length;
+      const errCount = list.filter((c) => Boolean(c.error)).length;
+      if (hasUpdateCount > 0) {
+        setStatusMsg(
+          `检查完成：发现 ${hasUpdateCount} 个托管扩展可更新${errCount > 0 ? `（${errCount} 个检查异常）` : ''}`,
+        );
+      } else if (errCount > 0) {
+        setStatusMsg(`检查完成：${errCount} 个扩展检查失败，其余未发现更新`);
+      } else {
+        setStatusMsg('检查完成：所有可检测的托管扩展均已是最新版本');
+      }
+    } catch (err) {
+      setStatusMsg(`检查托管扩展更新失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function applyManagedExtensionUpdate(opts: { id?: string; all?: boolean }): Promise<void> {
+    const app = appRef.current;
+    if (!app) {
+      setStatusMsg('更新托管扩展失败: 酒馆侧栏尚未连接');
+      return;
+    }
+    try {
+      setStatusMsg(opts.all ? '正在批量更新托管扩展...' : `正在更新托管扩展 ${opts.id ?? ''} ...`);
+      const res = await callAppTool(
+        app,
+        'story_app_managed_extension',
+        {
+          action: 'update',
+          ...(opts.all ? { all: true } : { id: opts.id }),
+        },
+        { timeout: 120_000 },
+      );
+      const sc = res?.structuredContent as
+        | {
+            ok?: boolean;
+            updated?: ManagedExtensionInfo[];
+            errors?: string[];
+            extensions?: ManagedExtensionInfo[];
+          }
+        | undefined;
+      if (res?.isError || !sc?.ok) {
+        const msg = (res?.content ?? [])
+          .map((c) => ('text' in c && typeof c.text === 'string' ? c.text : ''))
+          .filter(Boolean)
+          .join(' ');
+        throw new Error(msg || '更新扩展失败');
+      }
+      if (sc.extensions) {
+        setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
+      }
+      const updatedList = sc.updated ?? [];
+      let anyCurrentlyLoaded = false;
+      for (const item of updatedList) {
+        clearManagedExtAttempted(item.id);
+        if (managedExtLoadedRef.current.has(item.id)) {
+          anyCurrentlyLoaded = true;
+        }
+      }
+      setManagedExtUpdateChecks((prev) => {
+        const next = { ...prev };
+        for (const item of updatedList) {
+          next[item.id] = {
+            id: item.id,
+            checkable: true,
+            hasUpdate: false,
+            currentVersion: item.version,
+            remoteVersion: item.version,
+            currentCommitSha: item.commitSha,
+            remoteCommitSha: item.commitSha,
+            repoUrl: item.repoUrl,
+            branch: item.branch,
+          };
+        }
+        return next;
+      });
+      const partialErrors = sc.errors ?? [];
+      if (updatedList.length === 0) {
+        setStatusMsg(
+          partialErrors.length > 0
+            ? `批量更新失败: ${partialErrors.join('；')}`
+            : '未发现需要更新的托管扩展',
+        );
+      } else {
+        const names = updatedList.map((u) => `${u.displayName} v${u.version}`).join('、');
+        const partialSuffix =
+          partialErrors.length > 0 ? `；部分失败：${partialErrors.join('；')}` : '';
+        setStatusMsg(
+          anyCurrentlyLoaded
+            ? `已更新 ${names}（刷新侧栏后加载新版脚本）${partialSuffix}`
+            : `已更新托管扩展：${names}${partialSuffix}`,
+        );
+      }
+    } catch (err) {
+      setStatusMsg(`更新托管扩展失败: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  async function updateManagedExtension(id: string): Promise<void> {
+    await applyManagedExtensionUpdate({ id });
+  }
+
+  async function updateAllManagedExtensions(): Promise<void> {
+    await applyManagedExtensionUpdate({ all: true });
+  }
+
   async function deleteManagedExtension(id: string) {
     const app = appRef.current;
     if (!app) return;
     try {
       clearManagedExtAttempted(id);
+      disposeManagedExtGraphs(id);
+      removeManagedExtStyleTags(id);
       const res = await callAppTool(app, 'story_app_managed_extension', { action: 'delete', id });
       const sc = res?.structuredContent as { ok?: boolean; extensions?: ManagedExtensionInfo[] } | undefined;
       if (!res?.isError && sc?.extensions) {
         setData((prev) => (prev ? { ...prev, managedExtensions: sc.extensions } : prev));
         setManagedExtErrors((prev) => {
+          if (!(id in prev)) return prev;
+          const next = { ...prev };
+          delete next[id];
+          return next;
+        });
+        setManagedExtUpdateChecks((prev) => {
           if (!(id in prev)) return prev;
           const next = { ...prev };
           delete next[id];
@@ -2223,12 +2684,18 @@ export function AppView() {
       const text = await file.text();
       const staged = await stageUploadText(text, `聊天记录 ${file.name}`);
       if (!staged) return;
-      const ok = await callTool('story_app_import_chat_history', {
-        filename: file.name,
-        ...staged,
-      });
+      setStatusMsg(`正在导入并保存聊天记录 ${file.name}...`);
+      const ok = await callTool(
+        'story_app_import_chat_history',
+        {
+          filename: file.name,
+          ...staged,
+        },
+        { timeout: CHAT_HISTORY_IMPORT_TIMEOUT_MS },
+      );
       if (ok) {
-        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${ok.storyTurns?.length ?? 0} 轮）`);
+        const totalTurns = resolveImportedChatTurnCount(ok);
+        setStatusMsg(`已导入聊天记录: ${file.name}（共 ${totalTurns} 轮）`);
       }
     } catch (err) {
       setStatusMsg(`导入聊天记录失败: ${err instanceof Error ? err.message : String(err)}`);
@@ -2772,7 +3239,48 @@ export function AppView() {
       reloadCurrentChat: async () => {},
       substituteParams: (s: unknown) => String(s ?? ''),
       substituteParamsExtended: (s: unknown) => String(s ?? ''),
-      renderExtensionTemplateAsync: async (..._args: unknown[]) => '<div></div>',
+      renderExtensionTemplateAsync: async (
+        extensionName?: unknown,
+        templateId?: unknown,
+        templateData?: unknown,
+      ) => {
+        const cleanExtName = String(extensionName ?? '')
+          .trim()
+          .replace(/^\/+|\/+$/g, '')
+          .replace(/^scripts\/extensions\//i, '');
+        const cleanTplId = String(templateId ?? '')
+          .trim()
+          .replace(/^\/+/, '');
+        if (!cleanExtName || !cleanTplId) return '<div></div>';
+        const tplFile = /\.html?$/i.test(cleanTplId) ? cleanTplId : `${cleanTplId}.html`;
+        try {
+          const res = await window.fetch(`/scripts/extensions/${cleanExtName}/${tplFile}`, {
+            method: 'GET',
+          });
+          if (!res.ok) return '<div></div>';
+          let html = await res.text();
+          if (templateData && typeof templateData === 'object' && !Array.isArray(templateData)) {
+            const dict = templateData as Record<string, unknown>;
+            html = html
+              .replace(/\{\{\{\s*([a-zA-Z0-9_]+)\s*\}\}\}/g, (full, key: string) =>
+                key in dict && dict[key] != null ? String(dict[key]) : full,
+              )
+              .replace(/\{\{\s*([a-zA-Z0-9_]+)\s*\}\}/g, (full, key: string) =>
+                key in dict && dict[key] != null
+                  ? String(dict[key])
+                      .replace(/&/g, '&amp;')
+                      .replace(/</g, '&lt;')
+                      .replace(/>/g, '&gt;')
+                      .replace(/"/g, '&quot;')
+                      .replace(/'/g, '&#39;')
+                  : full,
+              );
+          }
+          return html;
+        } catch {
+          return '<div></div>';
+        }
+      },
       t: hostTranslateTag,
       registerSlashCommand: slashRegistry.registerSlashCommand,
       SlashCommandParser: slashRegistry.SlashCommandParser,
@@ -2901,6 +3409,12 @@ export function AppView() {
       const elemHtmlDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
       const maybeRewrite = (val: unknown): string => {
         const str = val == null ? '' : String(val);
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return str;
+        }
         const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
         if (typeAttr !== 'module' || el.src || el.getAttribute?.('src')) return str;
         return rewriteStInternalModuleScript(str) ?? str;
@@ -2930,6 +3444,12 @@ export function AppView() {
     const patchInlineStModuleScriptsInNode = (node: Node | null | undefined): void => {
       if (!node) return;
       const patchOne = (el: HTMLScriptElement) => {
+        if (
+          el.dataset?.tavernManagedExtModule === '1' ||
+          el.getAttribute?.('data-tavern-managed-ext-module') === '1'
+        ) {
+          return;
+        }
         if (el.src || el.getAttribute?.('src')) return;
         const typeAttr = (el.type || el.getAttribute?.('type') || '').trim().toLowerCase();
         const raw = el.textContent || el.text || '';
@@ -2992,12 +3512,12 @@ export function AppView() {
     () =>
       (data?.managedExtensions ?? [])
         .filter((e) => e.enabled)
-        .map((e) => `${e.id}:${e.version}:${e.sizeBytes}`)
+        .map((e) => `${e.id}:${e.version}:${e.sizeBytes}:${e.commitSha ?? ''}:${e.updatedAt ?? ''}`)
         .join('|'),
     [data?.managedExtensions],
   );
 
-  // Load enabled managed native SillyTavern third-party extensions (e.g. st-yuzi-phone) when host DOM mount is allowed
+  // Load enabled managed native SillyTavern third-party extensions (single bundle or multi-file ESM graph) when host DOM mount is allowed
   useEffect(() => {
     const allExts = latestDataForProxyRef.current?.managedExtensions ?? [];
     for (const ext of allExts) {
@@ -3007,6 +3527,7 @@ export function AppView() {
     }
     if (!hostMountEnabled) {
       clearManagedExtAttempted();
+      removeManagedExtStyleTags();
       return;
     }
     if (!enabledManagedExtSig) return;
@@ -3015,7 +3536,7 @@ export function AppView() {
     ensureHostDomCompatShims();
     const enabledList = allExts.filter((e) => e.enabled);
     for (const ext of enabledList) {
-      const attemptKey = `${ext.id}:${ext.version}:${ext.sizeBytes}`;
+      const attemptKey = `${ext.id}:${ext.version}:${ext.sizeBytes}:${ext.commitSha ?? ''}:${ext.updatedAt ?? ''}`;
       if (
         managedExtLoadedRef.current.has(ext.id) ||
         managedExtLoadingRef.current.has(ext.id) ||
@@ -3027,47 +3548,48 @@ export function AppView() {
       managedExtLoadingRef.current.add(ext.id);
       void (async () => {
         try {
-          const readAsset = async (assetKind: 'js' | 'css') => {
-            let offset: number | undefined = 0;
-            const chunks: string[] = [];
-            while (offset !== undefined) {
-              const res = await callAppTool(app, 'story_app_managed_extension', {
-                action: 'readAsset',
-                id: ext.id,
-                assetKind,
-                offset,
-              });
-              if (res?.isError) throw new Error(`读取 ${ext.id} ${assetKind} 失败`);
-              const sc = (res?.structuredContent ?? {}) as { chunk?: string; next?: number | null };
-              if (typeof sc.chunk === 'string') chunks.push(sc.chunk);
-              offset = typeof sc.next === 'number' ? sc.next : undefined;
-            }
-            return chunks.join('');
+          const res = await callAppTool(app, 'story_app_managed_extension', {
+            action: 'readModules',
+            id: ext.id,
+          });
+          const sc = (res?.structuredContent ?? {}) as {
+            ok?: boolean;
+            entryJsFile?: string;
+            modules?: Record<string, string>;
+            css?: string;
           };
-          if (ext.cssFile) {
-            const cssText = await readAsset('css');
-            if (cssText && !document.querySelector(`style[data-tavern-managed-ext="${ext.id}"]`)) {
+          if (res?.isError || !sc.ok || !sc.modules) {
+            throw new Error(`读取 ${ext.id} 模块包失败`);
+          }
+          if (sc.css) {
+            let existingStyle: HTMLStyleElement | null = null;
+            document.head
+              .querySelectorAll<HTMLStyleElement>('style[data-tavern-managed-ext]')
+              .forEach((el) => {
+                if (el.dataset.tavernManagedExt === ext.id) {
+                  existingStyle = el;
+                }
+              });
+            if (existingStyle) {
+              (existingStyle as HTMLStyleElement).textContent = sc.css;
+            } else {
               const style = document.createElement('style');
               style.dataset.tavernManagedExt = ext.id;
-              style.textContent = cssText;
+              style.textContent = sc.css;
               document.head.appendChild(style);
             }
           }
-          const jsText = await readAsset('js');
-          if (jsText) {
-            const { patchedJs } = rewriteManagedExtensionModuleJs(
-              jsText,
-              ext,
-              window.location.origin,
-            );
-            const blob = new Blob([patchedJs], { type: 'text/javascript' });
-            const url = URL.createObjectURL(blob);
-            try {
-              await import(/* @vite-ignore */ url);
-            } finally {
-              URL.revokeObjectURL(url);
-            }
+          disposeManagedExtGraphs(ext.id);
+          const executed = await executeManagedExtensionModuleGraph(
+            { id: ext.id, jsFile: sc.entryJsFile || ext.jsFile },
+            sc.modules,
+            window.location.origin,
+          );
+          if (!managedExtMountedRef.current) {
+            executed.dispose();
+            return;
           }
+          managedExtGraphCleanupsRef.current.set(ext.id, executed.dispose);
           managedExtLoadedRef.current.add(ext.id);
           setLoadedManagedExtIds((prev) => (prev.includes(ext.id) ? prev : [...prev, ext.id]));
           setManagedExtErrors((prev) => {
@@ -3084,7 +3606,14 @@ export function AppView() {
         }
       })();
     }
-  }, [hostMountEnabled, enabledManagedExtSig, clearManagedExtAttempted, eventSource]);
+  }, [
+    hostMountEnabled,
+    enabledManagedExtSig,
+    clearManagedExtAttempted,
+    disposeManagedExtGraphs,
+    removeManagedExtStyleTags,
+    eventSource,
+  ]);
 
   useEffect(() => {
     if (!hostMountEnabled || tab !== 'chat') {
@@ -6309,14 +6838,20 @@ export function AppView() {
                     hostMountEnabled={hostMountEnabled}
                     loadedIds={loadedManagedExtIds}
                     errors={managedExtErrors}
+                    updateChecks={managedExtUpdateChecks}
                     busy={regexBusy || Boolean(data.panelPreview)}
                     onImportFiles={importManagedExtensions}
+                    onInstallUrl={installManagedExtensionFromUrl}
+                    onCheckUpdates={checkManagedExtensionUpdates}
+                    onUpdateExtension={updateManagedExtension}
+                    onUpdateAll={updateAllManagedExtensions}
                     onDelete={deleteManagedExtension}
                     onToggle={async (id, enabled) => {
                       const app = appRef.current;
                       if (!app) return;
                       clearManagedExtAttempted(id);
                       if (!enabled) {
+                        removeManagedExtStyleTags(id);
                         setManagedExtErrors((prev) => {
                           if (!(id in prev)) return prev;
                           const next = { ...prev };
