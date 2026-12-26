@@ -2,37 +2,41 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：**v0.14.2**（已完成 PR #22 合并加固，并将 ST 扩展与宿主挂载收拢到独立「🧩 扩展与插件」标签页且默认开启总开关）。
+- **当前阶段**：**v0.14.5**（已修复 Node 20 CI、补齐托管 ST 扩展第三方外部模型 API 转发并完成全量验证与本地安装）。
 - **最近完成**：
-  - **扩展与插件设置收拢 (`v0.14.2`)**：在「状态与设置」拆分独立桌面端标签 **`🧩 扩展与插件`**（内含一键总开关、功能/性能说明、托管扩展导入槽与 `#extensions_settings*`），`🔌 外部连接` 恢复纯粹网络配置；`allowHostDomHelperMount` 默认改为 `true`（新导入的单个托管扩展仍默认关闭），且通过 `MutationObserver` 在 `#extensionsMenu` 为空时自动隐藏输入栏上方的 `🧩 扩展菜单` 按钮。
-  - **PR #22 完整收官 (`v0.14.0` → `v0.14.1`)**：`story_app_call` 双向透明分片（>256 KiB 自动切片重组，单帧 ≤350 KiB）；MCP 冷启动按需懒加载 + 预握手 + `StoryLogStore` LRU 缓存；QuickJS WASM 中断防断言崩溃 + EJS `getwi`/`*var`；Veridis-Rewrite v3.6.3 兼容词汇映射（杀八股）引擎；原生 ST 路由/托管扩展槽（支持 UI 直接导入 `.zip / .js` 与二次确认移除）、`placement=1` 用户气泡美化正则、内联美化 HTML 及 ST 宿主锚点。
-  - **全套安全与运行时加固**：
-    1. `storage.ts`：托管扩展清单与安装/删除统一采用 `path.relative` 严格边界校验与 `renameWithRetry`；ZIP/文件导入补齐 30 MB / 600 文件上限、Windows 盘符过滤与越界/ZIP64 拦截；
-    2. `companion-web.ts`：封禁手机端远程调用托管扩展/本地媒体/扩展配置/卡片属性合并动作，排除分片传输动作出 SSE 刷新广播；
-    3. `App.tsx`：内联 module DOM 劫持与宿主扩展锚点严格限定 `!companionMode && allowHostDomHelperMount`；修复 `extensionSettings` 异步拉取未就绪前触发保存清空磁盘配置的竞态；预筛 `userDisplayRegexScripts` 消除打字热路径无效正则开销；
-    4. `rewrite-engine.ts` / `commit-turn.ts` / `mcp-server.ts` / `regex-engine.ts`：确定性 `createDeterministicRewriteRng(seed)` 保证双文本随机替换一致；正则边界保护 `<update>` 与 `<UpdateVariable>`；修复导入规则前后端状态同步；兼容含引号分号的 CSS `@import` 剥离。
-- **验证状态**：`npm run typecheck`、严格 UI `tsc`、`npx vitest run --maxWorkers=4`（54/54 套件、531/531 测试）、`npm run build:release` 与零 `node_modules` 独立包真机烟测全绿。
+  - **EJS（ST-Prompt-Template）引擎修复与自检兼容 (`v0.14.5`)**：
+    1. `src/core/ejs-engine.ts`：QuickJS 沙箱升级支持 `async`/`await`（兼容 `await getwi(...)` 与嵌套 `await getwi`，并带微任务配额与未决 Promise 熔断）；补充 `getmessagevar`/`setmessagevar`/`evalTemplate`/`define`、`extraContext`；`hasEjsInAssets` 补扫 `card.messageExample`、`userPersona`、`authorsNote` 与 `pendingDirectorScriptPrompts`；
+    2. `src/agy/mcp-server.ts` + `src/agy/turn-delta.ts` + `src/agy/hook-*.ts`：修复长驻写手 `pullTurnContext -> buildTurnDelta` 从未初始化 EJS 沙箱及漏传 `scopedVariables` 的 Bug；开场白（Floor #0）含 `<%` 时在后端按需渲染 `renderedOpening` 供侧边栏展示（保留原文供编辑）；
+    3. `src/ui/App.tsx` + `src/ui/sandbox-shim.ts` + `src/ui/st-api-proxy.ts`：在宿主与 iframe 中补齐轻量 `window.EjsTemplate`、`extension_settings.prompt_template` 默认项与 `SillyTavern.getContext().extensionNames`（含 `third-party/ST-Prompt-Template`），解决角色卡环境自检误报未检测到 EJS；
+    4. `tests/ejs-sandbox-security.test.ts`：新增 `await getwi` / 嵌套异步 / 未决 Promise 恢复、`hasEjsInAssets` 扩展与 `sandbox-shim` 自检标识回归测试。
+  - **托管 ST 扩展第三方外部 API 转发补齐 (`v0.14.5`)**：
+    1. `src/agy/external-api-client.ts` + `src/agy/mcp-server.ts`：`story_app_proxy_chat_api` 与 `proxyChatApi` 扩展支持 `embeddings`（兼容 `/v1/embeddings` 与 Ollama `/api/embed`）与 `rerank`（兼容 SiliconFlow / Cohere / Jina / BGE），复用既有 SSRF 防护、禁止重定向、60s 超时与总开关熔断；
+    2. `src/ui/sandbox-api-proxy.ts` + `src/ui/sandbox-shim.ts` + `src/ui/st-api-proxy.ts` + `src/ui/App.tsx`：前端 `createChatApiFetch` 与 `replyToApiProxy` 拦截外部 `POST .../embeddings` / `/embed` / `/rerank` 与同源 `/api/backends/{embeddings,rerank}/generate`，支持 `Bearer` 及 `embeddings`/`rerank` 的 `api-key`/`x-api-key` 头透传并剥离敏感覆写键；主页面 `SillyTavern.getContext()` 与虚拟 `script.js` 补齐 `generateRaw` / `generateQuietPrompt`（直连 `handleApiProxy` 透传 `signal`/生成参数/`prefill` 与多别名，仅走扩展自填外部 API，不消耗 AGY 额度）；更新「外部连接」开关文案，不新增多余副模型配置档；
+    3. 新增 `docs/EXTENSION_AGENT_GENERATION_DESIGN.md`：归档未来可选的“AGY 子智能体队列代跑低频文本生成”架构草案与 5 道防刷护栏（暂不实现）；
+    4. 扩充 `tests/card-direct-model-fetch.test.ts`（覆盖前端转发、iframe `replyToApiProxy`、后端本地 HTTP server 实测及 403/SSRF 拦截）。
+  - **Node 20 CI 兼容性修复 (`v0.14.5`)**：`tests/managed-extensions.test.ts` 增加零依赖 RFC 6455 loopback CDP WebSocket fallback，修复 Node 20 CI 下 `WebSocket is not defined`，Node 20 & 22 双矩阵均通过真实无头 Chrome 严格 CSP E2E。
+  - **历史里程碑（已发布至 `v0.14.4`）**：PR #23 合入与实战加固（384 MiB/512 MiB 分片上传安全上限、Git/URL 扩展安装与一键更新、CSP 安全内联 ESM 图谱执行器、Clash TUN Fake-IP 与 HTTP `CONNECT` + Windows 系统代理兼容、扩展扫描缓存与 `sessionStorage` 隔离）；多窗口 `/rp` 接管凭证防抢单；秒开性能优化（`slimForPanelOpen` + `.card-index.json` + 离屏 iframe 懒挂载）；Veridis-Rewrite 杀八股与移动端 Companion Web PWA（ChaCha20-Poly1305 E2E 加密）。
+- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（57/57 套件、559/559 用例）、`npm run build`、`npm run build:release` 与本地覆写安装全绿。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定，移动端专属 UI/CSS 独立放在 `CompanionMobileChrome.tsx` + `companion-mobile.css`。
 - **核心契约**：
   - `mcp-server.ts`：对外仅暴露 **7 个** MCP 工具（6 公开 + 1 `APP_ONLY_META` 网关 `story_app_call`），内部动作走 `registerAppAction`，大载荷经 `McpResponseChunker` / `McpRequestReassembler` 透明分片；
-  - 发行与安装：程序目录 `~/.gemini/config/plugins/tavern-in-agy`（无 `node_modules`），用户数据目录 `~/.gemini/antigravity/plugin_data/tavern-in-agy`；`npm run bump:version -- <ver>` 一键同步 4 处版本号；推送 `v*` tag 自动触发 `.github/workflows/release.yml` 构建并发布 Release；
-  - Companion 安全边界：默认关闭；密钥留在 `#pair=` 锚点；ChaCha20-Poly1305 AEAD 加密；桌面级配置/扩展/媒体写删动作全部受 `BLOCKED_COMPANION_ACTIONS` 与 `RESTRICTED_CONFIG_KEYS` 拦截；
-  - 重度宿主兼容与词汇映射：宿主挂载总开关 `allowHostDomHelperMount` 桌面端默认开启（手机端强制禁用，单个托管扩展导入默认关闭，空 `#extensionsMenuButton` 自动隐藏）；Veridis-Rewrite 杀八股默认关闭、显式 Opt-in；
+  - `createChatApiFetch`（`src/ui/sandbox-api-proxy.ts`）：会被 `sandbox-shim.ts` 通过 `.toString()` 内联到 iframe `srcDoc`，函数体必须 100% 自包含、不得引用顶层外部符号；
+  - 发行与安装：程序目录 `~/.gemini/config/plugins/tavern-in-agy`（无 `node_modules`），用户数据目录 `~/.gemini/antigravity/plugin_data/tavern-in-agy`；`npm run bump:version -- <ver>` 一键同步 4 处版本号；GitHub Release 标题始终保留 **`TavernInAGY vX.Y.Z`** 前缀；文案禁止出现“推荐”字样；
   - 智能体清单：7 个 `plugin/agents/*.md` 保持 `excludeDefaultComponents: false`；加强版保留 `1o-11`；导演俏皮 `喵～` 进度便签规则不可误删；
   - 严禁提交未跟踪目录 `台账内容/`、`dist-release/` 及私人角色卡/预设文件。
 - **环境约束**：Windows PowerShell 5.1 不支持 `&&` / `||`（用 `;` 并检查 `$LASTEXITCODE`）；远端 git/gh 操作配置 `$env:HTTPS_PROXY` / `$env:HTTP_PROXY`（`http://127.0.0.1:7897`）。
 
 ## 3. 下一步计划（按优先级）
-1. 视日常使用反馈微调杀八股词汇映射（Veridis-Rewrite）、冷启动卡片摘要索引缓存（降低首屏 `story_open_panel` 耗时）与移动端伴侣 PWA 体验。
-2. 视维护节奏按业务域拆分 `mcp-server.ts`（6,400+ 行）与 `App.tsx`（6,760+ 行）瘦身，降低单文件维护复杂度。
-3. 视需求评估外置 API 流式写手、脚本绑定提示词或 ERA 变量框架。
+1. 视性能体感拆分 `App.tsx` 输入框与楼层列表为 `React.memo` 独立组件，并按需休眠未开启桥接的后台轮询。
+2. 视需求按 `docs/EXTENSION_AGENT_GENERATION_DESIGN.md` 评估是否落地带防刷护栏的 AGY 轻量子智能体代跑。
+3. 视日常使用反馈持续微调托管 ST 扩展兼容与移动端 Companion Web PWA 体验。
 
 ## 4. 核心文件索引
-- `src/core/mcp-response-chunker.ts` / `src/ui/app-rpc.ts`：双向透明分片（>256 KiB 自动切片重组，单帧 ≤350 KiB）
-- `src/core/rewrite-engine.ts` / `src/ui/RewriteSettings.tsx`：Veridis-Rewrite v3.6.3 兼容词汇映射（杀八股）引擎与确定性双文本 RNG
-- `src/ui/st-api-proxy.ts` / `ManagedExtensionsSettings.tsx` / `sandbox-shim.ts`：原生 ST 路由桥接、托管扩展 `.zip/.js` 导入加载与沙箱 API
+- `src/agy/external-api-client.ts` / `src/ui/sandbox-api-proxy.ts`：卡片与托管 ST 扩展的外部模型 API 转发（`models` / `chat/completions` / `embeddings` / `rerank`）与 SSRF 防护
+- `src/ui/st-api-proxy.ts` / `ManagedExtensionsSettings.tsx` / `sandbox-shim.ts`：原生 ST 路由桥接、CSP 安全内联 ESM 执行器与托管扩展槽
+- `src/core/ext-installer.ts` / `src/core/relay-lease.ts`：Git/URL 扩展安装更新（Fake-IP & HTTP CONNECT 代理）与多窗口 `/rp` 接管凭证
 - `src/core/companion-crypto.ts` / `src/agy/companion-web.ts` / `companion-tunnel.ts`：E2E 加密移动端伴侣服务与安全黑名单
-- `src/core/storage.ts` / `story-log.ts` / `ejs-engine.ts` / `regex-engine.ts`：ZIP 安全解包、资产指纹、LRU 日志缓存、QuickJS 沙箱与三层正则
-- `lib/lifecycle.mjs` / `scripts/build-release.mjs` / `.github/workflows/release.yml`：原子装卸、esbuild 免依赖打包与自动发版流水线
+- `src/core/storage.ts` / `story-log.ts` / `ejs-engine.ts` / `regex-engine.ts`：ZIP 安全解包、资产指纹、`.card-index.json` 索引、QuickJS 沙箱与三层正则
+- `docs/EXTENSION_AGENT_GENERATION_DESIGN.md`：未来托管扩展接入 AGY 子智能体代跑的架构与 5 道防刷护栏设计草案

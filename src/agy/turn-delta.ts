@@ -97,9 +97,6 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   }
 
   // Script-injected prompts staged for this turn (the same blocks a fresh writer gets at SessionStart).
-  const scriptPromptsText = renderScriptPrompts(shared.pendingDirectorScriptPrompts, config, card, shared, preset);
-  if (scriptPromptsText) parts.push(`[Script Injected Prompts]\n${scriptPromptsText}`);
-
   const { books, tableDbLorebook, chatAnalysisLorebook } = collectLorebooks(
     storage,
     config,
@@ -108,10 +105,22 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     storyKey,
     activePlan?.recalledCodes,
   );
+  const scopedForEjs = buildScopedVariablesForEjs(shared, storyKey, card, preset);
+
+  const scriptPromptsText = renderScriptPrompts(
+    shared.pendingDirectorScriptPrompts,
+    config,
+    card,
+    shared,
+    preset,
+    books,
+    scopedForEjs,
+  );
+  if (scriptPromptsText) parts.push(`[Script Injected Prompts]\n${scriptPromptsText}`);
 
   const alreadySeen = new Set(params.seenLorebookKeys ?? []);
   const promoted = activePlan?.promotedLore?.length
-    ? buildPromotedLoreText(config, card, books, activePlan.promotedLore, scanMessages, shared, alreadySeen)
+    ? buildPromotedLoreText(config, card, books, activePlan.promotedLore, scanMessages, shared, alreadySeen, scopedForEjs)
     : { text: '', keys: [] as string[] };
   if (promoted.text) parts.push(`[Promoted Lore]\n${promoted.text}`);
 
@@ -126,7 +135,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   let triggeredLoreText: string | undefined;
   if (fresh.length > 0) {
     triggeredLoreText = fresh
-      .map((item) => `[Lore: ${item.entry.comment}]\n${renderLoreText(item.entry.content, ctx, card, books, config)}`)
+      .map((item) => `[Lore: ${item.entry.comment}]\n${renderLoreText(item.entry.content, ctx, card, books, config, scopedForEjs)}`)
       .join('\n\n');
     parts.push(`[Triggered World Info]\n${triggeredLoreText}`);
   }
@@ -149,7 +158,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   let updatedLoreText: string | undefined;
   if (updatedLoreItems.length > 0) {
     updatedLoreText = updatedLoreItems
-      .map(({ entry }) => `[Lore: ${entry.comment}]\n${renderLoreText(entry.content, ctx, card, books, config)}`)
+      .map(({ entry }) => `[Lore: ${entry.comment}]\n${renderLoreText(entry.content, ctx, card, books, config, scopedForEjs)}`)
       .join('\n\n');
     parts.push(`[Updated World Info]\n${updatedLoreText}`);
   }
@@ -175,7 +184,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   let recalledLoreText: string | undefined;
   if (recalledItems.length > 0) {
     recalledLoreText = recalledItems
-      .map(({ entry, codes }) => `[Chronicle ${codes.join(', ')}]\n${renderLoreText(entry.content, ctx, card, books, config)}`)
+      .map(({ entry, codes }) => `[Chronicle ${codes.join(', ')}]\n${renderLoreText(entry.content, ctx, card, books, config, scopedForEjs)}`)
       .join('\n\n');
     parts.push(`[Recalled Chronicle]\n${recalledLoreText}`);
   }
@@ -195,7 +204,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
     const staticBlocks: string[] = [];
     if (config.authorsNoteEnabled && config.authorsNote?.trim()) {
       staticBlocks.push(
-        `[Author's Note]\n${renderText(config.authorsNote.trim(), config, card, shared, preset, books)}`,
+        `[Author's Note]\n${renderText(config.authorsNote.trim(), config, card, shared, preset, books, scopedForEjs)}`,
       );
     }
     const memContract = buildMemoryPromptInstruction(config.memoryPlugin);
@@ -270,6 +279,23 @@ function collectLorebooks(
   return { books: all.filter((b): b is Lorebook => Boolean(b)), tableDbLorebook, chatAnalysisLorebook };
 }
 
+function buildScopedVariablesForEjs(
+  session: SessionRuntime,
+  storyKey: string,
+  card: CharacterCard | null,
+  preset: Preset | null,
+) {
+  return {
+    chat: session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {},
+    character: {
+      ...(card?.tavernHelperVariables ?? {}),
+      ...(card ? (session.scopedVariables?.characterByCardId?.[card.id] ?? {}) : {}),
+    },
+    preset: preset ? (session.scopedVariables?.presetById?.[preset.id] ?? {}) : {},
+    global: session.scopedVariables?.global ?? {},
+  };
+}
+
 /** Renders text with the same EJS + macro pipeline the SessionStart bundle uses. */
 function renderText(
   raw: string,
@@ -278,6 +304,7 @@ function renderText(
   session: SessionRuntime,
   preset: Preset | null,
   books: Lorebook[],
+  scopedVariables?: ReturnType<typeof buildScopedVariablesForEjs>,
 ): string {
   const ctx = buildMacroContext(config, card, session, preset);
   const userName = config.userName || 'User';
@@ -285,9 +312,11 @@ function renderText(
     const ejs = renderEjsTemplate(raw, {
       statData: ctx.statData ?? {},
       vars: ctx.vars,
+      scopedVariables,
       card: card ?? undefined,
       lorebooks: books,
       userName,
+      lastMessageId: ctx.lastMessageId,
     });
     return evaluateMacros(ejs, ctx);
   } catch {
@@ -302,13 +331,15 @@ function renderScriptPrompts(
   card: CharacterCard | null,
   session: SessionRuntime,
   preset: Preset | null,
+  books: Lorebook[],
+  scopedVariables?: ReturnType<typeof buildScopedVariablesForEjs>,
 ): string {
   const blocks: string[] = [];
   for (const prompt of prompts ?? []) {
     if (!prompt || prompt.position === 'none') continue;
     const text = typeof prompt.content === 'string' ? prompt.content.trim() : '';
     if (!text) continue;
-    blocks.push(renderText(text, config, card, session, preset, []));
+    blocks.push(renderText(text, config, card, session, preset, books, scopedVariables));
   }
   return blocks.join('\n\n');
 }
@@ -341,15 +372,18 @@ function renderLoreText(
   card: CharacterCard | null,
   books: Lorebook[],
   config: TavernConfig,
+  scopedVariables?: ReturnType<typeof buildScopedVariablesForEjs>,
 ): string {
   const userName = config.userName || 'User';
   try {
     const ejs = renderEjsTemplate(content, {
       statData: ctx.statData ?? {},
       vars: ctx.vars,
+      scopedVariables,
       card: card ?? undefined,
       lorebooks: books,
       userName,
+      lastMessageId: ctx.lastMessageId,
     });
     return evaluateMacros(ejs, ctx);
   } catch {
@@ -369,6 +403,7 @@ function buildPromotedLoreText(
   scanMessages: string[],
   session: SessionRuntime,
   seenKeys: Set<string>,
+  scopedVariables?: ReturnType<typeof buildScopedVariablesForEjs>,
 ): { text: string; keys: string[] } {
   const scan = scanLorebooks(books, {
     recentMessages: scanMessages,
@@ -393,7 +428,7 @@ function buildPromotedLoreText(
     const entry = book?.entries.find((e) => e.uid === item.uid);
     if (!entry || !entry.enabled || !entry.content.trim()) continue;
     included.add(key);
-    chunks.push(`[Lore: ${entry.comment}]\n${renderLoreText(entry.content, ctx, card, books, config)}`);
+    chunks.push(`[Lore: ${entry.comment}]\n${renderLoreText(entry.content, ctx, card, books, config, scopedVariables)}`);
   }
   return { text: chunks.join('\n\n'), keys: [...included] };
 }

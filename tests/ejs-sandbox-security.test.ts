@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { renderEjsTemplate, hasEjsInAssets } from '../src/core/ejs-engine.js';
+import { buildSandboxedSrcDoc } from '../src/ui/sandbox-shim.js';
 import { buildAppResourceMetadata, TRUSTED_CONNECT_DOMAINS } from '../src/agy/mcp-server.js';
 import { readLastUserInputStamp, readRecentTranscriptTexts } from '../src/agy/transcript-reader.js';
 
@@ -186,5 +187,95 @@ describe('EJS QuickJS WASM sandbox security & compatibility', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+
+  it('supports async/await getwi() and nested await getwi() while guarding unsettled Promises', () => {
+    const lorebook = {
+      id: 'lb-async',
+      name: 'MainBook',
+      entries: [
+        {
+          uid: '1',
+          keys: ['a'],
+          secondaryKeys: [],
+          comment: 'OuterEntry',
+          content: 'Outer(<%- await getwi("MainBook", "InnerEntry") %>)',
+          constant: false,
+          selective: false,
+          enabled: true,
+          position: 'after_char' as const,
+          order: 1,
+        },
+        {
+          uid: '2',
+          keys: ['b'],
+          secondaryKeys: [],
+          comment: 'InnerEntry',
+          content: 'HP=<%= stat_data.hp %>',
+          constant: false,
+          selective: false,
+          enabled: true,
+          position: 'after_char' as const,
+          order: 2,
+        },
+      ],
+      importedAt: new Date().toISOString(),
+    };
+
+    const rendered = renderEjsTemplate(
+      '<%_ const w = await getwi("MainBook", "OuterEntry"); _%><%- w %>',
+      {
+        statData: { hp: 77 },
+        vars: {},
+        lorebooks: [lorebook],
+      },
+    );
+    expect(rendered).toBe('Outer(HP=77)');
+
+    const hungTpl = '<%_ await new Promise(() => {}); _%>never';
+    const hungOut = renderEjsTemplate(hungTpl, { statData: {}, vars: {} });
+    expect(hungOut).toBe(hungTpl);
+
+    // Sandbox recovers cleanly on the next render
+    expect(renderEjsTemplate('ok=<%= 2 + 3 %>', { statData: {}, vars: {} })).toBe('ok=5');
+  });
+
+  it('detects EJS in messageExample and extraTexts (authorsNote / userPersona / script prompts)', () => {
+    expect(
+      hasEjsInAssets(
+        {
+          id: 'c1',
+          name: 'Alice',
+          description: 'plain',
+          personality: '',
+          scenario: '',
+          firstMessage: 'hi',
+          messageExample: '<%- getvar("tone") %>',
+          systemPrompt: '',
+          postHistoryInstructions: '',
+          tags: [],
+          importedAt: '',
+        },
+        null,
+        [],
+      ),
+    ).toBe(true);
+
+    expect(hasEjsInAssets(null, null, [], ['plain', '<% if (true) { %>note<% } %>'])).toBe(true);
+    expect(hasEjsInAssets(null, null, [], ['plain text only'])).toBe(false);
+  });
+
+  it('exposes EjsTemplate, prompt_template settings, and ST-Prompt-Template in sandbox-shim', () => {
+    const html = buildSandboxedSrcDoc('<div>probe</div>', {
+      widgetId: 'w-ejs-probe',
+      messageId: 0,
+      rawNarrative: '',
+      charName: 'Alice',
+      userName: 'Bob',
+      statData: { hp: 10 },
+    });
+    expect(html).toContain('window.EjsTemplate = EjsTemplate');
+    expect(html).toContain('third-party/ST-Prompt-Template');
+    expect(html).toContain('prompt_template:');
   });
 });

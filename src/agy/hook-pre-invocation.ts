@@ -1,6 +1,12 @@
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
 import { beginTurnHandoff, clearPlotHandoff, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
+import {
+  clearRpRelayLease,
+  issueRpRelayLease,
+  rejectUnboundRelayPane,
+  verifyRelayPaneFromRpTurn,
+} from '../core/relay-lease.js';
 import { publishRuntimeDataDirPointer, TavernStorage } from '../core/storage.js';
 import {
   assemblePreInvocation,
@@ -121,6 +127,7 @@ export function handlePreInvocation(
       const sharedOnUnbind = convId === 'default' ? session : storage.getSession('default');
       if (sharedOnUnbind.activeRpConversationId === convId || convId === 'default') {
         if (sharedOnUnbind.activeRpConversationId === convId) sharedOnUnbind.activeRpConversationId = undefined;
+        clearRpRelayLease(sharedOnUnbind);
         clearTurnHandoff(sharedOnUnbind);
         clearPlotHandoff(sharedOnUnbind);
         // Leaving RP mode retires every leased subagent: its cached context must not survive the
@@ -129,12 +136,26 @@ export function handlePreInvocation(
         storage.saveSession(sharedOnUnbind);
       }
     } else {
+      const rpStepStamp = readLastUserInputStamp(payload.transcriptPath);
+      const isFollowUpRpInvocation =
+        Boolean(rpStepStamp && session.lastRpBindStepStamp === rpStepStamp) ||
+        (typeof payload.invocationNum === 'number' && payload.invocationNum > 1);
       session.rpModeActive = true;
+      if (rpStepStamp) {
+        session.lastRpBindStepStamp = rpStepStamp;
+      }
       storage.saveSession(session);
       // Clear any orphaned side-pane staged input left behind from an unbound window
       // and publish activeRpConversationId so the external IM sidecar can target this RP window.
+      // Only issue a fresh relay lease on the first invocation of a `/rp` turn; follow-up
+      // invocations (e.g. after `read_file` or `story_open_panel`) must NEVER rotate the token
+      // that `story_open_panel` just handed to the RP side-pane.
       const sharedOnBind = convId === 'default' ? session : storage.getSession('default');
       let dirtyShared = false;
+      if (!isFollowUpRpInvocation) {
+        issueRpRelayLease(sharedOnBind);
+        dirtyShared = true;
+      }
       if (convId !== 'default') {
         // A new /rp owner supersedes the old handoff even before its first story turn.
         // Keep lastIssuedCommitId as a stale-id guard and preserve unrelated archive jobs.
@@ -161,12 +182,16 @@ export function handlePreInvocation(
       if (
         sharedOnBind.stagedSidePaneInput ||
         sharedOnBind.stagedSidePaneInputAt ||
+        sharedOnBind.stagedPaneId ||
+        sharedOnBind.stagedCompanionId ||
         sharedOnBind.stagedScriptPrompts ||
         sharedOnBind.stagedScriptPromptsAt
       ) {
         sharedOnBind.stagedSidePaneInput = undefined;
         sharedOnBind.stagedSidePaneInputAt = undefined;
         sharedOnBind.stagedSubmissionId = undefined;
+        sharedOnBind.stagedPaneId = undefined;
+        sharedOnBind.stagedCompanionId = undefined;
         sharedOnBind.stagedScriptPrompts = undefined;
         sharedOnBind.stagedScriptPromptsAt = undefined;
         dirtyShared = true;
@@ -316,14 +341,31 @@ export function handlePreInvocation(
     storage.saveSession(session);
   }
   if (!session.rpModeActive && (config.directorMode || !config.statelessPerTurn)) {
-    // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn
+    // Discard orphaned side-pane staged input if triggered from an unbound window so it can never hijack a later turn,
+    // and disqualify that pane from acting as a Companion/IM relay so coding windows can never steal phone turns.
+    // Match submissionId when present so a stale placeholder from an unbound window can never ban or wipe a newer RP turn.
+    const unboundPlaceholder = SIDE_PANE_PLACEHOLDER_RE.exec(lastUserInput);
+    const unboundSubmissionId = unboundPlaceholder?.[1];
+    const matchesCurrentStage =
+      !unboundSubmissionId ||
+      !shared.stagedSubmissionId ||
+      unboundSubmissionId === shared.stagedSubmissionId;
     if (
-      isSidePanePlaceholder(lastUserInput) &&
-      (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt)
+      unboundPlaceholder &&
+      matchesCurrentStage &&
+      (shared.stagedSidePaneInput ||
+        shared.stagedSidePaneInputAt ||
+        shared.stagedPaneId ||
+        shared.stagedCompanionId ||
+        shared.stagedScriptPrompts ||
+        shared.stagedScriptPromptsAt)
     ) {
+      rejectUnboundRelayPane(shared, shared.stagedPaneId, shared.stagedCompanionId);
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
       shared.stagedSubmissionId = undefined;
+      shared.stagedPaneId = undefined;
+      shared.stagedCompanionId = undefined;
       shared.stagedScriptPrompts = undefined;
       shared.stagedScriptPromptsAt = undefined;
       storage.saveSession(shared);
@@ -503,15 +545,27 @@ export function handlePreInvocation(
         shared.stagedScriptPrompts.length > 0 &&
         Date.now() - (shared.stagedScriptPromptsAt ?? 0) <= 300_000;
       shared.pendingDirectorScriptPrompts = hasFreshScriptPrompts ? shared.stagedScriptPrompts : undefined;
+      verifyRelayPaneFromRpTurn(shared, shared.stagedPaneId);
+      shared.stagedPaneId = undefined;
+      shared.stagedCompanionId = undefined;
     } else if (isFromSidePanePlaceholder) {
       // P0-3 guard: an orphaned/expired side-pane placeholder must NEVER be treated as literal story input
       return {};
     } else {
       // User typed a real message directly in the main chatbox: never let stale stagedSidePaneInput hijack it
-      if (shared.stagedSidePaneInput || shared.stagedSidePaneInputAt || shared.stagedScriptPrompts || shared.stagedScriptPromptsAt) {
+      if (
+        shared.stagedSidePaneInput ||
+        shared.stagedSidePaneInputAt ||
+        shared.stagedPaneId ||
+        shared.stagedCompanionId ||
+        shared.stagedScriptPrompts ||
+        shared.stagedScriptPromptsAt
+      ) {
         shared.stagedSidePaneInput = undefined;
         shared.stagedSidePaneInputAt = undefined;
         shared.stagedSubmissionId = undefined;
+        shared.stagedPaneId = undefined;
+        shared.stagedCompanionId = undefined;
         shared.stagedScriptPrompts = undefined;
         shared.stagedScriptPromptsAt = undefined;
       }
@@ -1008,7 +1062,13 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   const lorebooks: Lorebook[] = config.activeLorebookIds
     .map((id) => storage.getLorebook(id))
     .filter((b): b is Lorebook => b !== null);
-  if (hasEjsInAssets(card, preset, lorebooks)) {
+  const session = storage.getSession('default');
+  const extraTexts = [
+    config.userPersona,
+    config.authorsNote,
+    ...(session.pendingDirectorScriptPrompts ?? []).map((p) => p?.content),
+  ];
+  if (hasEjsInAssets(card, preset, lorebooks, extraTexts)) {
     await initEjsSandbox();
   }
 }

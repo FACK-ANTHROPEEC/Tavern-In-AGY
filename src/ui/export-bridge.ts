@@ -9,6 +9,22 @@ export type SandboxExportHandler = (payload: SandboxExportPayload) => void | Pro
 
 const TEXT_MIME_RE = /^(?:text\/|application\/(?:json|xml|javascript|ecmascript|x-yaml|yaml|csv|markdown)|image\/svg\+xml)/i;
 
+const capturedBlobsByUrl = new Map<string, Blob>();
+
+/**
+ * Returns the original `Blob` captured for a `blob:` URL created while
+ * `installWindowExportBridge` is active (including during the post-revoke grace window),
+ * allowing CSP-safe inline module loaders to read dynamically created Blob scripts without
+ * triggering `script-src` or `connect-src` `blob:` fetches.
+ */
+export function getCapturedBlobForUrl(url: string): Blob | null {
+  if (!url || typeof url !== 'string') return null;
+  const exact = capturedBlobsByUrl.get(url);
+  if (exact) return exact;
+  const base = url.split(/[?#]/, 1)[0];
+  return base && base !== url ? (capturedBlobsByUrl.get(base) ?? null) : null;
+}
+
 function arrayBufferToBase64(buf: ArrayBuffer): string {
   const bytes = new Uint8Array(buf);
   let binary = '';
@@ -49,7 +65,7 @@ function parseDataUrlPayload(href: string, filename: string): SandboxExportPaylo
  * even when the host webview omits `allow-downloads`, while still allowing native browser downloads.
  */
 export function installWindowExportBridge(win: Window & typeof globalThis, onExport: SandboxExportHandler): () => void {
-  const blobs = new Map<string, Blob>();
+  const ownedBlobUrls = new Set<string>();
   const revokeTimers = new Map<string, number>();
   const recentAnchors = new WeakMap<HTMLAnchorElement, number>();
 
@@ -60,21 +76,39 @@ export function installWindowExportBridge(win: Window & typeof globalThis, onExp
   if (URLCtor && origCreate && origRevoke) {
     URLCtor.createObjectURL = ((obj: Blob | MediaSource) => {
       const url = origCreate(obj);
-      if (typeof Blob !== 'undefined' && obj instanceof Blob) {
-        blobs.set(url, obj);
+      const isBlob =
+        (typeof win.Blob !== 'undefined' && obj instanceof win.Blob) ||
+        (typeof Blob !== 'undefined' && obj instanceof Blob);
+      if (isBlob) {
+        const existing = revokeTimers.get(url);
+        if (existing) {
+          win.clearTimeout(existing);
+          revokeTimers.delete(url);
+        }
+        capturedBlobsByUrl.set(url, obj as Blob);
+        ownedBlobUrls.add(url);
       }
       return url;
     }) as typeof URL.createObjectURL;
 
     URLCtor.revokeObjectURL = ((url: string) => {
-      // Keep the Blob readable briefly in case a script revokes immediately after link.click()
-      const existing = revokeTimers.get(url);
-      if (existing) win.clearTimeout(existing);
-      const timer = win.setTimeout(() => {
-        blobs.delete(url);
-        revokeTimers.delete(url);
-      }, 5000);
-      revokeTimers.set(url, timer);
+      // Keep the Blob readable briefly in case a script revokes immediately after link.click() or import(blobUrl)
+      const baseKey = typeof url === 'string' ? url.split(/[?#]/, 1)[0] : '';
+      const trackedKey = capturedBlobsByUrl.has(url)
+        ? url
+        : baseKey && capturedBlobsByUrl.has(baseKey)
+          ? baseKey
+          : null;
+      if (trackedKey) {
+        const existing = revokeTimers.get(trackedKey);
+        if (existing) win.clearTimeout(existing);
+        const timer = win.setTimeout(() => {
+          capturedBlobsByUrl.delete(trackedKey);
+          ownedBlobUrls.delete(trackedKey);
+          revokeTimers.delete(trackedKey);
+        }, 5000);
+        revokeTimers.set(trackedKey, timer);
+      }
       return origRevoke(url);
     }) as typeof URL.revokeObjectURL;
   }
@@ -94,7 +128,7 @@ export function installWindowExportBridge(win: Window & typeof globalThis, onExp
       if (parsed) void onExport(parsed);
       return;
     }
-    const blob = blobs.get(href);
+    const blob = capturedBlobsByUrl.get(href);
     if (blob) {
       void readBlobPayload(blob, filename).then((payload) => onExport(payload)).catch(() => {});
       return;
@@ -131,7 +165,10 @@ export function installWindowExportBridge(win: Window & typeof globalThis, onExp
     win.document.removeEventListener('click', onDocClick, true);
     for (const timer of revokeTimers.values()) win.clearTimeout(timer);
     revokeTimers.clear();
-    blobs.clear();
+    for (const url of ownedBlobUrls) {
+      capturedBlobsByUrl.delete(url);
+    }
+    ownedBlobUrls.clear();
   };
 }
 

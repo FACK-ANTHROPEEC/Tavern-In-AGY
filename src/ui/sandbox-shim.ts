@@ -109,7 +109,7 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     }
   }
   for (const name of [
-    'Mvu', 'z', '_', 'YAML',
+    'Mvu', 'EjsTemplate', 'z', '_', 'YAML',
     'TavernHelper', 'registerMvuSchema', 'registerVariableSchema', 'initializeGlobal', 'waitGlobalInitialized',
     'errorCatched', 'tavern_events', 'iframe_events', 'regex_placement', 'toastr',
     'triggerSlash', 'getVariables', 'getAllVariables', 'getVariable', 'replaceVariables',
@@ -1068,6 +1068,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (
           pathOnly.startsWith('/api/') &&
           !pathOnly.startsWith('/api/backends/chat-completions/') &&
+          !pathOnly.startsWith('/api/backends/embeddings/') &&
+          !pathOnly.startsWith('/api/backends/rerank/') &&
           window.parent &&
           window.parent !== window &&
           typeof window.parent.fetch === 'function'
@@ -1086,7 +1088,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (signal) signal.removeEventListener('abort', abort);
         }
         function abort(){ finish(); reject(signal.reason); }
-        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : 40000);
+        const timer = setTimeout(function(){ finish(); reject(new Error('外部模型转发超时')); }, mode === 'generate' ? 190000 : (mode === 'embeddings' || mode === 'rerank' ? 70000 : 40000));
         apiRequests.set(requestId, function(result){ finish(); resolve(result); });
         if (signal && signal.aborted) return abort();
         if (signal) signal.addEventListener('abort', abort, { once: true });
@@ -3373,9 +3375,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const eventTypes = ${safeJsonForInlineScript(ST_EVENT_TYPES)};
   const eventSource = { on: eventOn, once: eventOnce, makeFirst: eventMakeFirst, makeLast: eventMakeLast, off: eventRemoveListener, removeListener: eventRemoveListener, emit: eventEmit, emitAndWait: eventEmitAndWait };
   const getRequestHeaders = () => ({ 'Content-Type': 'application/json' });
-  const fallbackSettings = { regexBinding: {}, variables: { global: {} } };
+  const fallbackSettings = {
+    regexBinding: {},
+    variables: { global: {} },
+    prompt_template: {
+      enabled: true,
+      render_enabled: true,
+      generate_enabled: true,
+      debug_enabled: false,
+      with_context: true,
+      preprocess_enabled: true,
+      ejs_enabled: true,
+    },
+  };
+  const fallbackExtensionNames = ['third-party/ST-Prompt-Template', 'third-party/JS-Slash-Runner', 'third-party/MagVarUpdate'];
   const SillyTavern = {
     get extensionSettings(){ return window.parent === window ? fallbackSettings : parentContext()?.extensionSettings ?? fallbackSettings; },
+    get extensionNames(){
+      const names = window.parent === window ? null : parentContext()?.extensionNames;
+      return Array.isArray(names) ? names : fallbackExtensionNames;
+    },
     saveSettingsDebounced: () => parentContext()?.saveSettingsDebounced?.(),
     name1: USER,
     name2: CHAR,
@@ -3405,6 +3424,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         getCurrentChatId: () => chatId,
         eventSource, eventTypes, getRequestHeaders,
         extensionSettings: SillyTavern.extensionSettings,
+        extensionNames: SillyTavern.extensionNames,
         saveSettingsDebounced: SillyTavern.saveSettingsDebounced,
         saveChat,
         saveChatConditional,
@@ -3415,6 +3435,44 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         chatMetadata: buildChatMetadataSnapshot(),
       };
     },
+  };
+
+  const EjsTemplate = {
+    enabled: true,
+    isEnabled: () => true,
+    getSettings: () => Object.assign({}, SillyTavern.extensionSettings?.prompt_template ?? fallbackSettings.prompt_template),
+    allVariables: () => {
+      const merged = Object.assign(
+        {},
+        getVariables({ type: 'global' }),
+        getVariables({ type: 'preset' }),
+        getVariables({ type: 'character' }),
+        getVariables({ type: 'chat' }),
+      );
+      merged.stat_data = cloneDeep(STAT);
+      merged.display_data = cloneDeep(STAT);
+      merged.delta_data = {};
+      return merged;
+    },
+    prepareContext: async (additionalContext = {}, lastMessageId) => {
+      const allVars = EjsTemplate.allVariables(lastMessageId);
+      const base = {
+        user: USER,
+        char: CHAR,
+        variables: allVars,
+        stat_data: allVars.stat_data,
+        display_data: allVars.display_data,
+        delta_data: {},
+        is_group: false,
+        lastMessageId: typeof lastMessageId === 'number' ? lastMessageId : getLastMessageId(),
+      };
+      if (additionalContext && typeof additionalContext === 'object') {
+        Object.assign(base, additionalContext);
+      }
+      return base;
+    },
+    evalTemplate: async (code) => String(code ?? ''),
+    getSyntaxErrorInfo: async () => '',
   };
 
   const REGISTERED_SCHEMAS = [];
@@ -4460,6 +4518,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.TavernHelper = TavernHelper;
   window.SillyTavern = SillyTavern;
   window.Mvu = Mvu;
+  window.EjsTemplate = EjsTemplate;
   window.registerMvuSchema = registerMvuSchema;
   window.registerVariableSchema = registerVariableSchemaUiOnly;
   window.initializeGlobal = initializeGlobal;

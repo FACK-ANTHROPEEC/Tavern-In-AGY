@@ -45,6 +45,7 @@ import type {
   ImBridgeConfig,
   Lorebook,
   LorebookEntry,
+  ManagedExtensionInfo,
   MvuCommand,
   Preset,
   RegexScript,
@@ -54,7 +55,7 @@ import type {
   TavernHelperScript,
 } from '../core/types.js';
 
-export const RUNTIME_VERSION = '0.14.2';
+export const RUNTIME_VERSION = '0.14.5';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -300,6 +301,7 @@ if (runningAsDirectMain) {
 const [
   { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard },
   { clearPlotHandoff, clearTurnHandoff },
+  { authorizeRelayPane, claimPendingRpRelayToken },
   { McpServer },
   { StdioServerTransport },
   { z },
@@ -352,6 +354,7 @@ const [
 ] = await Promise.all([
   import('../core/card-library.js'),
   import('../core/story-turn-handoff.js'),
+  import('../core/relay-lease.js'),
   import('@modelcontextprotocol/sdk/server/mcp.js'),
   import('@modelcontextprotocol/sdk/server/stdio.js'),
   import('zod'),
@@ -596,12 +599,72 @@ const companionWebManager = {
     getHeavySubsystems().companionWebManager.syncFromConfig(...args),
   rotateSecret: () => getHeavySubsystems().companionWebManager.rotateSecret(),
   recordDesktopRelayHeartbeat: () => getHeavySubsystems().companionWebManager.recordDesktopRelayHeartbeat(),
+  clearDesktopRelayHeartbeat: () => heavySubsystems?.companionWebManager.clearDesktopRelayHeartbeat(),
   popNextPendingInput: () => getHeavySubsystems().companionWebManager.popNextPendingInput(),
   reportDesktopSendOutcome: (
     ...args: Parameters<InstanceType<typeof CompanionWebModule.CompanionWebManager>['reportDesktopSendOutcome']>
   ) => getHeavySubsystems().companionWebManager.reportDesktopSendOutcome(...args),
   stop: () => (heavySubsystems ? heavySubsystems.companionWebManager.stop() : Promise.resolve()),
 };
+
+type EjsEngineModule = typeof import('../core/ejs-engine.js');
+let loadedEjsEngine: EjsEngineModule | null = null;
+let ejsEnginePromise: Promise<EjsEngineModule> | null = null;
+
+async function ensureEjsEngineLoaded(): Promise<EjsEngineModule> {
+  if (loadedEjsEngine) return loadedEjsEngine;
+  if (!ejsEnginePromise) {
+    ejsEnginePromise = import('../core/ejs-engine.js')
+      .then((mod) => {
+        loadedEjsEngine = mod;
+        return mod;
+      })
+      .catch((err) => {
+        ejsEnginePromise = null;
+        throw err;
+      });
+  }
+  return ejsEnginePromise;
+}
+
+async function ensureEjsReadyForActiveOpening(): Promise<void> {
+  const config = storage.getConfig();
+  if (!config.activeCardId) return;
+  const card = storage.getCard(config.activeCardId);
+  if (!card) return;
+  const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+  const storyKey = getActiveStoryKey(config);
+  const rawIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+  const idx = Math.max(0, Math.min(allGreetings.length - 1, rawIdx));
+  const activeOpening = allGreetings[idx] ?? '';
+  if (!activeOpening.includes('<%')) return;
+  const mod = await ensureEjsEngineLoaded();
+  await mod.initEjsSandbox();
+}
+
+async function ensureEjsReadyForTurnDelta(storyKey: string): Promise<void> {
+  const config = storage.getConfig();
+  if (!config.activeCardId) return;
+  const card = storage.getCard(config.activeCardId);
+  const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
+  const lorebooks: Lorebook[] = (config.activeLorebookIds ?? [])
+    .map((id) => storage.getLorebook(id))
+    .filter((b): b is Lorebook => b !== null);
+  const chatAnalysis = storage.getChatAnalysisLorebook(storyKey);
+  if (chatAnalysis) lorebooks.push(chatAnalysis);
+  const session = storage.getSession(DEFAULT_SESSION_ID);
+  const extraTexts = [
+    config.userPersona,
+    config.authorsNote,
+    ...(session.pendingDirectorScriptPrompts ?? []).map((p) => p?.content),
+  ];
+  const mod = await ensureEjsEngineLoaded();
+  if (mod.hasEjsInAssets(card, preset, lorebooks, extraTexts)) {
+    await mod.initEjsSandbox();
+  }
+}
+
+let cachedAppHtml: { filePath: string; mtimeMs: number; size: number; html: string } | null = null;
 
 function loadAppHtml(): string {
   const envPath = process.env.TAVERN_APP_HTML;
@@ -612,8 +675,22 @@ function loadAppHtml(): string {
   ].filter((p): p is string => Boolean(p));
 
   for (const p of candidates) {
-    if (fs.existsSync(p)) {
-      return fs.readFileSync(p, 'utf8');
+    try {
+      const st = fs.statSync(p);
+      if (!st.isFile()) continue;
+      if (
+        cachedAppHtml &&
+        cachedAppHtml.filePath === p &&
+        cachedAppHtml.mtimeMs === st.mtimeMs &&
+        cachedAppHtml.size === st.size
+      ) {
+        return cachedAppHtml.html;
+      }
+      const html = fs.readFileSync(p, 'utf8');
+      cachedAppHtml = { filePath: p, mtimeMs: st.mtimeMs, size: st.size, html };
+      return html;
+    } catch {
+      continue;
     }
   }
   return '<!doctype html><html><body><h2>TavernInAGY UI not built yet</h2><p>Run <code>npm run build:ui</code>.</p></body></html>';
@@ -732,6 +809,7 @@ export function collectDynamicResourceDomains(
       Pick<
         TavernStorageType,
         | 'rootDir'
+        | 'listCardSummaries'
         | 'listLorebooks'
         | 'getGlobalRegexScripts'
         | 'getGlobalHelperScripts'
@@ -752,7 +830,9 @@ export function collectDynamicResourceDomains(
   }
 
   const origins = new Set<string>(STATIC_RESOURCE_DOMAINS);
-  const cards = store.listCards();
+  const useCardSummaries = typeof store.listCardSummaries === 'function';
+  const cardSummaries = useCardSummaries ? store.listCardSummaries!() : null;
+  const cards = useCardSummaries ? [] : store.listCards();
   const presets = store.listPresets();
   regexResourceOrigins(store.getGlobalRegexScripts?.() ?? [], origins);
   for (const helper of store.getGlobalHelperScripts?.() ?? []) {
@@ -808,15 +888,23 @@ export function collectDynamicResourceDomains(
     }
   }
 
-  for (const card of cards) {
-    if (Array.isArray(card.resourceOrigins)) {
-      // Reuse persisted card.resourceOrigins (which already indexes embeddedLorebook);
-      // still scan lightweight customExtensions for pre-index legacy cards.
-      if (card.customExtensions) {
-        addCardMediaOrigins(undefined, card.customExtensions, origins);
+  if (cardSummaries) {
+    for (const summary of cardSummaries) {
+      for (const o of summary.allResourceOrigins) {
+        addValidatedResourceOrigin(o, origins);
       }
-    } else {
-      addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+    }
+  } else {
+    for (const card of cards) {
+      if (Array.isArray(card.resourceOrigins)) {
+        // Reuse persisted card.resourceOrigins (which already indexes embeddedLorebook);
+        // still scan lightweight customExtensions for pre-index legacy cards.
+        if (card.customExtensions) {
+          addCardMediaOrigins(undefined, card.customExtensions, origins);
+        }
+      } else {
+        addCardMediaOrigins(card.embeddedLorebook, card.customExtensions, origins);
+      }
     }
   }
   for (const asset of [...cards, ...presets]) {
@@ -859,7 +947,8 @@ export function isOriginCoveredByResourceDomains(origin: string, domains: Iterab
 const globalHelperOriginsCache = new Map<string, string[]>();
 
 const MAX_UPLOAD_CHUNK_CHARS = 512 * 1024;
-const MAX_UPLOAD_TOTAL_BYTES = 20 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 384 * 1024 * 1024;
+const MAX_UPLOAD_GLOBAL_BYTES = 512 * 1024 * 1024;
 const MAX_PENDING_UPLOADS = 16;
 
 function helperContentHash(content: string): string {
@@ -868,7 +957,9 @@ function helperContentHash(content: string): string {
 
 function assertJsonTextByteLimit(raw: string): string {
   if (Buffer.byteLength(raw, 'utf8') > MAX_UPLOAD_TOTAL_BYTES) {
-    throw new Error(`JSON payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
+    throw new Error(
+      `JSON payload exceeds safe byte limit of ${Math.round(MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024))} MiB`,
+    );
   }
   return raw;
 }
@@ -1047,7 +1138,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const { userPersonas: _omitPersonas, ...config } = storage.getConfig();
   // Stamp before reading so a concurrent append cannot give old text a new revision.
   const observedStory = opts?.slimForPanelOpen ? undefined : getActiveStoryRevision(config);
-  const cards = storage.listCards();
+  const cardSummaries = storage.listCardSummaries();
   const presets = storage.listPresets();
   const globalScripts = storage.getGlobalRegexScripts();
   const lorebooks = storage.listLorebooks();
@@ -1067,7 +1158,10 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
   const { keptTurns: bootstrapStoryTurns, earlierTurns: bootstrapEarlierTurns } =
     sliceBootstrapStoryTurns(storyTurns);
 
-  const activeCardObj = config.activeCardId ? cards.find((c) => c.id === config.activeCardId) : undefined;
+  let activeCardObj = config.activeCardId ? storage.getCard(config.activeCardId) ?? undefined : undefined;
+  if (!activeCardObj && config.activeCardId && cardSummaries.some((s) => s.id === config.activeCardId)) {
+    activeCardObj = storage.listCards().find((c) => c.id === config.activeCardId);
+  }
   const activePresetObj = config.activePresetId ? presets.find((p) => p.id === config.activePresetId) : undefined;
   const globalHelpers = storage.getGlobalHelperScripts();
   const presetHelpers = activePresetObj?.tavernHelperScripts ?? [];
@@ -1081,74 +1175,131 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     : resolveRegexScripts(globalScripts, activePresetObj, activeCardObj)
         .filter((r) => !r.disabled && !isRegexSection(r) && (r.markdownOnly || !r.promptOnly));
 
+  const resolvedActiveCard = activeCardObj;
+
   return {
     config,
-    cards: cards.map((c) => {
-      const isActiveCard = c.id === config.activeCardId;
+    cards: cardSummaries.map((summary) => {
+      if (!resolvedActiveCard || summary.id !== resolvedActiveCard.id) {
+        return {
+          id: summary.id,
+          name: summary.name,
+          description: '',
+          personality: '',
+          scenario: summary.scenarioPreview,
+          firstMessage: '',
+          allGreetings: undefined,
+          activeGreetingIndex: 0,
+          tags: summary.tags,
+          avatar: summary.avatar,
+          charData: undefined,
+          avatarDataUrl: undefined,
+          avatarSize: summary.avatarSize,
+          hasEmbeddedLorebook: summary.hasEmbeddedLorebook,
+          embeddedLorebookName: summary.embeddedLorebookName,
+          charWorldbookName: summary.charWorldbookName,
+          embeddedLorebookCount: summary.embeddedLorebookCount,
+          embeddedLorebookEntries: undefined,
+          hasFrontendHtml: summary.hasFrontendHtml,
+          hasHelperScripts: summary.hasHelperScripts,
+          regexScripts: undefined,
+          regexRevision: undefined,
+          helperScripts: undefined,
+          importedAt: summary.importedAt,
+        };
+      }
+      const c = resolvedActiveCard;
       const avatarSize = c.avatarDataUrl?.length ?? 0;
-      const avatarDataUrl = !opts?.omitAvatars && isActiveCard && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
+      const avatarDataUrl = !opts?.omitAvatars && avatarSize <= CARD_AVATAR_RESPONSE_BUDGET
         ? c.avatarDataUrl
         : undefined;
-      const allGreetings = isActiveCard ? [c.firstMessage, ...(c.alternateGreetings ?? [])] : undefined;
-      const rawGreetingIdx = isActiveCard ? (config.activeGreetingIndices?.[storyKey] ?? 0) : 0;
-      const activeGreetingIndex = allGreetings
-        ? Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx))
-        : 0;
+      const allGreetings = [c.firstMessage, ...(c.alternateGreetings ?? [])];
+      const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+      const activeGreetingIndex = Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx));
+      const activeOpening = allGreetings[activeGreetingIndex] ?? '';
+      let renderedOpening: string | undefined;
+      if (
+        !opts?.slimForPanelOpen &&
+        activeOpening.includes('<%') &&
+        loadedEjsEngine?.isEjsSandboxReady()
+      ) {
+        const activeLorebooks = (config.activeLorebookIds ?? [])
+          .map((id) => storage.getLorebook(id))
+          .filter((b): b is Lorebook => b !== null);
+        const booksForEjs = [
+          ...(c.embeddedLorebook ? [c.embeddedLorebook] : []),
+          ...activeLorebooks,
+        ];
+        const scopedForEjs = extractActiveScopedVariables(
+          session,
+          storyKey,
+          c.id,
+          config.activePresetId || 'default',
+          c.tavernHelperVariables,
+        );
+        const rendered = loadedEjsEngine.renderEjsTemplate(activeOpening, {
+          statData: { ...(session.statData ?? {}) },
+          vars: { ...(session.variables ?? {}) },
+          scopedVariables: scopedForEjs,
+          card: c,
+          lorebooks: booksForEjs,
+          userName: config.userName || 'User',
+          lastMessageId: session.turnCount ?? 0,
+        });
+        if (rendered !== activeOpening) {
+          renderedOpening = rendered;
+        }
+      }
       return {
         id: c.id,
         name: c.name,
         description: '',
         personality: '',
         scenario: c.scenario.slice(0, 120),
-        firstMessage: isActiveCard ? c.firstMessage : '',
+        firstMessage: c.firstMessage,
         allGreetings,
         activeGreetingIndex,
+        renderedOpening,
         tags: c.tags,
         avatar: c.avatar,
         // Full card payload for the ACTIVE card only: in-floor sandbox widgets call
         // `getCharData()`, which previously returned a bare name because FloorRenderer never
         // received it. `customExtensions` intentionally stays out of bootstrap (it can embed
         // base64 portraits) and is delivered through `story_app_get_card_frontend` instead.
-        charData: isActiveCard
-          ? {
-              name: c.name,
-              description: c.description,
-              personality: c.personality,
-              scenario: c.scenario,
-              first_mes: c.firstMessage,
-              tags: c.tags,
-            }
-          : undefined,
+        charData: {
+          name: c.name,
+          description: c.description,
+          personality: c.personality,
+          scenario: c.scenario,
+          first_mes: c.firstMessage,
+          tags: c.tags,
+        },
         avatarDataUrl,
         avatarSize,
         hasEmbeddedLorebook: Boolean(c.embeddedLorebook),
         embeddedLorebookName: c.embeddedLorebook?.name,
         charWorldbookName: (typeof c.customExtensions?.world === 'string' && c.customExtensions.world) || c.embeddedLorebook?.name,
         embeddedLorebookCount: c.embeddedLorebook?.entries.length ?? 0,
-        embeddedLorebookEntries: isActiveCard
-          ? (c.embeddedLorebook?.entries ?? []).map((e) => {
-              const displayIndex = getEntryDisplayIndex(e);
-              return {
-                uid: e.uid,
-                entryKey: worldInfoEntryKey(e),
-                comment: e.comment,
-                keys: e.keys,
-                constant: e.constant,
-                enabled: e.enabled,
-                order: e.order,
-                ...(displayIndex !== undefined ? { displayIndex } : {}),
-              };
-            })
-          : undefined,
+        embeddedLorebookEntries: (c.embeddedLorebook?.entries ?? []).map((e) => {
+          const displayIndex = getEntryDisplayIndex(e);
+          return {
+            uid: e.uid,
+            entryKey: worldInfoEntryKey(e),
+            comment: e.comment,
+            keys: e.keys,
+            constant: e.constant,
+            enabled: e.enabled,
+            order: e.order,
+            ...(displayIndex !== undefined ? { displayIndex } : {}),
+          };
+        }),
         hasFrontendHtml: Boolean(
           c.regexScripts?.some((r) => !r.disabled && isHtmlBeautifyRegex(r.replaceString)),
         ),
         hasHelperScripts: Boolean(c.tavernHelperScripts?.some((s) => s.enabled)),
-        regexScripts: isActiveCard ? (c.regexScripts ?? []).map(summarizeRegexScript) : undefined,
-        regexRevision: isActiveCard ? regexRevision(c.regexScripts ?? []) : undefined,
-        helperScripts: isActiveCard
-          ? activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript)
-          : undefined,
+        regexScripts: (c.regexScripts ?? []).map(summarizeRegexScript),
+        regexRevision: regexRevision(c.regexScripts ?? []),
+        helperScripts: activeHelpers.slice(globalHelpers.length + presetHelpers.length).map(summarizeHelperScript),
         importedAt: c.importedAt,
       };
     }),
@@ -1214,16 +1365,19 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
-    imBridgeStatus: buildSanitizedImBridgeStatus(storage),
-    companionWebStatus: companionWebManager.getStatus(),
-    analyzerStatus: buildAnalyzerStatusSnapshot(storage),
+    imBridgeStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : buildSanitizedImBridgeStatus(storage),
+    companionWebStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : companionWebManager.getStatus(),
+    analyzerStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : buildAnalyzerStatusSnapshot(storage),
     ...(opts?.slimForPanelOpen
       ? {}
       : { tableDbStatus: getTableDatabaseStatusSnapshot(storage, { skipDiskIfDisabled: true }) }),
     rewriteSummary: opts?.slimForPanelOpen
       ? undefined
       : summarizeRewriteDocument(storage.getRewriteDocument(), config.rewriteEngine?.activePreset),
-    managedExtensions: storage.listManagedExtensions(),
+    managedExtensions: opts?.slimForPanelOpen ? [] : storage.listManagedExtensions(),
     globalWorldbookNames: config.activeLorebookIds
       .map((id) => lorebooks.find((b) => b.id === id)?.name)
       .filter((n): n is string => Boolean(n)),
@@ -1420,8 +1574,17 @@ server.registerTool(
     },
   },
   async () => {
-    await ensureHeavySubsystems();
+    // Warm up heavy subsystems in the background without blocking panel open; the mounted UI
+    // immediately fetches full live state via `story_app_bootstrap` right after first paint.
+    void ensureHeavySubsystems().catch((err) => {
+      recordDaemonCrashShield('panel.prewarm', err);
+    });
     const payload = buildBootstrapPayload({ omitAvatars: true, slimForPanelOpen: true });
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    const claimedRelay = claimPendingRpRelayToken(shared);
+    if (claimedRelay.dirty) {
+      storage.saveSession(shared);
+    }
     const activeCard = payload.cards.find((c) => c.id === payload.config.activeCardId);
     const activePreset = payload.presets.find((p) => p.id === payload.config.activePresetId);
     return {
@@ -1431,7 +1594,11 @@ server.registerTool(
           text: `TavernInAGY panel opened. Active card: ${activeCard?.name ?? 'None'}, Active preset: ${activePreset?.name ?? 'None'}, Lorebooks: ${payload.config.activeLorebookIds.length}.`,
         },
       ],
-      structuredContent: { ...payload, panelPreview: true },
+      structuredContent: {
+        ...payload,
+        panelPreview: true,
+        ...(claimedRelay.token ? { rpRelayToken: claimedRelay.token } : {}),
+      },
     };
   },
 );
@@ -1550,6 +1717,7 @@ server.registerTool(
       const storyKey = card
         ? resolveStoryKey(card.id, config.activeChatSlots?.[card.id] || 'default')
         : 'default';
+      await ensureEjsReadyForTurnDelta(storyKey);
       const delta = buildTurnDelta({
         storage,
         storyKey,
@@ -1988,10 +2156,10 @@ server.registerTool(
 );
 
 registerAppAction('story_app_proxy_chat_api', {
-  title: 'Card External Model API',
-  description: 'Forward an opted-in card request to its configured OpenAI-compatible endpoint.',
+  title: 'External Model API Proxy',
+  description: 'Forward an opted-in card or managed ST extension request to its configured external model endpoint (chat, models, embeddings, or rerank).',
   inputSchema: {
-    mode: z.enum(['status', 'generate', 'models_get']),
+    mode: z.enum(['status', 'generate', 'models_get', 'embeddings', 'rerank']),
     payload: z.record(z.unknown()).optional(),
     url: z.string().optional(),
     apiKey: z.string().optional(),
@@ -2011,6 +2179,7 @@ registerAppAction(
     if (knownStoryRevision && knownStoryRevision === getActiveStoryRevision(storage.getConfig()).revision) {
       return { content: [], structuredContent: { storyUnchanged: true } };
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: 'ok' }],
       structuredContent: buildBootstrapPayload(),
@@ -2881,14 +3050,47 @@ registerAppAction(
 
 const pendingUploads = new Map<
   string,
-  { chunks: Array<string | undefined>; chunkBytes: number[]; totalBytes: number; total: number; createdAt: number }
+  {
+    chunks: Map<number, string>;
+    chunkBytes: Map<number, number>;
+    totalBytes: number;
+    total: number;
+    createdAt: number;
+    updatedAt: number;
+  }
 >();
 
-function cleanupExpiredUploads(): void {
-  const cutoff = Date.now() - 5 * 60_000;
-  for (const [id, rec] of pendingUploads.entries()) {
-    if (rec.createdAt < cutoff) pendingUploads.delete(id);
+const abortedUploadIds = new Map<string, number>();
+const ABORTED_UPLOAD_TTL_MS = 60_000;
+
+let pendingUploadSweepTimer: NodeJS.Timeout | null = null;
+
+function syncPendingUploadSweepTimer(): void {
+  if (pendingUploads.size === 0 && abortedUploadIds.size === 0) {
+    if (pendingUploadSweepTimer) {
+      clearInterval(pendingUploadSweepTimer);
+      pendingUploadSweepTimer = null;
+    }
+    return;
   }
+  if (!pendingUploadSweepTimer) {
+    pendingUploadSweepTimer = setInterval(() => {
+      cleanupExpiredUploads();
+    }, 60_000);
+    pendingUploadSweepTimer.unref?.();
+  }
+}
+
+function cleanupExpiredUploads(): void {
+  const now = Date.now();
+  const cutoff = now - 5 * 60_000;
+  for (const [id, rec] of pendingUploads.entries()) {
+    if (rec.updatedAt < cutoff) pendingUploads.delete(id);
+  }
+  for (const [id, expiresAt] of abortedUploadIds.entries()) {
+    if (expiresAt <= now) abortedUploadIds.delete(id);
+  }
+  syncPendingUploadSweepTimer();
 }
 
 function consumeUploadPayload(uploadId: string): string {
@@ -2897,24 +3099,35 @@ function consumeUploadPayload(uploadId: string): string {
   if (!rec) {
     throw new Error(`Upload session not found or expired: ${uploadId}`);
   }
-  for (let i = 0; i < rec.total; i += 1) {
-    if (typeof rec.chunks[i] !== 'string') {
-      throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+  if (rec.chunks.size < rec.total) {
+    for (let i = 0; i < rec.total; i += 1) {
+      if (!rec.chunks.has(i)) {
+        throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+      }
     }
   }
+  const ordered = new Array<string>(rec.total);
+  for (let i = 0; i < rec.total; i += 1) {
+    const part = rec.chunks.get(i);
+    if (typeof part !== 'string') {
+      throw new Error(`Upload incomplete: missing chunk ${i + 1}/${rec.total}`);
+    }
+    ordered[i] = part;
+  }
   pendingUploads.delete(uploadId);
-  return rec.chunks.join('');
+  syncPendingUploadSweepTimer();
+  return ordered.join('');
 }
 
 registerAppAction(
   'story_app_upload_chunk',
   {
     title: 'Upload Asset Chunk',
-    description: 'Upload a single chunk of a large card, preset, lorebook, or regex payload.',
+    description: 'Upload a single chunk of a large card, preset, lorebook, chat history, or regex payload.',
     inputSchema: {
       uploadId: z.string(),
       chunkIndex: z.number().int().min(0),
-      totalChunks: z.number().int().min(1).max(200),
+      totalChunks: z.number().int().min(1),
       data: z.string(),
     },
     _meta: APP_ONLY_META,
@@ -2930,43 +3143,60 @@ registerAppAction(
       throw new Error(`Upload chunk exceeds limit of ${MAX_UPLOAD_CHUNK_CHARS} characters`);
     }
     cleanupExpiredUploads();
+    const abortedUntil = abortedUploadIds.get(uploadId);
+    if (abortedUntil && abortedUntil > Date.now()) {
+      throw new Error(`Upload session ${uploadId} was aborted due to exceeding safe byte limit`);
+    }
     const existing = pendingUploads.get(uploadId);
     if (!existing && pendingUploads.size >= MAX_PENDING_UPLOADS) {
       throw new Error(`Too many active upload sessions (max ${MAX_PENDING_UPLOADS})`);
     }
+
     const incomingBytes = Buffer.byteLength(data, 'utf8');
     let currentGlobalBytes = 0;
     for (const r of pendingUploads.values()) currentGlobalBytes += r.totalBytes;
 
+    const now = Date.now();
     const resetSession = !existing || existing.total !== totalChunks;
-    const removedBytes = resetSession ? (existing?.totalBytes ?? 0) : (existing.chunkBytes[chunkIndex] ?? 0);
+    const removedBytes = resetSession
+      ? (existing?.totalBytes ?? 0)
+      : (existing.chunkBytes.get(chunkIndex) ?? 0);
     const nextSessionBytes = (resetSession ? 0 : existing.totalBytes - removedBytes) + incomingBytes;
     const nextGlobalBytes = currentGlobalBytes - removedBytes + incomingBytes;
-    if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_TOTAL_BYTES) {
-      // The sidebar retries with a fresh ID. Free just this failed partial
-      // upload, not other imports or a completed payload awaiting consumption.
-      if (existing?.chunks.includes(undefined)) pendingUploads.delete(uploadId);
-      throw new Error(`Upload payload exceeds total byte limit of ${MAX_UPLOAD_TOTAL_BYTES} bytes`);
+    if (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES || nextGlobalBytes > MAX_UPLOAD_GLOBAL_BYTES) {
+      if (existing && existing.chunks.size < existing.total) {
+        pendingUploads.delete(uploadId);
+      }
+      abortedUploadIds.set(uploadId, now + ABORTED_UPLOAD_TTL_MS);
+      syncPendingUploadSweepTimer();
+      const limitMiB = Math.round(
+        (nextSessionBytes > MAX_UPLOAD_TOTAL_BYTES ? MAX_UPLOAD_TOTAL_BYTES : MAX_UPLOAD_GLOBAL_BYTES) /
+          (1024 * 1024),
+      );
+      throw new Error(`Upload payload exceeds safe byte limit of ${limitMiB} MiB`);
     }
 
     let rec = existing;
     if (!rec || resetSession) {
       rec = {
-        chunks: new Array(totalChunks),
-        chunkBytes: new Array(totalChunks).fill(0),
+        chunks: new Map<number, string>(),
+        chunkBytes: new Map<number, number>(),
         totalBytes: 0,
         total: totalChunks,
-        createdAt: Date.now(),
+        createdAt: now,
+        updatedAt: now,
       };
       pendingUploads.set(uploadId, rec);
+    } else {
+      rec.updatedAt = now;
     }
     rec.totalBytes = nextSessionBytes;
-    rec.chunkBytes[chunkIndex] = incomingBytes;
-    rec.chunks[chunkIndex] = data;
-    const received = rec.chunks.filter((c) => typeof c === 'string').length;
+    rec.chunkBytes.set(chunkIndex, incomingBytes);
+    rec.chunks.set(chunkIndex, data);
+    syncPendingUploadSweepTimer();
     return {
       content: [{ type: 'text', text: `chunk ${chunkIndex + 1}/${totalChunks}` }],
-      structuredContent: { uploadId, received, totalChunks },
+      structuredContent: { uploadId, received: rec.chunks.size, totalChunks },
     };
   },
 );
@@ -3029,6 +3259,7 @@ registerAppAction(
       const cfg = storage.saveConfig({ activeCardId: card.id });
       syncSessionToStoryKey(cfg, getActiveStoryKey(cfg));
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: existingCard ? `Updated card ${card.name}` : `Imported card ${card.name}` }],
       structuredContent: importBootstrapPayload(card),
@@ -4095,6 +4326,7 @@ registerAppAction(
         storage.saveSession(session);
       }
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: 'config updated' }],
       structuredContent: buildBootstrapPayload(),
@@ -4531,6 +4763,7 @@ registerAppAction(
     if (storyLog.readTurns(storyKey).length === 0) {
       syncSessionToStoryKey(nextConfig, storyKey);
     }
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `selected greeting ${clamped + 1}/${total}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4568,6 +4801,7 @@ registerAppAction(
       }
     }
     storage.saveCard(card);
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `edited greeting #${index}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4600,6 +4834,7 @@ registerAppAction(
       },
     });
     syncSessionToStoryKey(next, storyKey);
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `created new playthrough slot ${slotId}` }],
       structuredContent: buildBootstrapPayload(),
@@ -4740,6 +4975,7 @@ registerAppAction(
       },
     });
     syncSessionToStoryKey(next, getActiveStoryKey(next));
+    await ensureEjsReadyForActiveOpening();
     return {
       content: [{ type: 'text', text: `switched to slot ${target}` }],
       structuredContent: buildBootstrapPayload(),
@@ -5233,6 +5469,8 @@ registerAppAction(
     inputSchema: {
       text: z.string().optional(),
       submissionId: z.string().uuid().optional(),
+      paneId: z.string().optional(),
+      companionId: z.string().optional(),
       promptsOnly: z.boolean().optional(),
       source: z.enum(['ui', 'im']).optional(),
       imTarget: z.object({
@@ -5252,7 +5490,7 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, submissionId, promptsOnly, source, imTarget, injectedPrompts }) => {
+  async ({ text, submissionId, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -5262,6 +5500,8 @@ registerAppAction(
       session.stagedSidePaneInput = trimmed || undefined;
       session.stagedSidePaneInputAt = trimmed ? now : undefined;
       session.stagedSubmissionId = trimmed ? submissionId : undefined;
+      session.stagedPaneId = trimmed ? paneId?.trim() || undefined : undefined;
+      session.stagedCompanionId = trimmed ? companionId?.trim() || undefined : undefined;
       session.lastTurnSource = source ?? 'ui';
       session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
     }
@@ -5504,25 +5744,38 @@ registerAppAction(
   {
     title: 'Poll External IM Inbound Relay Queue',
     description:
-      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar is ready.',
-    inputSchema: { takeMessage: z.boolean().default(false) },
+      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar belongs to the active /rp window and is ready.',
+    inputSchema: {
+      takeMessage: z.boolean().default(false),
+      paneId: z.string().optional(),
+      rpRelayToken: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ takeMessage }) => {
-    storage.updateImRuntime((cur) => ({
-      ...cur,
-      relayHeartbeatAt: Date.now(),
-    }));
+  async ({ takeMessage, paneId, rpRelayToken }) => {
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    const auth = authorizeRelayPane(shared, storage.getConfig(), { paneId, rpRelayToken });
+    if (auth.sessionDirty) {
+      storage.saveSession(shared);
+    }
+    if (auth.authorized) {
+      storage.updateImRuntime((cur) => ({
+        ...cur,
+        relayHeartbeatAt: Date.now(),
+      }));
+    }
     imRelayManager.syncNow();
     // Mirror the story-director's latest playful progress note onto the IM progress line (relay poll tick).
     await syncImProgressFromTranscript(storage).catch(() => undefined);
     const status = buildSanitizedImBridgeStatus(storage);
-    const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
+    const shouldPopForRelay = auth.authorized && takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
     return {
       content: [{ type: 'text', text: message ? 'message' : 'empty' }],
       structuredContent: {
         message,
+        relayAuthorized: auth.authorized,
+        ...(auth.reason ? { relayReason: auth.reason } : {}),
         imBridgeStatus: buildSanitizedImBridgeStatus(storage),
       },
     };
@@ -6015,26 +6268,54 @@ registerAppAction(
   },
 );
 
+let lastReportedRejectedCompanionId = '';
+
 registerAppAction(
   'story_app_companion_poll_inbox',
   {
     title: 'Poll Companion Web Inbound Queue',
-    description: 'Refreshes desktop sidebar heartbeat for Companion Web and pops the next queued phone turn when ready.',
+    description:
+      'Refreshes desktop sidebar heartbeat for Companion Web and pops the next queued phone turn only for the active /rp window.',
     inputSchema: {
       takeMessage: z.boolean().default(false),
       heartbeat: z.boolean().default(true),
+      paneId: z.string().optional(),
+      rpRelayToken: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ takeMessage, heartbeat }) => {
-    if (heartbeat) {
-      companionWebManager.recordDesktopRelayHeartbeat();
+  async ({ takeMessage, heartbeat, paneId, rpRelayToken }) => {
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    if (
+      shared.lastRejectedCompanionSend &&
+      shared.lastRejectedCompanionSend.id !== lastReportedRejectedCompanionId
+    ) {
+      lastReportedRejectedCompanionId = shared.lastRejectedCompanionSend.id;
+      companionWebManager.reportDesktopSendOutcome(
+        shared.lastRejectedCompanionSend.id,
+        false,
+        shared.lastRejectedCompanionSend.error,
+      );
     }
-    const message = takeMessage && heartbeat ? companionWebManager.popNextPendingInput() : null;
+    const auth = authorizeRelayPane(shared, storage.getConfig(), { paneId, rpRelayToken });
+    if (auth.sessionDirty) {
+      storage.saveSession(shared);
+    }
+    if (auth.authorized && heartbeat) {
+      companionWebManager.recordDesktopRelayHeartbeat();
+    } else if (!auth.authorized && auth.reason === 'rp_not_bound') {
+      companionWebManager.clearDesktopRelayHeartbeat();
+    }
+    const message =
+      auth.authorized && takeMessage && heartbeat
+        ? companionWebManager.popNextPendingInput()
+        : null;
     return {
       content: [{ type: 'text', text: message ? 'message' : 'empty' }],
       structuredContent: {
         message,
+        relayAuthorized: auth.authorized,
+        ...(auth.reason ? { relayReason: auth.reason } : {}),
         companionWebStatus: companionWebManager.getStatus(),
       },
     };
@@ -6587,9 +6868,21 @@ registerAppAction(
   'story_app_managed_extension',
   {
     title: 'Manage Native ST Third-Party Extensions',
-    description: 'Lists, installs (.zip or raw files), toggles, deletes, or loads paged JS/CSS bundles for managed native ST third-party extensions.',
+    description: 'Lists, installs (.zip, raw files, or remote HTTPS Git/ZIP/JS URLs), checks/applies updates, toggles, deletes, or loads multi-file module graphs and static assets for managed native ST third-party extensions.',
     inputSchema: {
-      action: z.enum(['list', 'toggle', 'readAsset', 'installZip', 'installFiles', 'delete']),
+      action: z.enum([
+        'list',
+        'toggle',
+        'readAsset',
+        'installZip',
+        'installFiles',
+        'delete',
+        'installUrl',
+        'checkUpdate',
+        'update',
+        'readModules',
+        'readFile',
+      ]),
       id: z.string().optional(),
       enabled: z.boolean().optional(),
       assetKind: z.enum(['js', 'css']).optional(),
@@ -6598,6 +6891,10 @@ registerAppAction(
       filename: z.string().optional(),
       zipBase64: z.string().optional(),
       uploadId: z.string().optional(),
+      url: z.string().optional(),
+      branch: z.string().optional(),
+      all: z.boolean().optional(),
+      relPath: z.string().optional(),
       files: z
         .array(
           z.object({
@@ -6610,7 +6907,22 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ action, id, enabled, assetKind, offset, chunkSize, filename, zipBase64, uploadId, files }) => {
+  async ({
+    action,
+    id,
+    enabled,
+    assetKind,
+    offset,
+    chunkSize,
+    filename,
+    zipBase64,
+    uploadId,
+    url,
+    branch,
+    all,
+    relPath,
+    files,
+  }) => {
     if (action === 'list') {
       return {
         content: [{ type: 'text', text: 'ok' }],
@@ -6644,6 +6956,118 @@ registerAppAction(
           extensions: storage.listManagedExtensions(),
         },
       };
+    }
+    if (action === 'installUrl') {
+      if (!url || !url.trim()) {
+        throw new Error('请输入扩展仓库地址或直链 URL');
+      }
+      const { info, warning } = await storage.installManagedExtensionFromUrl(url.trim(), {
+        branch: branch?.trim() || undefined,
+      });
+      return {
+        content: [{ type: 'text', text: `installed ${info.id}` }],
+        structuredContent: {
+          ok: true,
+          installed: info,
+          warning,
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'checkUpdate') {
+      const checks = await storage.checkManagedExtensionUpdates(id?.trim() || undefined);
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: { ok: true, checks },
+      };
+    }
+    if (action === 'update') {
+      const updated: ManagedExtensionInfo[] = [];
+      const errors: string[] = [];
+      if (all) {
+        const checks = await storage.checkManagedExtensionUpdates();
+        const targets = checks.filter((c) => c.hasUpdate).map((c) => c.id);
+        for (const targetId of targets) {
+          try {
+            updated.push(await storage.updateManagedExtension(targetId));
+          } catch (err) {
+            errors.push(`${targetId}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+        if (targets.length > 0 && updated.length === 0 && errors.length > 0) {
+          throw new Error(`批量更新失败: ${errors.join('；')}`);
+        }
+      } else {
+        if (!id || !id.trim()) throw new Error('缺少扩展 ID');
+        updated.push(await storage.updateManagedExtension(id.trim()));
+      }
+      return {
+        content: [{ type: 'text', text: `updated ${updated.length}` }],
+        structuredContent: {
+          ok: true,
+          updated,
+          ...(errors.length > 0 ? { errors } : {}),
+          extensions: storage.listManagedExtensions(),
+        },
+      };
+    }
+    if (action === 'readModules') {
+      if (!id || !id.trim()) throw new Error('缺少扩展 ID');
+      const bundle = storage.getManagedExtensionModuleBundle(id.trim());
+      if (!bundle) {
+        return { isError: true, content: [{ type: 'text', text: `找不到托管扩展: ${id}` }] };
+      }
+      return {
+        content: [{ type: 'text', text: 'ok' }],
+        structuredContent: {
+          ok: true,
+          id: bundle.info.id,
+          entryJsFile: bundle.entryJsFile,
+          modules: bundle.modules,
+          css: bundle.css,
+        },
+      };
+    }
+    if (action === 'readFile') {
+      if (!id || relPath === undefined) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: '缺少扩展 ID 或文件路径' }],
+          structuredContent: { ok: false, badRequest: true, status: 400, error: '缺少扩展 ID 或文件路径' },
+        };
+      }
+      try {
+        const file = storage.readManagedExtensionStaticFile(id, relPath);
+        if (!file) {
+          return {
+            content: [{ type: 'text', text: 'not found' }],
+            structuredContent: { ok: false, notFound: true, status: 404 },
+          };
+        }
+        return {
+          content: [{ type: 'text', text: 'ok' }],
+          structuredContent: {
+            ok: true,
+            mimeType: file.mimeType,
+            encoding: file.encoding,
+            content: file.content,
+          },
+        };
+      } catch (err) {
+        const isTraversal =
+          Boolean(err && typeof err === 'object') &&
+          ((err as { statusCode?: unknown }).statusCode === 400 ||
+            (err as { name?: unknown }).name === 'ManagedExtensionPathTraversalError');
+        const msg = err instanceof Error ? err.message : String(err);
+        if (isTraversal) {
+          return {
+            isError: true,
+            content: [{ type: 'text', text: msg }],
+            structuredContent: { ok: false, badRequest: true, status: 400, error: msg },
+          };
+        }
+        throw err;
+      }
     }
     if (action === 'delete') {
       if (!id) throw new Error('缺少扩展 ID');

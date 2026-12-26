@@ -6,7 +6,7 @@ export interface StChatImportOptions {
   greetings?: string[];
   /** Name to use only when neither a message nor the file header specifies one. */
   fallbackUserName?: string;
-  /** Hard UTF-8 byte cap for raw JSONL input (default: 20 MiB) */
+  /** Hard UTF-8 byte cap for raw JSONL input (default: 384 MiB) */
   maxBytes?: number;
 }
 
@@ -43,7 +43,7 @@ function readUserName(value: unknown): string | undefined {
   return name || undefined;
 }
 
-const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
+const DEFAULT_MAX_BYTES = 384 * 1024 * 1024;
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
 function sanitizePlainObject(value: unknown): unknown {
@@ -166,13 +166,15 @@ export function parseSillyTavernChatJsonl(
   rawText: string,
   options: StChatImportOptions = {},
 ): ImportedStChatResult {
-  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
   if (!rawText || !rawText.trim()) {
     throw new Error('Chat history file is empty.');
   }
-  const byteLength = Buffer.byteLength(rawText, 'utf8');
-  if (byteLength > maxBytes) {
-    throw new Error(`Chat history file exceeds size limit (${Math.round(maxBytes / (1024 * 1024))} MiB).`);
+  const maxBytes = options.maxBytes ?? DEFAULT_MAX_BYTES;
+  if (typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0) {
+    const byteLength = Buffer.byteLength(rawText, 'utf8');
+    if (byteLength > maxBytes) {
+      throw new Error(`Chat history file exceeds size limit (${Math.round(maxBytes / (1024 * 1024))} MiB).`);
+    }
   }
 
   const rawLines = rawText.split(/\r?\n/);

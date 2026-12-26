@@ -20,9 +20,18 @@ export interface EjsTemplateContext {
     preset?: Record<string, unknown>;
     global?: Record<string, unknown>;
   };
+  /** Optional extra data bindings passed via EjsTemplate.evalTemplate(code, context) */
+  extraContext?: Record<string, unknown>;
   card?: CharacterCard | null;
   lorebooks?: Lorebook[];
   userName?: string;
+  lastMessageId?: number;
+}
+
+export interface EjsRenderDetailedResult {
+  ok: boolean;
+  output: string;
+  error?: string;
 }
 
 const UNSAFE_VAR_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -54,12 +63,14 @@ export function hasEjsInAssets(
   card?: CharacterCard | null,
   preset?: Preset | null,
   lorebooks?: Lorebook[],
+  extraTexts?: ReadonlyArray<string | null | undefined>,
 ): boolean {
   if (card) {
     if (
       hasEjsTemplate(card.description) ||
       hasEjsTemplate(card.personality) ||
       hasEjsTemplate(card.scenario) ||
+      hasEjsTemplate(card.messageExample) ||
       hasEjsTemplate(card.systemPrompt) ||
       hasEjsTemplate(card.postHistoryInstructions) ||
       hasEjsTemplate(card.firstMessage)
@@ -82,6 +93,9 @@ export function hasEjsInAssets(
     for (const entry of book.entries ?? []) {
       if (hasEjsTemplate(entry.content)) return true;
     }
+  }
+  for (const extra of extraTexts ?? []) {
+    if (hasEjsTemplate(extra)) return true;
   }
   return false;
 }
@@ -242,7 +256,24 @@ ${ejsSrc}
     return obj;
   }
 
-  globalThis.__tavernRenderEjs = function (payloadJson) {
+  globalThis.__tavernEjsState = null;
+
+  globalThis.__tavernCheckEjsSyntax = function (payloadJson) {
+    var payload = JSON.parse(payloadJson);
+    var tpl = typeof payload.template === 'string' ? payload.template : '';
+    var maxLines = typeof payload.maxLines === 'number' && payload.maxLines > 0 ? Math.floor(payload.maxLines) : 4;
+    try {
+      globalThis.ejs.compile(tpl, { outputFunctionName: 'print', async: true });
+      return '';
+    } catch (err) {
+      var msg = err && err.message ? String(err.message) : String(err);
+      var lines = msg.split(/\\r?\\n/).slice(0, maxLines);
+      return lines.join('\\n');
+    }
+  };
+
+  globalThis.__tavernStartRenderEjs = function (payloadJson) {
+    globalThis.__tavernEjsState = { done: false, ok: false, payload: '', error: '' };
     var payload = JSON.parse(payloadJson);
     var statData = payload.statData && typeof payload.statData === 'object' ? payload.statData : {};
     var vars = payload.vars && typeof payload.vars === 'object' ? payload.vars : {};
@@ -396,6 +427,11 @@ ${ejsSrc}
       return getvar(key, o);
     }
     function setglobalvar(key, value) { return setvar(key, value, { scope: 'global' }); }
+    function getmessagevar(key, opts) {
+      var o = Object.assign({}, opts && typeof opts === 'object' ? opts : {}, { scope: 'local' });
+      return getvar(key, o);
+    }
+    function setmessagevar(key, value) { return setvar(key, value, { scope: 'local' }); }
     function getchatbook() { return primaryBookName; }
 
     var getwiDepth = 0;
@@ -413,6 +449,56 @@ ${ejsSrc}
       return Object.prototype.hasOwnProperty.call(wiMap, titleNeedle) ? wiMap[titleNeedle] : '';
     }
 
+    function mergeExtraData(baseScope, extraObj) {
+      if (!extraObj || typeof extraObj !== 'object') return baseScope;
+      var merged = Object.assign({}, baseScope);
+      var ks = Object.keys(extraObj);
+      for (var k = 0; k < ks.length; k++) {
+        var key = ks[k];
+        if (!UNSAFE_KEYS[key] && key !== 'raw') {
+          merged[key] = extraObj[key];
+        }
+      }
+      return merged;
+    }
+
+    function renderSubTemplate(raw, extraObj) {
+      var cleanedSub = String(raw || '').replace(/^\\s*@@preprocessing\\s*\\r?\\n?/i, '');
+      if (cleanedSub.indexOf('<%') === -1 || getwiDepth >= 8 || !renderScope) {
+        return cleanedSub;
+      }
+      var subScope = mergeExtraData(renderScope, extraObj);
+      var usesAwait = /\\bawait\\b/.test(cleanedSub);
+      getwiDepth += 1;
+      if (usesAwait) {
+        try {
+          return Promise.resolve(
+            globalThis.ejs.render(cleanedSub, subScope, { outputFunctionName: 'print', async: true })
+          ).then(
+            function (sub) {
+              getwiDepth -= 1;
+              return sub === null || sub === undefined ? '' : String(sub);
+            },
+            function () {
+              getwiDepth -= 1;
+              return raw;
+            }
+          );
+        } catch (e) {
+          getwiDepth -= 1;
+          return raw;
+        }
+      }
+      try {
+        var sub = globalThis.ejs.render(cleanedSub, subScope, { outputFunctionName: 'print' });
+        return sub === null || sub === undefined ? '' : String(sub);
+      } catch (e) {
+        return raw;
+      } finally {
+        getwiDepth -= 1;
+      }
+    }
+
     function getwi(arg1, arg2, arg3) {
       var raw = '';
       var opts = null;
@@ -426,21 +512,13 @@ ${ejsSrc}
       if (!raw) return '';
       if (opts && opts.raw === true) return raw;
       if (raw.indexOf('<%') !== -1 && getwiDepth < 8 && renderScope) {
-        getwiDepth += 1;
-        try {
-          var sub = globalThis.ejs.render(
-            raw.replace(/^\\s*@@preprocessing\\s*\\r?\\n?/i, ''),
-            renderScope,
-            { outputFunctionName: 'print' }
-          );
-          return sub === null || sub === undefined ? '' : String(sub);
-        } catch (e) {
-          return raw;
-        } finally {
-          getwiDepth -= 1;
-        }
+        return renderSubTemplate(raw, opts);
       }
       return raw;
+    }
+
+    function evalTemplateInline(code, extraObj) {
+      return Promise.resolve(renderSubTemplate(String(code === null || code === undefined ? '' : code), extraObj));
     }
 
     function getchar() {
@@ -462,8 +540,12 @@ ${ejsSrc}
       decvar: decvar,
       getglobalvar: getglobalvar,
       setglobalvar: setglobalvar,
+      getmessagevar: getmessagevar,
+      setmessagevar: setmessagevar,
       getchatbook: getchatbook,
       getwi: getwi,
+      getWorldInfo: getwi,
+      evalTemplate: evalTemplateInline,
       getchar: getchar,
       variables: variables,
       stat_data: statData,
@@ -471,22 +553,70 @@ ${ejsSrc}
       delta_data: {},
       user: payload.user,
       char: payload.char,
+      is_group: false,
+      lastMessageId: typeof payload.lastMessageId === 'number' ? payload.lastMessageId : 0,
       _: globalThis._,
     };
-
-    var rendered = globalThis.ejs.render(
-      payload.template,
-      renderScope,
-      {
-        outputFunctionName: 'print',
+    renderScope.define = function (name, fn) {
+      var key = String(name || '').trim();
+      if (key && !UNSAFE_KEYS[key] && typeof fn === 'function') {
+        renderScope[key] = fn;
       }
-    );
+      return fn;
+    };
 
-    return JSON.stringify({
-      output: rendered === null || rendered === undefined ? '' : String(rendered),
-      statData: statData,
-      vars: vars,
-    });
+    var extraContext = payload.extraContext && typeof payload.extraContext === 'object' ? payload.extraContext : null;
+    if (extraContext) {
+      var extraKeys = Object.keys(extraContext);
+      for (var ek = 0; ek < extraKeys.length; ek++) {
+        var eKey = extraKeys[ek];
+        if (!UNSAFE_KEYS[eKey] && !Object.prototype.hasOwnProperty.call(renderScope, eKey)) {
+          renderScope[eKey] = extraContext[eKey];
+        } else if (eKey === 'variables' && extraContext.variables && typeof extraContext.variables === 'object') {
+          copySafe(extraContext.variables);
+        }
+      }
+    }
+
+    try {
+      var renderedOrPromise = globalThis.ejs.render(
+        payload.template,
+        renderScope,
+        {
+          outputFunctionName: 'print',
+          async: true,
+        }
+      );
+      Promise.resolve(renderedOrPromise).then(
+        function (rendered) {
+          globalThis.__tavernEjsState = {
+            done: true,
+            ok: true,
+            payload: JSON.stringify({
+              output: rendered === null || rendered === undefined ? '' : String(rendered),
+              statData: statData,
+              vars: vars,
+            }),
+            error: '',
+          };
+        },
+        function (err) {
+          globalThis.__tavernEjsState = {
+            done: true,
+            ok: false,
+            payload: '',
+            error: err && err.message ? String(err.message) : String(err),
+          };
+        }
+      );
+    } catch (err) {
+      globalThis.__tavernEjsState = {
+        done: true,
+        ok: false,
+        payload: '',
+        error: err && err.message ? String(err.message) : String(err),
+      };
+    }
   };
 })();
 `;
@@ -671,18 +801,98 @@ function buildLorebookLookup(lorebooks?: Lorebook[]): {
 }
 
 /**
- * Generic ST-Prompt-Template (EJS) renderer executed inside an isolated QuickJS WASM sandbox.
- * Supports `<% ... %>`, `<%- ... %>`, `<%_ ... _%>`, `print(...)`, `@@preprocessing`,
- * `getvar(key, { defaults })`, `setvar(key, val)`, `getwi(title)`, `getchar()`, and `_` (lodash).
+ * Static syntax validation for EJS templates inside the isolated QuickJS WASM sandbox.
+ * Compiles the template without executing it; returns '' when valid or an error snippet.
+ */
+export function checkEjsSyntax(template: string, maxLines = 4): string {
+  if (!template || !template.includes('<%')) {
+    return '';
+  }
+  const cleaned = template.replace(/^\s*@@preprocessing\s*\r?\n?/i, '');
+  if (!isEjsSandboxReady()) {
+    return '';
+  }
+  let vm: PooledSandboxVm;
+  try {
+    vm = getOrCreateSandboxVm();
+  } catch (err) {
+    return err instanceof Error ? err.message : String(err);
+  }
+  const payloadJson = JSON.stringify({
+    template: cleaned,
+    maxLines: Number.isFinite(maxLines) && maxLines > 0 ? Math.min(20, Math.floor(maxLines)) : 4,
+  });
+  vm.runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + EJS_TIMEOUT_MS));
+  let payloadHandle: ReturnType<QuickJSContext['newString']> | null = null;
+  let evalResult: ReturnType<QuickJSContext['evalCode']> | null = null;
+  let interrupted = false;
+  try {
+    payloadHandle = vm.context.newString(payloadJson);
+    vm.context.setProp(vm.context.global, '__tavernPayload', payloadHandle);
+    payloadHandle.dispose();
+    payloadHandle = null;
+
+    evalResult = vm.context.evalCode(
+      'globalThis.__tavernCheckEjsSyntax(globalThis.__tavernPayload)',
+      'ejs-syntax-check.js',
+    );
+    if (evalResult.error) {
+      interrupted = true;
+      const errVal = vm.context.dump(evalResult.error);
+      evalResult.error.dispose();
+      evalResult = null;
+      return String(errVal ?? 'EJS syntax check error');
+    }
+    const out = vm.context.getString(evalResult.value);
+    evalResult.value.dispose();
+    evalResult = null;
+    vm.uses += 1;
+    return out;
+  } catch (err) {
+    interrupted = true;
+    return err instanceof Error ? err.message : String(err);
+  } finally {
+    if (payloadHandle) {
+      try { payloadHandle.dispose(); } catch { /* ignore */ }
+    }
+    if (evalResult) {
+      try {
+        if ('value' in evalResult && evalResult.value) evalResult.value.dispose();
+        if ('error' in evalResult && evalResult.error) evalResult.error.dispose();
+      } catch { /* ignore */ }
+    }
+    try { vm.runtime.removeInterruptHandler(); } catch { /* ignore */ }
+    if (interrupted) {
+      disposeEjsSandbox(true);
+    } else {
+      try {
+        const clearRes = vm.context.evalCode('globalThis.__tavernPayload = "";', 'ejs-cleanup.js');
+        if (clearRes.error) {
+          clearRes.error.dispose();
+          disposeEjsSandbox(true);
+        } else {
+          clearRes.value.dispose();
+        }
+      } catch {
+        disposeEjsSandbox(true);
+      }
+    }
+  }
+}
+
+/**
+ * Detailed ST-Prompt-Template (EJS) renderer executed inside an isolated QuickJS WASM sandbox.
+ * Supports `<% ... %>`, `<%- ... %>`, `<%_ ... _%>`, `async`/`await` (including `await getwi(...)`),
+ * `print(...)`, `@@preprocessing`, `getvar`/`setvar`, `getwi`, `getchar`, `evalTemplate`, and `_` (lodash).
  *
  * Security invariants:
  * - Zero host function bridges or host object references exposed to templates.
- * - Strict 200ms execution deadline, 16MB memory limit, and 128KB stack limit.
+ * - Strict 800ms execution deadline, 64MB memory limit, and 512KB stack limit.
  * - Never falls back to host `ejs.render` / `new Function` if uninitialized.
  */
-export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): string {
+export function renderEjsTemplateDetailed(template: string, ctx: EjsTemplateContext): EjsRenderDetailedResult {
   if (!template || !template.includes('<%')) {
-    return template;
+    return { ok: true, output: template };
   }
 
   // Strip ST-Prompt-Template `@@preprocessing` marker line if present
@@ -693,23 +903,31 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
       warnedNotInitialized = true;
       console.warn('[TavernInAGY] EJS sandbox is not initialized; skipping EJS evaluation.');
     }
-    return cleaned;
+    return { ok: false, output: cleaned, error: 'EJS sandbox is not initialized' };
   }
 
   let vm: PooledSandboxVm;
   try {
     vm = getOrCreateSandboxVm();
-  } catch {
-    return cleaned;
+  } catch (err) {
+    return {
+      ok: false,
+      output: cleaned,
+      error: err instanceof Error ? err.message : String(err),
+    };
   }
 
-  const needsWi = cleaned.includes('getwi');
+  const needsWi = cleaned.includes('getwi') || cleaned.includes('getWorldInfo') || cleaned.includes('evalTemplate');
   const wiLookup = needsWi ? buildLorebookLookup(ctx.lorebooks) : { wiMap: {}, wiByBook: {} };
+  const sanitizedExtra = ctx.extraContext && typeof ctx.extraContext === 'object'
+    ? sanitizeJsonValue(ctx.extraContext)
+    : undefined;
   const payloadJson = JSON.stringify({
     template: cleaned,
     statData: ctx.statData ?? {},
     vars: ctx.vars ?? {},
     scoped: ctx.scopedVariables ?? {},
+    extraContext: sanitizedExtra,
     wiMap: wiLookup.wiMap,
     wiByBook: wiLookup.wiByBook,
     primaryBookName: ctx.card?.embeddedLorebook?.name ?? ctx.lorebooks?.[0]?.name ?? '',
@@ -721,12 +939,16 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
     },
     user: ctx.userName ?? 'User',
     char: ctx.card?.name ?? '',
+    lastMessageId: typeof ctx.lastMessageId === 'number' ? ctx.lastMessageId : 0,
   });
 
-  vm.runtime.setInterruptHandler(shouldInterruptAfterDeadline(Date.now() + EJS_TIMEOUT_MS));
+  const deadline = Date.now() + EJS_TIMEOUT_MS;
+  vm.runtime.setInterruptHandler(shouldInterruptAfterDeadline(deadline));
   let payloadHandle: ReturnType<QuickJSContext['newString']> | null = null;
   let evalResult: ReturnType<QuickJSContext['evalCode']> | null = null;
-  let failed = false;
+  let stateResult: ReturnType<QuickJSContext['evalCode']> | null = null;
+  let vmInterrupted = false;
+  let templateErrored = false;
 
   try {
     payloadHandle = vm.context.newString(payloadJson);
@@ -735,21 +957,62 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
     payloadHandle = null;
 
     evalResult = vm.context.evalCode(
-      'globalThis.__tavernRenderEjs(globalThis.__tavernPayload)',
+      'globalThis.__tavernStartRenderEjs(globalThis.__tavernPayload)',
       'ejs-render.js',
     );
     if (evalResult.error) {
-      failed = true;
+      vmInterrupted = true;
+      const errVal = vm.context.dump(evalResult.error);
       evalResult.error.dispose();
       evalResult = null;
-      return cleaned;
+      return { ok: false, output: cleaned, error: String(errVal ?? 'EJS execution aborted') };
     }
-
-    const rawOut = vm.context.getString(evalResult.value);
     evalResult.value.dispose();
     evalResult = null;
 
-    const parsed = JSON.parse(rawOut) as {
+    let jobBatches = 0;
+    while (vm.runtime.hasPendingJob()) {
+      jobBatches += 1;
+      if (jobBatches > 2000 || Date.now() > deadline) {
+        vmInterrupted = true;
+        return { ok: false, output: cleaned, error: 'EJS async evaluation timed out' };
+      }
+      const pending = vm.runtime.executePendingJobs(32);
+      if (pending.error) {
+        vmInterrupted = true;
+        pending.error.dispose();
+        return { ok: false, output: cleaned, error: 'EJS async execution aborted' };
+      }
+    }
+
+    stateResult = vm.context.evalCode('JSON.stringify(globalThis.__tavernEjsState)', 'ejs-read-state.js');
+    if (stateResult.error) {
+      vmInterrupted = true;
+      stateResult.error.dispose();
+      stateResult = null;
+      return { ok: false, output: cleaned, error: 'Failed to read EJS render state' };
+    }
+    const rawState = vm.context.getString(stateResult.value);
+    stateResult.value.dispose();
+    stateResult = null;
+
+    const state = JSON.parse(rawState) as {
+      done?: boolean;
+      ok?: boolean;
+      payload?: string;
+      error?: string;
+    } | null;
+
+    if (!state || !state.done) {
+      vmInterrupted = true;
+      return { ok: false, output: cleaned, error: 'EJS template returned an unsettled Promise' };
+    }
+    if (!state.ok) {
+      templateErrored = true;
+      return { ok: false, output: cleaned, error: state.error || 'EJS evaluation failed' };
+    }
+
+    const parsed = JSON.parse(state.payload || '{}') as {
       output?: unknown;
       statData?: unknown;
       vars?: unknown;
@@ -775,10 +1038,17 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
     }
 
     vm.uses += 1;
-    return typeof parsed.output === 'string' ? parsed.output : cleaned;
-  } catch {
-    failed = true;
-    return cleaned;
+    return {
+      ok: true,
+      output: typeof parsed.output === 'string' ? parsed.output : cleaned,
+    };
+  } catch (err) {
+    vmInterrupted = true;
+    return {
+      ok: false,
+      output: cleaned,
+      error: err instanceof Error ? err.message : String(err),
+    };
   } finally {
     if (payloadHandle) {
       try {
@@ -795,17 +1065,31 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
         // ignore
       }
     }
+    if (stateResult) {
+      try {
+        if ('value' in stateResult && stateResult.value) stateResult.value.dispose();
+        if ('error' in stateResult && stateResult.error) stateResult.error.dispose();
+      } catch {
+        // ignore
+      }
+    }
     try {
       vm.runtime.removeInterruptHandler();
     } catch {
       // ignore
     }
-    if (failed) {
+    if (vmInterrupted) {
       // Discard potentially polluted/interrupted VM immediately without triggering JS_FreeRuntime C assert
       disposeEjsSandbox(true);
+    } else if (templateErrored) {
+      // Cleanly recycle VM after template runtime/syntax errors to prevent any prototype mutation carryover
+      disposeEjsSandbox(false);
     } else {
       try {
-        const clearRes = vm.context.evalCode('globalThis.__tavernPayload = "";', 'ejs-cleanup.js');
+        const clearRes = vm.context.evalCode(
+          'globalThis.__tavernPayload = ""; globalThis.__tavernEjsState = null;',
+          'ejs-cleanup.js',
+        );
         if (clearRes.error) {
           clearRes.error.dispose();
           disposeEjsSandbox(true);
@@ -817,4 +1101,8 @@ export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): st
       }
     }
   }
+}
+
+export function renderEjsTemplate(template: string, ctx: EjsTemplateContext): string {
+  return renderEjsTemplateDetailed(template, ctx).output;
 }
