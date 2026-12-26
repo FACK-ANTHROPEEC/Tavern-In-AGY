@@ -2,8 +2,12 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：**v0.14.3**（已完成秒开性能优化、隐性竞态修复与独立「🧩 扩展与插件」设置分栏，同步合入 `main` 并发布 Release）。
+- **当前阶段**：**v0.14.3+dev**（已在本地完成多窗口手机伴侣/IM 抢单修复与冷启动 `imBridgeStatus` 竞态修复，尚未提交推送）。
 - **最近完成**：
+  - **多窗口接管凭证与防抢单修复 (`dev` 未提交)**：
+    1. `src/core/relay-lease.ts` + `hook-pre-invocation.ts` + `mcp-server.ts`：`/rp` 签发一次性 `rpRelayToken` 由紧随其后的 `story_open_panel` 专属领走；`story_app_companion_poll_inbox` 与 `story_app_im_poll_inbox` 服务端严格校验 `paneId` / `rpRelayToken`，未开 `/rp` 的开发窗口侧边栏严禁上报在线心跳或拉取手机/IM 消息；重启后在已绑定 `/rp` 窗口发出一楼即自动晋升 `verifiedRelayPaneId`，未绑定窗口误触则自动拉黑并回传手机端失败提示；`/rp off` 立即撤销接管并清零 `desktopRelayOnline`；
+    2. 顺手修复 `mcp-server.ts` `buildBootstrapPayload({ slimForPanelOpen: true })` 在 `ensureHeavySubsystems()` 未就绪时访问 `buildSanitizedImBridgeStatus(storage)` 的冷启动竞态；
+    3. `App.tsx` / `CompanionWebSettings.tsx` / `CompanionMobileChrome.tsx`：桌面侧边栏生成 `paneId`、捕获 `rpRelayToken` 立即重拉轮询，并在未绑定窗口展示「当前窗口未开 /rp（不抢单）」提示；新增 `tests/relay-lease.test.ts`。
   - **秒开性能优化与隐性修复 (`v0.14.3`)**：
     1. `FloorRenderer.tsx` + `App.tsx`：`useLazyIframeMount` 仅立即渲染最新 2 楼（`depth < 2`），更早楼层延迟两帧待首屏瞬间直达底部（`behavior: 'auto'`）落稳后再挂 `IntersectionObserver`（`rootMargin: '400px 0px'`）懒挂载且未近屏不构建 `srcDoc`；同时为 `hostMountEnabled` 增加 `!data.panelPreview` 门槛消除扩展菜单 `MutationObserver` 抢跑竞态；
     2. `mcp-server.ts`：`story_open_panel` 改为异步预热 `ensureHeavySubsystems()` 不再阻塞开屏；`loadAppHtml()` 增加 `mtimeMs + size` 内存缓存；
@@ -15,7 +19,7 @@
     2. `companion-web.ts`：封禁手机端远程调用托管扩展/本地媒体/扩展配置/卡片属性合并动作，排除分片传输动作出 SSE 刷新广播；
     3. `App.tsx`：内联 module DOM 劫持与宿主扩展锚点严格限定 `!companionMode && allowHostDomHelperMount`；修复 `extensionSettings` 异步拉取未就绪前触发保存清空磁盘配置的竞态；预筛 `userDisplayRegexScripts` 消除打字热路径无效正则开销；
     4. `rewrite-engine.ts` / `commit-turn.ts` / `mcp-server.ts` / `regex-engine.ts`：确定性 `createDeterministicRewriteRng(seed)` 保证双文本随机替换一致；正则边界保护 `<update>` 与 `<UpdateVariable>`；修复导入规则前后端状态同步；兼容含引号分号的 CSS `@import` 剥离。
-- **验证状态**：`npm run typecheck`、严格 UI `tsc`、`npx vitest run --maxWorkers=4`（55/55 套件、534/534 测试）、`npm run build:release` 与本地安装实测全绿。
+- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（56/56 套件、537/537 测试）、`npm run build` 与本地安装实测全绿。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定，移动端专属 UI/CSS 独立放在 `CompanionMobileChrome.tsx` + `companion-mobile.css`。

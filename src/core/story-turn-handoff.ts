@@ -41,6 +41,8 @@ export function clearTurnHandoff(session: SessionRuntime): void {
   session.stagedSidePaneInputAt = undefined;
   session.stagedSubmissionId = undefined;
   session.activeSubmissionId = undefined;
+  session.stagedPaneId = undefined;
+  session.stagedCompanionId = undefined;
   session.stagedScriptPrompts = undefined;
   session.stagedScriptPromptsAt = undefined;
   session.lastTurnSource = undefined;

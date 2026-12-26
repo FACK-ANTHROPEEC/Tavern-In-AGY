@@ -278,6 +278,7 @@ if (runningAsDirectMain) {
 const [
   { CARD_AVATAR_RESPONSE_BUDGET, CARD_LIBRARY_PAGE_SIZE, mergeReplacedCharacterCard },
   { clearPlotHandoff, clearTurnHandoff },
+  { authorizeRelayPane, claimPendingRpRelayToken },
   { McpServer },
   { StdioServerTransport },
   { z },
@@ -330,6 +331,7 @@ const [
 ] = await Promise.all([
   import('../core/card-library.js'),
   import('../core/story-turn-handoff.js'),
+  import('../core/relay-lease.js'),
   import('@modelcontextprotocol/sdk/server/mcp.js'),
   import('@modelcontextprotocol/sdk/server/stdio.js'),
   import('zod'),
@@ -570,6 +572,7 @@ const companionWebManager = {
     getHeavySubsystems().companionWebManager.syncFromConfig(...args),
   rotateSecret: () => getHeavySubsystems().companionWebManager.rotateSecret(),
   recordDesktopRelayHeartbeat: () => getHeavySubsystems().companionWebManager.recordDesktopRelayHeartbeat(),
+  clearDesktopRelayHeartbeat: () => heavySubsystems?.companionWebManager.clearDesktopRelayHeartbeat(),
   popNextPendingInput: () => getHeavySubsystems().companionWebManager.popNextPendingInput(),
   reportDesktopSendOutcome: (
     ...args: Parameters<InstanceType<typeof CompanionWebModule.CompanionWebManager>['reportDesktopSendOutcome']>
@@ -1240,7 +1243,8 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     chatVariables: opts?.slimForPanelOpen
       ? undefined
       : (session.scopedVariables?.chatByStoryKey?.[storyKey] ?? {}),
-    imBridgeStatus: buildSanitizedImBridgeStatus(storage),
+    imBridgeStatus:
+      opts?.slimForPanelOpen && !heavySubsystems ? undefined : buildSanitizedImBridgeStatus(storage),
     companionWebStatus:
       opts?.slimForPanelOpen && !heavySubsystems ? undefined : companionWebManager.getStatus(),
     analyzerStatus:
@@ -1453,6 +1457,11 @@ server.registerTool(
       recordDaemonCrashShield('panel.prewarm', err);
     });
     const payload = buildBootstrapPayload({ omitAvatars: true, slimForPanelOpen: true });
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    const claimedRelay = claimPendingRpRelayToken(shared);
+    if (claimedRelay.dirty) {
+      storage.saveSession(shared);
+    }
     const activeCard = payload.cards.find((c) => c.id === payload.config.activeCardId);
     const activePreset = payload.presets.find((p) => p.id === payload.config.activePresetId);
     return {
@@ -1462,7 +1471,11 @@ server.registerTool(
           text: `TavernInAGY panel opened. Active card: ${activeCard?.name ?? 'None'}, Active preset: ${activePreset?.name ?? 'None'}, Lorebooks: ${payload.config.activeLorebookIds.length}.`,
         },
       ],
-      structuredContent: { ...payload, panelPreview: true },
+      structuredContent: {
+        ...payload,
+        panelPreview: true,
+        ...(claimedRelay.token ? { rpRelayToken: claimedRelay.token } : {}),
+      },
     };
   },
 );
@@ -4971,6 +4984,8 @@ registerAppAction(
     inputSchema: {
       text: z.string().optional(),
       submissionId: z.string().uuid().optional(),
+      paneId: z.string().optional(),
+      companionId: z.string().optional(),
       promptsOnly: z.boolean().optional(),
       source: z.enum(['ui', 'im']).optional(),
       imTarget: z.object({
@@ -4990,7 +5005,7 @@ registerAppAction(
     },
     _meta: APP_ONLY_META,
   },
-  async ({ text, submissionId, promptsOnly, source, imTarget, injectedPrompts }) => {
+  async ({ text, submissionId, paneId, companionId, promptsOnly, source, imTarget, injectedPrompts }) => {
     const trimmed = (text ?? '').trim();
     const now = Date.now();
     const session = storage.getSession(DEFAULT_SESSION_ID);
@@ -5000,6 +5015,8 @@ registerAppAction(
       session.stagedSidePaneInput = trimmed || undefined;
       session.stagedSidePaneInputAt = trimmed ? now : undefined;
       session.stagedSubmissionId = trimmed ? submissionId : undefined;
+      session.stagedPaneId = trimmed ? paneId?.trim() || undefined : undefined;
+      session.stagedCompanionId = trimmed ? companionId?.trim() || undefined : undefined;
       session.lastTurnSource = source ?? 'ui';
       session.lastTurnImTarget = source === 'im' ? imTarget : undefined;
     }
@@ -5242,25 +5259,38 @@ registerAppAction(
   {
     title: 'Poll External IM Inbound Relay Queue',
     description:
-      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar is ready.',
-    inputSchema: { takeMessage: z.boolean().default(false) },
+      'Refreshes sidebar relay heartbeat; pops the next queued inbound only when the sidebar belongs to the active /rp window and is ready.',
+    inputSchema: {
+      takeMessage: z.boolean().default(false),
+      paneId: z.string().optional(),
+      rpRelayToken: z.string().optional(),
+    },
     _meta: APP_ONLY_META,
   },
-  async ({ takeMessage }) => {
-    storage.updateImRuntime((cur) => ({
-      ...cur,
-      relayHeartbeatAt: Date.now(),
-    }));
+  async ({ takeMessage, paneId, rpRelayToken }) => {
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    const auth = authorizeRelayPane(shared, storage.getConfig(), { paneId, rpRelayToken });
+    if (auth.sessionDirty) {
+      storage.saveSession(shared);
+    }
+    if (auth.authorized) {
+      storage.updateImRuntime((cur) => ({
+        ...cur,
+        relayHeartbeatAt: Date.now(),
+      }));
+    }
     imRelayManager.syncNow();
     // Mirror the story-director's latest playful progress note onto the IM progress line (relay poll tick).
     await syncImProgressFromTranscript(storage).catch(() => undefined);
     const status = buildSanitizedImBridgeStatus(storage);
-    const shouldPopForRelay = takeMessage && status.effectiveOwner === 'relay';
+    const shouldPopForRelay = auth.authorized && takeMessage && status.effectiveOwner === 'relay';
     const message = shouldPopForRelay ? popNextReadyInboundMessage(storage) : null;
     return {
       content: [{ type: 'text', text: message ? 'message' : 'empty' }],
       structuredContent: {
         message,
+        relayAuthorized: auth.authorized,
+        ...(auth.reason ? { relayReason: auth.reason } : {}),
         imBridgeStatus: buildSanitizedImBridgeStatus(storage),
       },
     };
@@ -5753,26 +5783,54 @@ registerAppAction(
   },
 );
 
+let lastReportedRejectedCompanionId = '';
+
 registerAppAction(
   'story_app_companion_poll_inbox',
   {
     title: 'Poll Companion Web Inbound Queue',
-    description: 'Refreshes desktop sidebar heartbeat for Companion Web and pops the next queued phone turn when ready.',
+    description:
+      'Refreshes desktop sidebar heartbeat for Companion Web and pops the next queued phone turn only for the active /rp window.',
     inputSchema: {
       takeMessage: z.boolean().default(false),
       heartbeat: z.boolean().default(true),
+      paneId: z.string().optional(),
+      rpRelayToken: z.string().optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ takeMessage, heartbeat }) => {
-    if (heartbeat) {
-      companionWebManager.recordDesktopRelayHeartbeat();
+  async ({ takeMessage, heartbeat, paneId, rpRelayToken }) => {
+    const shared = storage.getSession(DEFAULT_SESSION_ID);
+    if (
+      shared.lastRejectedCompanionSend &&
+      shared.lastRejectedCompanionSend.id !== lastReportedRejectedCompanionId
+    ) {
+      lastReportedRejectedCompanionId = shared.lastRejectedCompanionSend.id;
+      companionWebManager.reportDesktopSendOutcome(
+        shared.lastRejectedCompanionSend.id,
+        false,
+        shared.lastRejectedCompanionSend.error,
+      );
     }
-    const message = takeMessage && heartbeat ? companionWebManager.popNextPendingInput() : null;
+    const auth = authorizeRelayPane(shared, storage.getConfig(), { paneId, rpRelayToken });
+    if (auth.sessionDirty) {
+      storage.saveSession(shared);
+    }
+    if (auth.authorized && heartbeat) {
+      companionWebManager.recordDesktopRelayHeartbeat();
+    } else if (!auth.authorized && auth.reason === 'rp_not_bound') {
+      companionWebManager.clearDesktopRelayHeartbeat();
+    }
+    const message =
+      auth.authorized && takeMessage && heartbeat
+        ? companionWebManager.popNextPendingInput()
+        : null;
     return {
       content: [{ type: 'text', text: message ? 'message' : 'empty' }],
       structuredContent: {
         message,
+        relayAuthorized: auth.authorized,
+        ...(auth.reason ? { relayReason: auth.reason } : {}),
         companionWebStatus: companionWebManager.getStatus(),
       },
     };

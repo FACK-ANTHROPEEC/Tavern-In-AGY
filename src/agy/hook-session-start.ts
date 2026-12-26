@@ -247,6 +247,8 @@ export function handleSessionStart(
     shared.stagedSidePaneInput = undefined;
     shared.stagedSidePaneInputAt = undefined;
     shared.stagedSubmissionId = undefined;
+    shared.stagedPaneId = undefined;
+    shared.stagedCompanionId = undefined;
     shared.pendingDirectorScriptPrompts = undefined;
     shared.stagedScriptPrompts = undefined;
     shared.stagedScriptPromptsAt = undefined;
@@ -271,6 +273,8 @@ export function handleSessionStart(
       shared.stagedSidePaneInput = undefined;
       shared.stagedSidePaneInputAt = undefined;
       shared.stagedSubmissionId = undefined;
+      shared.stagedPaneId = undefined;
+      shared.stagedCompanionId = undefined;
       shared.pendingDirectorScriptPrompts = undefined;
       if (config.statelessPerTurn) {
         shared.stagedScriptPrompts = undefined;

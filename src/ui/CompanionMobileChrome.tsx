@@ -67,7 +67,7 @@ export const CompanionMobileHeader: React.FC<CompanionMobileHeaderProps> = ({
     ? 'RP 已暂停'
     : desktopOnline
       ? 'RP 运行中 · 电脑在线'
-      : 'RP 运行中 · 电脑侧栏离线';
+      : 'RP 运行中 · 等待电脑 /rp 窗口';
 
   return (
     <>

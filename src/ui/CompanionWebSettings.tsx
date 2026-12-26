@@ -4,6 +4,7 @@ import type { CompanionBindMode, CompanionWebConfig, CompanionWebStatusSummary }
 interface Props {
   config?: CompanionWebConfig;
   status?: CompanionWebStatusSummary;
+  relayAuthorized?: boolean | null;
   onSave: (patch: {
     enabled?: boolean;
     bindMode?: CompanionBindMode;
@@ -13,7 +14,7 @@ interface Props {
   onRotateSecret: () => Promise<void>;
 }
 
-export function CompanionWebSettings({ config, status, onSave, onRotateSecret }: Props) {
+export function CompanionWebSettings({ config, status, relayAuthorized, onSave, onRotateSecret }: Props) {
   const enabled = Boolean(config?.enabled);
   const bindMode: CompanionBindMode = config?.bindMode === 'loopback' ? 'loopback' : 'lan';
   const currentPort = config?.port ?? 18765;
@@ -128,8 +129,16 @@ export function CompanionWebSettings({ config, status, onSave, onRotateSecret }:
               </span>
             )}
             <span className={`companion-pill ${status?.desktopRelayOnline ? 'ok' : 'muted-pill'}`}>
-              {status?.desktopRelayOnline ? '桌面发话中继在线' : '等待桌面侧边栏心跳'}
+              {status?.desktopRelayOnline ? '桌面发话中继在线' : '等待已开 /rp 窗口接管'}
             </span>
+            {relayAuthorized === false && (
+              <span
+                className="companion-pill muted-pill"
+                title="当前窗口未开启 /rp，仅作展示，不会抢收手机端发来的楼层消息"
+              >
+                当前窗口未开 /rp（不抢单）
+              </span>
+            )}
             <span className="companion-pill muted-pill">
               在线手机：{status?.connectedClients ?? 0}
             </span>

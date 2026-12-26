@@ -336,6 +336,10 @@ export interface SessionRuntime {
   stagedSidePaneInputAt?: number;
   stagedSubmissionId?: string;
   activeSubmissionId?: string;
+  /** Desktop side-pane instance id that staged `stagedSidePaneInput` (used to verify or reject relay ownership) */
+  stagedPaneId?: string;
+  /** Mobile Companion queued input id associated with `stagedSidePaneInput` (for cross-process error feedback) */
+  stagedCompanionId?: string;
   /** Prompt blocks injected by helper scripts (e.g. `injectPrompts`) during side-pane pre-generation hooks */
   stagedScriptPrompts?: ScriptInjectedPrompt[];
   stagedScriptPromptsAt?: number;
@@ -379,12 +383,24 @@ export interface SessionRuntime {
   directorCommittedAt?: number;
   /** Unique USER_INPUT step stamp from transcript.jsonl (`step_index|created_at`) for exact per-turn PreInvocation deduplication */
   lastDispatchedUserStep?: string;
+  /** USER_INPUT step stamp of the latest `/rp` bind so follow-up tool invocations in the same `/rp` turn never rotate activeRpRelayToken */
+  lastRpBindStepStamp?: string;
   /** Timestamp (`stagedSidePaneInputAt`) of the side-pane staged input already dispatched by PreInvocation */
   lastDispatchedStagedAt?: number;
   /** Per-conversation RP activation flag set by `/rp` and cleared by `/rp off`, keeping normal AGY chats 100% isolated */
   rpModeActive?: boolean;
   /** Most recently `/rp`-bound Antigravity conversationId so external IM Sidecar can invoke `agentapi send-message` */
   activeRpConversationId?: string;
+  /** Active RP relay lease token issued by `/rp` so only the RP window's side-pane can relay Companion/IM inputs */
+  activeRpRelayToken?: string;
+  /** Short-lived one-time claim consumed by the `story_open_panel` call immediately following `/rp` */
+  pendingRpRelayClaim?: { token: string; expiresAt: number };
+  /** Desktop side-pane instance id verified by PreInvocation or token handshake for the active `/rp` window */
+  verifiedRelayPaneId?: string;
+  /** Bounded list of desktop pane ids observed triggering side-pane turns in unbound (non-`/rp`) windows */
+  rejectedRelayPaneIds?: string[];
+  /** Latest Companion send rejected by an unbound window hook so Companion Web can unblock the mobile UI */
+  lastRejectedCompanionSend?: { id: string; error: string; at: number };
   /** Origin of the currently staged/dispatched turn ('im' | 'ui' | 'chat') */
   lastTurnSource?: 'im' | 'ui' | 'chat';
   /** IM target that triggered the current/pending turn (for reply-to-origin routing & onlyReplyToImTurns) */

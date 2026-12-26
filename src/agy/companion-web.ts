@@ -414,6 +414,19 @@ export class CompanionWebManager {
     }
   }
 
+  public clearDesktopRelayHeartbeat(now = Date.now()): void {
+    const wasOnline = this.isDesktopRelayOnline(now);
+    this.desktopRelayHeartbeatAt = 0;
+    if (wasOnline) {
+      this.lastBroadcastRelayOnline = false;
+      this.broadcastEncryptedEvent({
+        type: 'status',
+        desktopRelayOnline: false,
+        connectedClients: this.sseClients.size,
+      });
+    }
+  }
+
   public isDesktopRelayOnline(now = Date.now()): boolean {
     return this.desktopRelayHeartbeatAt > 0 && now - this.desktopRelayHeartbeatAt <= COMPANION_RELAY_HEARTBEAT_TTL_MS;
   }
@@ -1030,7 +1043,7 @@ export class CompanionWebManager {
           this.sendEncryptedJson(
             res,
             503,
-            { error: '电脑端 Antigravity 侧边栏未在线，请先在电脑上打开 TavernInAGY 侧边栏。' },
+            { error: '电脑端已开启 /rp 的侧边栏未在线，请先在电脑的 RP 对话窗口发送 /rp（或发一条消息）激活接管后再试。' },
             'send:res',
           );
           return;

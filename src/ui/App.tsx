@@ -443,6 +443,7 @@ interface BootstrapData {
   chatVariables?: Record<string, unknown>;
   statBeforePreview?: Record<string, unknown>;
   panelPreview?: true;
+  rpRelayToken?: string;
   addedResourceOrigins?: string[];
   config: TavernConfig;
   cards: CardSummary[];
@@ -540,6 +541,14 @@ export function AppView() {
   const extSettingsDirtyBeforeReadyRef = useRef<boolean>(false);
   const extSettingsSaveTimerRef = useRef<number | null>(null);
   const companionPendingIdRef = useRef<string | null>(null);
+  const paneIdRef = useRef<string>(
+    typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`,
+  );
+  const rpRelayTokenRef = useRef<string | null>(null);
+  const [relayAuthorized, setRelayAuthorized] = useState<boolean | null>(null);
+  const [relayTokenEpoch, setRelayTokenEpoch] = useState<number>(0);
   const floorStatCacheRef = useRef<Map<string, Map<string, Record<string, unknown>>>>(new Map());
   const scopedVarsRef = useRef<SandboxScopedVariables>({
     chat: {},
@@ -1190,6 +1199,13 @@ export function AppView() {
       }
 
       if ('config' in sc && sc.config) {
+        if (typeof sc.rpRelayToken === 'string' && sc.rpRelayToken.trim()) {
+          const nextToken = sc.rpRelayToken.trim();
+          if (rpRelayTokenRef.current !== nextToken) {
+            rpRelayTokenRef.current = nextToken;
+            setRelayTokenEpoch((n) => n + 1);
+          }
+        }
         // Older story_open_panel results omit display regexes as well as the transcript.
         // A launch notification may be delivered again after the full bootstrap.
         if (sc.panelPreview || (sc.activeDisplayRegexScripts === undefined && sc.storyTurns?.length === 0)) {
@@ -1388,7 +1404,8 @@ export function AppView() {
   // Sidebar Relay loop: refreshes relay heartbeat and receives queued external IM inbound messages
   // whenever Sidecar is offline (in 'auto' or 'relay' inbound mode).
   const imRelayActive = Boolean(
-    data?.config.imBridge?.enabled &&
+    !companionMode &&
+      data?.config.imBridge?.enabled &&
       data.config.imBridge.inboundEnabled &&
       (data.config.imBridge.inboundMode === 'auto' || data.config.imBridge.inboundMode === 'relay') &&
       canMessage,
@@ -1410,11 +1427,22 @@ export function AppView() {
       if (app && !sendingRef.current) {
         try {
           // While a local turn is pending keep our heartbeat without taking off the queue.
-          const res = await callAppTool(app, 'story_app_im_poll_inbox', { takeMessage: !imPendingRef.current });
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', {
+            takeMessage: !imPendingRef.current,
+            paneId: paneIdRef.current,
+            ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
+          });
           const sc = res?.structuredContent as
-            | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
+            | {
+                message?: ImQueuedInboundMessage | null;
+                relayAuthorized?: boolean;
+                imBridgeStatus?: ImBridgeStatusSummary;
+              }
             | undefined;
           if (!cancelled && sc) {
+            if (typeof sc.relayAuthorized === 'boolean') {
+              setRelayAuthorized(sc.relayAuthorized);
+            }
             if (sc.imBridgeStatus) {
               setData((prev) => (prev ? { ...prev, imBridgeStatus: sc.imBridgeStatus } : prev));
             }
@@ -1440,12 +1468,12 @@ export function AppView() {
       }
     };
 
-    timer = window.setTimeout(pollInbox, 1500);
+    timer = window.setTimeout(pollInbox, relayTokenEpoch > 0 ? 150 : 1500);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [imRelayActive]);
+  }, [imRelayActive, relayTokenEpoch]);
 
   // Companion Web relay loop (desktop sidebar only): keeps desktop relay heartbeat alive,
   // refreshes tunnel startup status, and forwards turns submitted from the paired mobile PWA.
@@ -1468,14 +1496,20 @@ export function AppView() {
           const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
             takeMessage: canMessage && !imPendingRef.current,
             heartbeat: canMessage,
+            paneId: paneIdRef.current,
+            ...(rpRelayTokenRef.current ? { rpRelayToken: rpRelayTokenRef.current } : {}),
           });
           const sc = res?.structuredContent as
             | {
                 message?: { id: string; text: string; createdAt: number } | null;
+                relayAuthorized?: boolean;
                 companionWebStatus?: CompanionWebStatusSummary;
               }
             | undefined;
           if (!cancelled && sc) {
+            if (typeof sc.relayAuthorized === 'boolean') {
+              setRelayAuthorized(sc.relayAuthorized);
+            }
             if (sc.companionWebStatus) {
               setData((prev) => (prev ? { ...prev, companionWebStatus: sc.companionWebStatus } : prev));
             }
@@ -1496,12 +1530,12 @@ export function AppView() {
       }
     };
 
-    timer = window.setTimeout(pollCompanion, 800);
+    timer = window.setTimeout(pollCompanion, relayTokenEpoch > 0 ? 150 : 800);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [companionRelayActive]);
+  }, [companionRelayActive, relayTokenEpoch]);
 
   async function callTool(
     name: string, args: Record<string, unknown>, options?: { throwOnError?: boolean },
@@ -1726,6 +1760,8 @@ export function AppView() {
         const stageRes = await callAppTool(app, 'story_app_stage_director_input', {
           text,
           submissionId,
+          paneId: paneIdRef.current,
+          ...(origin?.companionId ? { companionId: origin.companionId } : {}),
           source: origin?.source ?? 'ui',
           ...(origin?.imTarget ? { imTarget: origin.imTarget } : {}),
           injectedPrompts,
@@ -6336,6 +6372,7 @@ export function AppView() {
                   <CompanionWebSettings
                     config={data.config.companionWeb}
                     status={data.companionWebStatus}
+                    relayAuthorized={relayAuthorized}
                     onSave={async (patch) => {
                       const ok = await callTool('story_app_update_companion_web', patch as Record<string, unknown>);
                       if (ok) {
