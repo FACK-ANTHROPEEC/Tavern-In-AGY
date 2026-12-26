@@ -125,6 +125,25 @@ describe('turn and save integrity across the host hooks', () => {
     expect((await tool('story_commit_turn', {turnId:stale, narrative:'切回后仍不能入档'})).isError).toBe(true);
   });
 
+  it('only rewinds the player message shown in the editor and restores the preceding state', async () => {
+    const first = log.appendTurn('hero', { userMessage: '进门', narrative: '进了图书馆。', statData: { books: 0 } });
+    const middle = log.appendTurn('hero', { userMessage: '借书', narrative: '借到一本书。', statData: { books: 1 } });
+    const last = log.appendTurn('hero', { userMessage: '还书', narrative: '书已归还。' });
+    const expected = { cardId: 'hero', chatSlot: 'default', lastTurnId: last.turnId, userMessage: '借书' };
+    const args = { turnId: middle.turnId, inclusive: false, expected };
+    const before = log.readTurns('hero');
+    for (const mismatch of [{cardId: 'other'}, {chatSlot: 'new'}, {lastTurnId: first.turnId}, {userMessage: '旧草稿'}]) {
+      const result = await tool('story_app_rollback_turn', { ...args, expected: { ...expected, ...mismatch } });
+      expect(result.isError).toBe(true);
+      expect(log.readTurns('hero')).toEqual(before);
+    }
+    const updated = await call('story_app_rollback_turn', args);
+    expect(updated.storyTurns.map((turn: { turnId: string }) => turn.turnId)).toEqual([first.turnId]);
+    expect(updated.statData).toMatchObject({ books: 0 });
+    expect((await tool('story_app_rollback_turn', args)).isError).toBe(true);
+    expect(log.readTurns('hero')).toEqual([first]);
+  });
+
   it('restores all persisted RP state on switching back and on rolling back', async () => {
     const original = {location:'藏书室',inventory:['钥匙'],activeGoals:['找书'],customFields:{天气:'晴'},summary:'抵达图书馆'};
     const first = await call('story_commit_turn',{narrative:'第一轮',...original});

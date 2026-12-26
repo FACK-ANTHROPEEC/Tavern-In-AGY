@@ -5029,13 +5029,30 @@ registerAppAction(
     inputSchema: {
       turnId: z.string(),
       inclusive: z.boolean(),
+      expected: z.object({
+        cardId: z.string(),
+        chatSlot: z.string(),
+        lastTurnId: z.string(),
+        userMessage: z.string(),
+      }).optional(),
     },
     _meta: APP_ONLY_META,
   },
-  async ({ turnId, inclusive }) => {
+  async ({ turnId, inclusive, expected }) => {
     const config = storage.getConfig();
     const storyKey = getActiveStoryKey(config);
     const beforeRollback = storyLog.readTurns(storyKey);
+    if (expected) {
+      const target = beforeRollback.find(turn => turn.turnId === turnId);
+      if (config.activeCardId !== expected.cardId ||
+          (config.activeChatSlots?.[expected.cardId] || 'default') !== expected.chatSlot ||
+          !target || target.userMessage !== expected.userMessage ||
+          beforeRollback.at(-1)?.turnId !== expected.lastTurnId ||
+          !storyLog.checkLatestSnapshot(storyKey, expected.lastTurnId) ||
+          getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+        throw new Error('存档已变化或正在生成，请刷新后再修改发言。');
+      }
+    }
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
     const remainingAfterRollback = storyLog.readTurns(storyKey);
     // Story director schedule/goal floors follow the surviving indexes (RUBY floorShift rule).
