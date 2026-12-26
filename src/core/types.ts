@@ -829,6 +829,10 @@ export interface TavernConfig {
   periodicAnalyzer?: PeriodicAnalyzerConfig;
   /** Structured multi-sheet memory database (clean-room shujuku compatible) */
   tableDatabase?: TableDatabaseConfig;
+  /** Release channel used by in-plugin update checks (default 'stable') */
+  updateChannel?: 'stable' | 'beta';
+  /** Whether the plugin checks GitHub Releases for updates in the background (default true) */
+  autoCheckUpdates?: boolean;
   /** Pre-generation QRF plot planner configuration (requires directorMode) */
   plotPlanner?: PlotPlannerConfig;
   /** Native Veridis-Rewrite programmatic vocabulary purification configuration */
@@ -1262,5 +1266,7 @@ export function createDefaultConfig(): TavernConfig {
     authorsNote: '',
     authorsNoteEnabled: false,
     activeChatSlots: {},
+    updateChannel: 'stable',
+    autoCheckUpdates: true,
   };
 }

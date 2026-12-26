@@ -252,7 +252,9 @@ describe('lifecycle install / update / rollback / uninstall', () => {
     expect(r2.version).toBe('1.2.0');
     const receipt = JSON.parse(fs.readFileSync(path.join(p.installed, RECEIPT_NAME), 'utf8'));
     expect(receipt.version).toBe('1.2.0');
-    expect(fs.readFileSync(path.join(p.installed, '.runtime-data-dir'), 'utf8').trim()).toBe(path.resolve(p.data));
+    const pointerDir = fs.readFileSync(path.join(p.installed, '.runtime-data-dir'), 'utf8').trim();
+    const samePointer = fs.realpathSync.native(pointerDir).toLowerCase() === fs.realpathSync.native(p.data).toLowerCase();
+    expect(samePointer).toBe(true);
     expect(fs.existsSync(path.join(p.installed, 'agents', 'legacy.md'))).toBe(false);
     expect(fs.existsSync(path.join(p.installed, 'agents', 'fresh.md'))).toBe(true);
 

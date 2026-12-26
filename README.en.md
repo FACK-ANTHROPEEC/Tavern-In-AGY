@@ -174,11 +174,14 @@ npm run install:plugin
 
 ### Update
 
+- **In-plugin update (recommended)**: Open **Status & Settings → 🔄 About & Updates** in the side pane to check for a newer release. Clicking **Update** downloads, verifies, and installs it in the background; restart Antigravity afterwards. If a story turn or background job is still running, the plugin only downloads and waits — click **Install** once the work finishes. Nothing is ever downloaded or installed without your click.
 - **Agent auto-update**: Re-send the Option 1 prompt in Antigravity to upgrade in place.
 - **Release users**: Download the newer `tavern-in-agy-v*.zip`, extract it, and run `install.ps1` / `install.sh` again.
 - **Source users**: Run `npm run update` (`git pull && npm install && npm run install:plugin`).
 
 Updates replace only program files and clean up stale artifacts while **preserving all cards, saves, and settings**. Restart Antigravity to load the new version.
+
+The in-plugin updater only talks to GitHub (`api.github.com` and the `github.com/{owner}/{repo}` release pages and assets). It carries no tokens and sends no user data; when a system proxy is configured it goes through it and falls back to a direct connection if the proxy is unavailable. You can switch between the **Stable / Beta** channel or turn off automatic checks (manual **Check for updates** still works) on the same page.
 
 ### Uninstall
 

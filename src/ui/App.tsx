@@ -70,6 +70,21 @@ import {
 import { createWorldbookWriteQueue } from './worldbook-write-queue';
 import { stableStringify } from './stable-json';
 import { callAppTool } from './app-rpc';
+import { UpdateAboutCard, UpdateBanner, UpdateProgressNotice } from './UpdatePanel';
+import {
+  blockingActivityItems,
+  describeInstallStatus,
+  describeUpdateStatus,
+  isInstallInProgress,
+  isMajorVersionChange,
+  isUpdateSnapshotStale,
+  resolveUpdateStatus,
+  warningActivityItems,
+  type UpdateActivityItem,
+  type UpdateChannel,
+  type UpdateInstallState,
+  type UpdateSnapshot,
+} from './update-view';
 import { createContextEventSource, createFunctionToolRegistry, ST_EVENT_TYPES } from './st-context';
 import { countStoryFloors, resolveMemoryPluginConfig, splitTurnsByRecentFloors } from '../core/memory-engine';
 import { applyRegexScripts } from '../core/regex-engine';
@@ -474,6 +489,15 @@ interface BootstrapData {
     runtimeVersion: string;
     manifestVersion?: string;
   };
+  updateInfo?: UpdateSnapshot;
+}
+
+interface InstallUpdateResponse {
+  status: 'preparing' | 'busy' | 'version-changed';
+  version?: string;
+  attemptId?: string;
+  items?: UpdateActivityItem[];
+  updateInfo?: UpdateSnapshot;
 }
 
 const UI_VERSION = '0.14.2';
@@ -608,7 +632,7 @@ export function AppView() {
     return work;
   }, []);
   const [memorySubTab, setMemorySubTab] = useState<'window' | 'table_db' | 'plot_planner'>('window');
-  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect'>('overview');
+  const [stateSubTab, setStateSubTab] = useState<'overview' | 'appearance' | 'text' | 'runtime' | 'extensions' | 'connect' | 'about'>('overview');
   const [personaRefresh, setPersonaRefresh] = useState(0);
   const requestPersonas = useCallback(async (change?: UserPersonaChange, revision?: string) => {
     const app = appRef.current;
@@ -1022,6 +1046,96 @@ export function AppView() {
   const [editingSummaryDraft, setEditingSummaryDraft] = useState<string>('');
   const [dismissedVersionWarning, setDismissedVersionWarning] = useState<boolean>(false);
 
+  // ── 插件内更新（banner / 「关于与更新」/ 安装流程）────────────────────────────
+  const [updateChecking, setUpdateChecking] = useState(false);
+  const [updateCheckMessage, setUpdateCheckMessage] = useState('');
+  const [updateInstall, setUpdateInstall] = useState<UpdateInstallState>({ status: 'idle' });
+  const [updateSubmitting, setUpdateSubmitting] = useState(false);
+  const [updateConfirmOpen, setUpdateConfirmOpen] = useState(false);
+  const [updateConfirmItems, setUpdateConfirmItems] = useState<UpdateActivityItem[]>([]);
+  const updateConfirmDialog = useRef<HTMLDialogElement>(null);
+  const updateHydratedRef = useRef(false);
+  const updateOpenCheckRef = useRef(false);
+  const updateAboutCheckRef = useRef(false);
+  const updateChannel: UpdateChannel = data?.config.updateChannel === 'beta' ? 'beta' : 'stable';
+  const updateFlowLocked = updateSubmitting || isInstallInProgress(updateInstall.status);
+  const updateFlowLockedRef = useRef(updateFlowLocked);
+  updateFlowLockedRef.current = updateFlowLocked;
+  useEffect(() => {
+    if (updateConfirmOpen && updateConfirmDialog.current && !updateConfirmDialog.current.open) {
+      updateConfirmDialog.current.showModal();
+    }
+  }, [updateConfirmOpen]);
+
+  // Re-adopt an in-flight / ready update started before the pane was reopened.
+  useEffect(() => {
+    if (companionMode || !data || updateHydratedRef.current) return;
+    updateHydratedRef.current = true;
+    void (async () => {
+      const sc = await syncUpdateStatusOnce();
+      if (sc && sc.status !== 'idle') applyUpdateStatusPayload(sc);
+    })();
+  }, [Boolean(data), companionMode]);
+
+  // Sidebar open: stale-only check when auto checking is enabled.
+  useEffect(() => {
+    if (companionMode || !data || updateOpenCheckRef.current) return;
+    updateOpenCheckRef.current = true;
+    if (data.config.autoCheckUpdates === false) return;
+    if (isUpdateSnapshotStale(data.updateInfo)) void refreshUpdateInfo(false);
+  }, [Boolean(data), companionMode]);
+
+  // Switching to 「关于与更新」: stale-only check once per visit.
+  useEffect(() => {
+    if (companionMode || tab !== 'state' || stateSubTab !== 'about') {
+      if (tab !== 'state' || stateSubTab !== 'about') updateAboutCheckRef.current = false;
+      return;
+    }
+    if (updateAboutCheckRef.current || !data) return;
+    updateAboutCheckRef.current = true;
+    if (data.config.autoCheckUpdates === false) return;
+    if (isUpdateSnapshotStale(data.updateInfo)) void refreshUpdateInfo(false);
+  }, [tab, stateSubTab, Boolean(data), companionMode]);
+
+  // Progress poll every 1.5 s (skipped while a start/install RPC is still in flight);
+  // while `ready`, refresh activity immediately and every 5 s.
+  useEffect(() => {
+    if (companionMode || updateSubmitting) return;
+    const status = updateInstall.status;
+    if (isInstallInProgress(status)) {
+      let cancelled = false;
+      const poll = async () => {
+        if (cancelled) return;
+        const sc = await syncUpdateStatusOnce();
+        if (!cancelled && sc) applyUpdateStatusPayload(sc);
+      };
+      const timer = window.setInterval(() => {
+        void poll();
+      }, 1500);
+      void poll();
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+    if (status === 'ready') {
+      let cancelled = false;
+      const refreshActivity = async () => {
+        if (cancelled) return;
+        await refreshUpdateActivity();
+      };
+      const timer = window.setInterval(() => {
+        void refreshActivity();
+      }, 5000);
+      void refreshActivity();
+      return () => {
+        cancelled = true;
+        window.clearInterval(timer);
+      };
+    }
+    return;
+  }, [updateInstall.status, updateSubmitting, companionMode]);
+
   useEffect(() => {
     if (companionMode) {
       const client = new CompanionAppClient();
@@ -1198,6 +1312,7 @@ export function AppView() {
         }
         setData((prev) => ({
           ...sc,
+          updateInfo: sc.updateInfo ?? prev?.updateInfo,
           activeDisplayRegexScripts: sc.activeDisplayRegexScripts ?? prev?.activeDisplayRegexScripts,
           cards: sc.cards.map((c) => {
             const old = prev?.cards.find((x) => x.id === c.id);
@@ -1328,7 +1443,7 @@ export function AppView() {
             const latestTurn = turns[turns.length - 1];
             const latestId = latestTurn?.turnId ?? null;
             if (latestId && latestId !== pendingBaseLastTurnIdRef.current) {
-              setData(sc);
+              setData((prev) => ({ ...sc, updateInfo: sc.updateInfo ?? prev?.updateInfo }));
               setPendingSend(null);
               setStatusMsg(`已自动同步第 #${latestTurn.index} 楼正文`);
               return;
@@ -1378,8 +1493,10 @@ export function AppView() {
       const app = appRef.current;
       if (app && !sendingRef.current) {
         try {
-          // While a local turn is pending keep our heartbeat without taking off the queue.
-          const res = await callAppTool(app, 'story_app_im_poll_inbox', { takeMessage: !imPendingRef.current });
+          // While a local turn is pending or an update is running, keep heartbeat without taking off the queue.
+          const res = await callAppTool(app, 'story_app_im_poll_inbox', {
+            takeMessage: !imPendingRef.current && !updateFlowLockedRef.current,
+          });
           const sc = res?.structuredContent as
             | { message?: ImQueuedInboundMessage | null; imBridgeStatus?: ImBridgeStatusSummary }
             | undefined;
@@ -1435,7 +1552,7 @@ export function AppView() {
       if (app && !sendingRef.current) {
         try {
           const res = await callAppTool(app, 'story_app_companion_poll_inbox', {
-            takeMessage: canMessage && !imPendingRef.current,
+            takeMessage: canMessage && !imPendingRef.current && !updateFlowLockedRef.current,
             heartbeat: canMessage,
           });
           const sc = res?.structuredContent as
@@ -1514,7 +1631,7 @@ export function AppView() {
         if (name === 'story_app_bootstrap' || name === 'story_app_replace_worldbook' || name === 'story_app_save_worldinfo' || name.includes('lorebook') || name.startsWith('story_app_import_') || name.startsWith('story_app_delete_')) {
           worldbookCacheRef.current.clear();
         }
-        setData(sc);
+        setData((prev) => ({ ...sc, updateInfo: sc.updateInfo ?? prev?.updateInfo }));
         if (name === 'story_app_bootstrap') {
           setCardAvatarRefresh((rev) => rev + 1);
           setStatusMsg((prev) => (prev === '正在连接 TavernInAGY 本地引擎...' ? '正文与 MVU 状态已同步' : prev));
@@ -1537,6 +1654,268 @@ export function AppView() {
       if (options?.throwOnError) throw err;
       setStatusMsg(`操作失败: ${String(err)}`);
       return undefined;
+    }
+  }
+
+  function appToolErrorText(res: unknown): string {
+    const content = (res as { content?: Array<{ text?: unknown }> } | null)?.content ?? [];
+    const text = content
+      .map((item) => (item && typeof item.text === 'string' ? item.text : ''))
+      .filter(Boolean)
+      .join(' ');
+    return text || '未知工具错误';
+  }
+
+  async function refreshUpdateInfo(force: boolean): Promise<UpdateSnapshot | undefined> {
+    const app = appRef.current;
+    if (!app) return undefined;
+    setUpdateChecking(true);
+    try {
+      const res = await callAppTool(app, 'story_app_check_update', force ? { force: true } : {});
+      if (res?.isError) {
+        setUpdateCheckMessage(`检查失败：${appToolErrorText(res)}`);
+        return undefined;
+      }
+      const sc = res?.structuredContent as UpdateSnapshot | undefined;
+      if (!sc || typeof sc.status !== 'string') return undefined;
+      setData((prev) => (prev ? { ...prev, updateInfo: sc } : prev));
+      setUpdateCheckMessage(
+        describeUpdateStatus(resolveUpdateStatus(sc), {
+          version: sc.version,
+          currentVersion: sc.currentVersion || UI_VERSION,
+        }),
+      );
+      return sc;
+    } catch (err) {
+      setUpdateCheckMessage(`检查失败：${String(err)}`);
+      return undefined;
+    } finally {
+      setUpdateChecking(false);
+    }
+  }
+
+  /** One-shot status read; `null` when the backend answer is unreadable (fail-open). */
+  async function syncUpdateStatusOnce(): Promise<UpdateInstallState | null> {
+    const app = appRef.current;
+    if (!app) return null;
+    try {
+      const res = await callAppTool(app, 'story_app_update_status', {});
+      if (res?.isError) return null;
+      const sc = res?.structuredContent as UpdateInstallState | undefined;
+      return sc && typeof sc.status === 'string' ? sc : null;
+    } catch {
+      // fail-open: update status is optional metadata
+      return null;
+    }
+  }
+
+  function applyUpdateStatusPayload(sc: UpdateInstallState) {
+    if (sc.status === 'idle') {
+      setUpdateInstall({ status: 'idle' });
+      return;
+    }
+    setUpdateInstall({
+      status: sc.status,
+      version: sc.version,
+      attemptId: sc.attemptId,
+      error: sc.error,
+      busyItems: sc.busyItems,
+      at: sc.at,
+    });
+    if (sc.status === 'completed') {
+      setStatusMsg('更新完成，请重启 Antigravity 以启用新版本');
+    } else if (sc.status === 'failed' || sc.status === 'rolled-back') {
+      setStatusMsg(describeInstallStatus(sc.status, { version: sc.version, error: sc.error }));
+    }
+  }
+
+  async function refreshUpdateActivity() {
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool(app, 'story_app_check_activity', {});
+      if (res?.isError) return;
+      const sc = res?.structuredContent as { items?: UpdateActivityItem[] } | undefined;
+      if (sc && Array.isArray(sc.items)) {
+        setUpdateInstall((prev) =>
+          prev.status === 'ready' ? { ...prev, busyItems: sc.items } : prev,
+        );
+      }
+    } catch {
+      // transient activity probe errors are ignored
+    }
+  }
+
+  async function startUpdateConfirm() {
+    const info = data?.updateInfo;
+    if (!info || info.status !== 'available' || !info.canInstall || !info.version) {
+      void refreshUpdateInfo(true);
+      return;
+    }
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再更新');
+      return;
+    }
+    if (updateFlowLocked) return;
+    setUpdateConfirmItems([]);
+    const app = appRef.current;
+    if (app) {
+      try {
+        const res = await callAppTool(app, 'story_app_check_activity', {});
+        if (!res?.isError) {
+          const sc = res?.structuredContent as { items?: UpdateActivityItem[] } | undefined;
+          if (sc && Array.isArray(sc.items)) setUpdateConfirmItems(sc.items);
+        }
+      } catch {
+        // activity pre-check is advisory; the backend re-checks on install
+      }
+    }
+    setUpdateConfirmOpen(true);
+  }
+
+  async function submitUpdateInstall(
+    version: string,
+    intent: 'update' | 'install',
+    readyFallback?: { busyItems?: UpdateActivityItem[] },
+  ) {
+    const app = appRef.current;
+    if (!app || updateSubmitting) return;
+    setUpdateSubmitting(true);
+    try {
+      const res = await callAppTool(app, 'story_app_install_update', { version, intent });
+      if (res?.isError) {
+        setUpdateInstall({ status: 'failed', version, error: appToolErrorText(res) });
+        return;
+      }
+      const sc = res?.structuredContent as InstallUpdateResponse | undefined;
+      if (!sc || typeof sc.status !== 'string') {
+        setUpdateInstall(
+          intent === 'install'
+            ? { status: 'ready', version, busyItems: readyFallback?.busyItems }
+            : { status: 'idle' },
+        );
+        return;
+      }
+      if (sc.status === 'version-changed') {
+        setUpdateInstall({ status: 'idle' });
+        if (sc.updateInfo) {
+          setData((prev) => (prev ? { ...prev, updateInfo: sc.updateInfo } : prev));
+          setUpdateCheckMessage(
+            describeUpdateStatus(resolveUpdateStatus(sc.updateInfo), {
+              version: sc.updateInfo.version,
+              currentVersion: sc.updateInfo.currentVersion || UI_VERSION,
+            }),
+          );
+        } else {
+          void refreshUpdateInfo(true);
+        }
+        setStatusMsg('更新版本已变化，请重新确认更新');
+        return;
+      }
+      if (sc.status === 'busy') {
+        const liveStatus = await syncUpdateStatusOnce();
+        const warnLabels = warningActivityItems(sc.items ?? []).map((item) => item.label);
+        const busyHint = warnLabels.length > 0 ? `已有更新进程在运行：${warnLabels.join('；')}` : '';
+        if (intent === 'update') {
+          if (liveStatus && liveStatus.status !== 'idle') {
+            applyUpdateStatusPayload(liveStatus);
+            if (isInstallInProgress(liveStatus.status) || liveStatus.status === 'ready') {
+              setStatusMsg(busyHint || '已有更新进程在运行，已同步当前进度');
+            }
+            return;
+          }
+          setUpdateInstall({ status: 'preparing', version: sc.version || version });
+          setStatusMsg(busyHint || '已有更新进程在运行，正在同步进度…');
+          return;
+        }
+        if (
+          liveStatus &&
+          (isInstallInProgress(liveStatus.status) ||
+            liveStatus.status === 'completed' ||
+            liveStatus.status === 'failed' ||
+            liveStatus.status === 'rolled-back')
+        ) {
+          applyUpdateStatusPayload(liveStatus);
+          if (isInstallInProgress(liveStatus.status)) {
+            setStatusMsg(busyHint || '已有更新进程在运行，已同步当前进度');
+          }
+          return;
+        }
+        setUpdateInstall({
+          status: 'ready',
+          version: sc.version || version,
+          busyItems: sc.items,
+        });
+        setStatusMsg(
+          blockingActivityItems(sc.items ?? []).length > 0
+            ? '仍有进行中的任务，暂未安装'
+            : '已有更新进程在运行，暂未安装',
+        );
+        return;
+      }
+      setUpdateInstall({
+        status: 'preparing',
+        version: sc.version || version,
+        attemptId: sc.attemptId,
+      });
+      const warnLabels = warningActivityItems(sc.items ?? []).map((item) => item.label);
+      if (warnLabels.length > 0) {
+        setStatusMsg(`已开始更新（提示：${warnLabels.join('；')}）`);
+      }
+    } catch (err) {
+      setUpdateInstall({ status: 'failed', version, error: String(err) });
+    } finally {
+      setUpdateSubmitting(false);
+    }
+  }
+
+  async function confirmStartUpdate() {
+    const info = data?.updateInfo;
+    if (!info?.version) return;
+    const version = info.version;
+    updateConfirmDialog.current?.close();
+    setUpdateConfirmOpen(false);
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再更新');
+      return;
+    }
+    await submitUpdateInstall(version, 'update');
+  }
+
+  async function installDownloadedUpdate() {
+    const installState = updateInstall;
+    if (installState.status !== 'ready') return;
+    if (pendingSend) {
+      setStatusMsg('侧栏有消息正在发送，请等本轮完成后再安装');
+      return;
+    }
+    if (blockingActivityItems(installState.busyItems ?? []).length > 0) {
+      setStatusMsg('仍有进行中的任务，请等任务结束后再安装');
+      return;
+    }
+    const version = installState.version || data?.updateInfo?.version || '';
+    if (!version) return;
+    await submitUpdateInstall(version, 'install', { busyItems: installState.busyItems });
+  }
+
+  async function dismissUpdateVersion() {
+    const version = data?.updateInfo?.version;
+    if (!version) return;
+    const app = appRef.current;
+    if (!app) return;
+    try {
+      const res = await callAppTool(app, 'story_app_dismiss_update', { version });
+      if (res?.isError) {
+        setStatusMsg(`忽略此版本失败：${appToolErrorText(res)}`);
+        return;
+      }
+      const sc = res?.structuredContent as UpdateSnapshot | undefined;
+      if (sc && typeof sc.status === 'string') {
+        setData((prev) => (prev ? { ...prev, updateInfo: sc } : prev));
+        setUpdateCheckMessage('');
+      }
+    } catch (err) {
+      setStatusMsg(`忽略此版本失败：${String(err)}`);
     }
   }
 
@@ -1626,6 +2005,18 @@ export function AppView() {
     origin?: { source?: 'ui' | 'im'; imTarget?: ImTargetRef; companionId?: string },
   ) {
     const text = rawText.trim();
+    if (updateFlowLocked) {
+      const msg = '插件更新进行中，请等更新完成后或重启后再发送消息';
+      setStatusMsg(msg);
+      if (origin?.companionId && appRef.current) {
+        void callAppTool(appRef.current, 'story_app_companion_report_result', {
+          id: origin.companionId,
+          ok: false,
+          error: msg,
+        }).catch(() => undefined);
+      }
+      return;
+    }
     if (!text || sendingRef.current || pendingSend) return;
     const app = appRef.current;
     if (!app || !canMessage) {
@@ -3811,6 +4202,16 @@ export function AppView() {
       ? scopedVarsRef.current
       : (data.scopedVariables ?? scopedVarsRef.current);
 
+  const updateStatusText = updateChecking
+    ? '正在检查更新…'
+    : updateCheckMessage ||
+      describeUpdateStatus(resolveUpdateStatus(data.updateInfo), {
+        version: data.updateInfo?.version,
+        currentVersion: data.updateInfo?.currentVersion || UI_VERSION,
+      });
+  const updateConfirmBlocking = blockingActivityItems(updateConfirmItems);
+  const updateConfirmWarnings = warningActivityItems(updateConfirmItems);
+
   return (
     <div className={`app-shell${companionMode ? ' is-companion-web' : ''}`} style={shellStyle}>
       {helperNotice && (
@@ -3869,6 +4270,57 @@ export function AppView() {
               }}
             >
               {enhancedConfirmBusy ? '正在切换...' : '我已知晓'}
+            </button>
+          </div>
+        </dialog>
+      )}
+      {updateConfirmOpen && (
+        <dialog
+          ref={updateConfirmDialog}
+          aria-label="确认更新插件"
+          className="card-box helper-notice"
+          onCancel={() => setUpdateConfirmOpen(false)}
+          onClose={() => setUpdateConfirmOpen(false)}
+        >
+          <strong style={{ display: 'block', marginBottom: 8 }}>确认更新插件</strong>
+          <p style={{ margin: '0 0 10px', lineHeight: 1.6 }}>
+            将下载 v{data?.updateInfo?.version}；没有进行中的任务时直接安装，完成后需重启 Antigravity。
+          </p>
+          {isMajorVersionChange(
+            data?.updateInfo?.currentVersion || UI_VERSION,
+            data?.updateInfo?.version,
+          ) && (
+            <p className="muted" style={{ margin: '0 0 10px' }}>
+              本次更新跨越大版本号，请先确认更新说明与兼容性。
+            </p>
+          )}
+          {updateConfirmBlocking.map((item) => (
+            <div key={item.id} className="muted">
+              进行中的任务：{item.label}（本次将只下载，不安装）
+            </div>
+          ))}
+          {updateConfirmWarnings.map((item) => (
+            <div key={item.id} className="muted">
+              提示：{item.label}
+            </div>
+          ))}
+          <div className="row" style={{ justifyContent: 'flex-end', gap: 8, marginTop: 10 }}>
+            <button
+              className="btn"
+              onClick={() => {
+                updateConfirmDialog.current?.close();
+                setUpdateConfirmOpen(false);
+              }}
+            >
+              取消
+            </button>
+            <button
+              className="btn btn-primary"
+              onClick={() => {
+                void confirmStartUpdate();
+              }}
+            >
+              开始下载
             </button>
           </div>
         </dialog>
@@ -4020,6 +4472,40 @@ export function AppView() {
           </aside>
         );
       })()}
+
+      {updateInstall.status === 'idle' && (
+        <UpdateBanner
+          updateInfo={data.updateInfo}
+          companionMode={companionMode}
+          updateDisabled={Boolean(pendingSend) || updateFlowLocked}
+          checking={updateChecking}
+          onLoadNotes={() => {
+            void refreshUpdateInfo(true);
+          }}
+          onUpdate={() => {
+            void startUpdateConfirm();
+          }}
+          onDismiss={() => {
+            void dismissUpdateVersion();
+          }}
+        />
+      )}
+
+      <UpdateProgressNotice
+        install={updateInstall}
+        updateInfo={data.updateInfo}
+        pendingSend={Boolean(pendingSend) || updateSubmitting}
+        companionMode={companionMode}
+        onInstallReady={() => {
+          void installDownloadedUpdate();
+        }}
+        onRefreshActivity={() => {
+          void refreshUpdateActivity();
+        }}
+        onUpdate={() => {
+          void startUpdateConfirm();
+        }}
+      />
 
       {newOrigins.length > 0 && (
         <aside className="resource-notice" role="status">
@@ -4601,7 +5087,7 @@ export function AppView() {
                       : '请从已有对话打开酒馆侧栏以发送消息'
                 }
                 value={composerText}
-                disabled={!canMessage}
+                disabled={!canMessage || updateFlowLocked}
                 onChange={(e) => {
                   composerTextRef.current = e.target.value;
                   setComposerText(e.target.value);
@@ -4617,7 +5103,7 @@ export function AppView() {
               <button
                 id="send_but"
                 className="btn btn-primary composer-send"
-                disabled={!canMessage || Boolean(pendingSend)}
+                disabled={!canMessage || Boolean(pendingSend) || updateFlowLocked}
                 style={{ opacity: composerText.trim() ? 1 : 0.65 }}
                 onClick={() => {
                   setMobileToolsOpen(false);
@@ -5421,6 +5907,10 @@ export function AppView() {
                     setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发后台分析');
                     return;
                   }
+                  if (updateFlowLocked) {
+                    setStatusMsg('插件更新进行中，请等更新完成后再手动触发后台分析');
+                    return;
+                  }
                   const app = appRef.current;
                   if (!app) return;
                   const res = await callAppTool(
@@ -5581,6 +6071,11 @@ export function AppView() {
                 </div>
 
                 {memorySubTab !== 'window' ? (
+                  <div
+                    style={
+                      updateFlowLocked ? { pointerEvents: 'none', opacity: 0.55 } : undefined
+                    }
+                  >
                   <TableDatabaseSettings
                     mode={memorySubTab}
                     status={data.tableDbStatus}
@@ -5588,6 +6083,10 @@ export function AppView() {
                     onRunFill={async (targetSheetKeys) => {
                       if (pendingSend) {
                         setStatusMsg('当前正在落笔生成正文，请等本轮完成后再手动触发填表');
+                        return;
+                      }
+                      if (updateFlowLocked) {
+                        setStatusMsg('插件更新进行中，请等更新完成后再手动触发填表');
                         return;
                       }
                       const app = appRef.current;
@@ -5674,6 +6173,7 @@ export function AppView() {
                     afterOverview={memorySubTab === 'table_db' ? analyzerSettingsNode : undefined}
                     executorSection={memorySubTab === 'table_db' ? executorSettingsNode : undefined}
                   />
+                  </div>
                 ) : (
               <>
                 <div className="card-box">
@@ -5986,6 +6486,14 @@ export function AppView() {
                   >
                     🔌 外部连接{data.config.imBridge?.enabled ? ' ●' : ''}
                   </button>
+                  {!companionMode && (
+                    <button
+                      className={`btn btn-xs ${stateSubTab === 'about' ? 'btn-primary' : ''}`}
+                      onClick={() => setStateSubTab('about')}
+                    >
+                      🔄 关于与更新
+                    </button>
+                  )}
                 </div>
               </div>
 
@@ -6362,6 +6870,47 @@ export function AppView() {
                 </div>
               )}
                 </>
+              )}
+
+              {stateSubTab === 'about' && (
+                <UpdateAboutCard
+                  uiVersion={UI_VERSION}
+                  versionInfo={data.versionInfo}
+                  updateInfo={data.updateInfo}
+                  channel={updateChannel}
+                  autoCheckUpdates={data.config.autoCheckUpdates !== false}
+                  checking={updateChecking}
+                  statusText={updateStatusText}
+                  install={updateInstall}
+                  pendingSend={Boolean(pendingSend) || updateSubmitting}
+                  companionMode={companionMode}
+                  onChannelChange={(nextChannel) => {
+                    void (async () => {
+                      const ok = await callTool('story_app_update_config', {
+                        updateChannel: nextChannel,
+                      });
+                      if (ok !== undefined) void refreshUpdateInfo(false);
+                    })();
+                  }}
+                  onAutoCheckChange={(enabled) => {
+                    void callTool('story_app_update_config', { autoCheckUpdates: enabled });
+                  }}
+                  onCheckNow={() => {
+                    void refreshUpdateInfo(true);
+                  }}
+                  onUpdate={() => {
+                    void startUpdateConfirm();
+                  }}
+                  onInstallReady={() => {
+                    void installDownloadedUpdate();
+                  }}
+                  onDismiss={() => {
+                    void dismissUpdateVersion();
+                  }}
+                  onRefreshActivity={() => {
+                    void refreshUpdateActivity();
+                  }}
+                />
               )}
 
               {stateSubTab === 'appearance' && (
