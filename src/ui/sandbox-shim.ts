@@ -2264,6 +2264,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     let lastResult = '';
     const forwarded = [];
     let hasSendCommand = false;
+    let triggerText;
     for (let i = 0; i < segments.length; i++){
       const seg = segments[i];
       const part = seg.text.replace(/\\{\\{pipe\\}\\}/gi, lastResult);
@@ -2484,6 +2485,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           } catch {}
         }
         if (!staged.trim()) {
+          if (${Boolean(opts.helperRuntime)}) {
+            window.alert('剧场没有收到行动文本，请输入内容或重新选择选项。');
+            return undefined;
+          }
           console.warn('[TavernSlash] /trigger 需要先用 createChatMessages 或 /setinput 提供输入文本。');
           continue;
         }
@@ -2493,6 +2498,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         for (let f = forwarded.length - 1; f >= 0; f--){
           if (/^\\/setinput\\b/i.test(forwarded[f])) forwarded.splice(f, 1);
         }
+        // Keep literal pipeline delimiters in user input intact across postMessage.
+        if (${Boolean(opts.helperRuntime)}) triggerText = staged;
         forwarded.push('/send ' + staged);
         clearVirtualComposerInput();
         hasSendCommand = true;
@@ -2505,7 +2512,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     }
     if (forwarded.length > 0) {
       try {
-        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || ') }, '*');
+        window.parent.postMessage({ widgetId: WID, type: 'tavern:slash', cmd: forwarded.join(' || '), ...(triggerText ? { triggerText } : {}) }, '*');
       } catch(e){}
     }
     return lastResult;
