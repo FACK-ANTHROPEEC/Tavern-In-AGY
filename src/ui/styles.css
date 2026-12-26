@@ -105,12 +105,20 @@ body {
 .st-opening-body {
   display: flex;
   flex-direction: column;
+  width: 100%;
   min-width: 0;
+  margin: 0;
+  padding: 0;
 }
 
 .st-compat-opening-shell {
   width: 100%;
   min-width: 0;
+  margin-top: 0;
+  margin-bottom: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
 }
 
 .st-compat-opening-shell:not(:has(.mes_text > :not([data-tavern-probe-img="1"]))) {

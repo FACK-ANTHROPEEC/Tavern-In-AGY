@@ -10,7 +10,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { fromTavernRegex } from '../src/core/tavern-helper-compat.js';
-import { TavernStorage } from '../src/core/storage.js';
+import { StoryLogStore, resolveStoryKey } from '../src/core/story-log.js';
 
 function findLocalChromeBinary(): string | null {
   const candidates: string[] = [];
@@ -45,7 +45,6 @@ function findLocalChromeBinary(): string | null {
 }
 
 describe('Plot Manager & Helper Host MCP backend integration', () => {
-  const appUri = 'ui://story-studio/app.html';
   let client: Client;
   let serverModule: typeof import('../src/agy/mcp-server.js');
   let dataDir: string;
@@ -80,12 +79,6 @@ describe('Plot Manager & Helper Host MCP backend integration', () => {
 
   async function callRaw(name: string, args: Record<string, unknown> = {}) {
     return client.callTool({ name, arguments: args });
-  }
-
-  async function readResourceDomains(): Promise<string[]> {
-    const listed = await client.listResources();
-    const res = listed.resources.find((r) => r.uri === appUri) as Record<string, any> | undefined;
-    return (res?._meta?.ui?.csp?.resourceDomains as string[]) ?? [];
   }
 
   it('includes GitHub release-assets origin in TRUSTED_CONNECT_DOMAINS and normalizes string trim_strings in fromTavernRegex', () => {
@@ -324,213 +317,153 @@ describe('Plot Manager & Helper Host MCP backend integration', () => {
         })
       ).isError,
     ).toBe(true);
-  });
 
-  it('handles story_app_get_script_trees & story_app_replace_script_trees across global/preset/character with stable IDs, folder flattening, and uploadId', async () => {
-    // Seed global, preset, and character scripts including colliding un-ID'd scripts so ID ordering is verified
-    const diskStorage = new TavernStorage(dataDir);
-    diskStorage.saveGlobalHelperScripts([
-      { name: 'Global NoId', content: 'console.log("global-0");', enabled: true },
-    ]);
-
-    await call('story_app_import_preset', {
-      filename: 'PresetScripts.json',
-      setActive: true,
-      jsonText: JSON.stringify({
-        prompts: [{ identifier: 'main', name: 'Main', role: 'system', content: 'sys' }],
-        extensions: {
-          tavern_helper: {
-            scripts: [
-              { id: 'script-0', name: 'Preset Explicit Zero', content: 'console.log("preset-0");', enabled: true },
-              { name: 'Preset NoId', content: 'console.log("preset-1");', enabled: true },
-            ],
-          },
-        },
-      }),
-    });
-
-    await call('story_app_import_card', {
-      filename: 'CardScripts.json',
-      jsonText: JSON.stringify({
-        spec: 'chara_card_v2',
-        data: {
-          name: '测试角色',
-          first_mes: 'hello',
-          extensions: {
-            tavern_helper: {
-              scripts: [
-                { id: 'pm-id-1', name: '剧情管理器', content: '// v2.8\nconsole.log("pm");', enabled: true },
-                { name: 'Card NoId', content: 'console.log("card-1");', enabled: true },
-              ],
-            },
-          },
-        },
-      }),
-    });
-
-    // Compare IDs from story_app_get_script_trees against story_app_get_card_frontend (exact withHelperScriptIds order)
-    const frontend = await call('story_app_get_card_frontend', {});
-    const globalTrees = await call('story_app_get_script_trees', { type: 'global' });
-    const presetTrees = await call('story_app_get_script_trees', { type: 'preset' });
-    const charTrees = await call('story_app_get_script_trees', { type: 'character' });
-
-    const treeIds = [
-      ...globalTrees.trees.map((t: any) => t.id),
-      ...presetTrees.trees.map((t: any) => t.id),
-      ...charTrees.trees.map((t: any) => t.id),
-    ];
-    const frontendIds = frontend.helperScripts.map((s: any) => s.id);
-    expect(treeIds).toEqual(frontendIds);
-    expect(charTrees.trees[0]).toMatchObject({
-      type: 'script',
-      id: 'pm-id-1',
-      name: '剧情管理器',
-      enabled: true,
-    });
-
-    // Idempotent replace with unchanged trees returns changed: false
-    const unchanged = await call('story_app_replace_script_trees', {
-      type: 'character',
-      trees: charTrees.trees,
-      receiptOnly: true,
-    });
-    expect(unchanged.ok).toBe(true);
-    expect(unchanged.changed).toBe(false);
-    expect(unchanged).not.toHaveProperty('trees');
-
-    // Folder flattening across nested scripts/children + disabled parent propagation + button normalization + uploadId
-    const nextCharTrees = [
-      {
-        type: 'folder',
-        name: 'Core Folder',
-        enabled: true,
-        scripts: [
-          {
-            type: 'script',
-            id: 'pm-id-1',
-            name: '剧情管理器',
-            content: '// v2.9\nfetch("https://cdn-script-tree-test.example/meta.json");',
-            info: 'updated info',
-            enabled: true,
-            button: {
-              enabled: true,
-              buttons: [
-                { name: '打开面板', visible: true },
-                { name: '', visible: true },
-              ],
-            },
-            data: { version: '2.9' },
-          },
-        ],
-      },
-      {
-        type: 'folder',
-        name: 'Disabled Folder',
-        enabled: false,
-        children: [
-          {
-            type: 'script',
-            id: 'child-disabled-1',
-            name: 'Nested Child',
-            content: 'console.log("disabled via folder");',
-            enabled: true,
-          },
-        ],
-      },
-    ];
-    const serializedTrees = JSON.stringify(nextCharTrees);
-    const half = Math.floor(serializedTrees.length / 2);
-    await call('story_app_upload_chunk', {
-      uploadId: 'st-up-1',
-      chunkIndex: 0,
-      totalChunks: 2,
-      data: serializedTrees.slice(0, half),
-    });
-    await call('story_app_upload_chunk', {
-      uploadId: 'st-up-1',
-      chunkIndex: 1,
-      totalChunks: 2,
-      data: serializedTrees.slice(half),
-    });
-
-    const replacedChar = await call('story_app_replace_script_trees', {
-      type: 'character',
-      uploadId: 'st-up-1',
-    });
-    expect(replacedChar.ok).toBe(true);
-    expect(replacedChar.changed).toBe(true);
-    expect(replacedChar.count).toBe(2);
-    expect(replacedChar.trees).toHaveLength(2);
-    expect(replacedChar.trees[0]).toMatchObject({
-      type: 'script',
-      id: 'pm-id-1',
-      name: '剧情管理器',
-      info: 'updated info',
-      enabled: true,
-      button: { enabled: true, buttons: [{ name: '打开面板', visible: true }] },
-      data: { version: '2.9' },
-    });
-    expect(replacedChar.trees[1]).toMatchObject({
-      type: 'script',
-      id: 'child-disabled-1',
-      name: 'Nested Child',
-      enabled: false,
-    });
-    expect(await readResourceDomains()).toContain('https://cdn-script-tree-test.example');
-
-    // Global & preset replace also work cleanly
-    const replacedGlobal = await call('story_app_replace_script_trees', {
-      type: 'global',
-      trees: [
-        {
-          type: 'folder',
-          name: 'GFolder',
-          enabled: true,
-          scripts: [{ type: 'script', id: 'g-flat-1', name: 'GFlat', content: 'console.log("gf")', enabled: true }],
-        },
-      ],
-    });
-    expect(replacedGlobal.changed).toBe(true);
-    expect((await call('story_app_get_script_trees', { type: 'global' })).trees).toMatchObject([
-      { type: 'script', id: 'g-flat-1', name: 'GFlat', enabled: true },
-    ]);
-
-    const replacedPreset = await call('story_app_replace_script_trees', {
-      type: 'preset',
-      trees: [{ type: 'script', id: 'p-new-1', name: 'PNew', content: 'console.log("pn")', enabled: true }],
-    });
-    expect(replacedPreset.changed).toBe(true);
-    expect((await call('story_app_get_script_trees', { type: 'preset' })).trees).toMatchObject([
-      { type: 'script', id: 'p-new-1', name: 'PNew', enabled: true },
-    ]);
+    // Withdrawn script_trees MCP actions must NOT be accepted
+    expect((await callRaw('story_app_get_script_trees', { type: 'character' })).isError).toBe(true);
+    expect((await callRaw('story_app_replace_script_trees', { type: 'character', trees: [] })).isError).toBe(true);
   });
 });
 
 describe('Helper host DOM mount & Plot Manager flows: real headless Chrome strict-CSP E2E', () => {
   const chromeBin = findLocalChromeBinary();
   const itWithChrome = chromeBin ? it : it.skip;
+  const repoRoot = fileURLToPath(new URL('..', import.meta.url));
+  const strictCsp = [
+    "default-src 'none'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline'",
+    "connect-src 'self'",
+    "img-src 'self' data: blob:",
+    "font-src 'self' data: blob:",
+  ].join('; ');
+
+  function getEsbuildWithRawPlugin() {
+    const require = createRequire(path.join(repoRoot, 'package.json'));
+    const esbuild = require('esbuild') as typeof import('esbuild');
+    const rawPlugin: import('esbuild').Plugin = {
+      name: 'vite-raw',
+      setup(build) {
+        build.onResolve({ filter: /\?raw$/ }, (args) => {
+          const clean = args.path.replace(/\?raw$/, '');
+          const resolved = require.resolve(clean, { paths: [args.resolveDir, repoRoot] });
+          return { path: resolved, namespace: 'vite-raw' };
+        });
+        build.onLoad({ filter: /.*/, namespace: 'vite-raw' }, (args) => ({
+          contents: fs.readFileSync(args.path, 'utf8'),
+          loader: 'text',
+        }));
+      },
+    };
+    return { esbuild, rawPlugin };
+  }
+
+  async function runHeadlessChromePage(opts: {
+    outerHtml: string;
+    timeoutMs: number;
+    tmpPrefix: string;
+    handleRoute?: (req: http.IncomingMessage, res: http.ServerResponse) => boolean;
+  }): Promise<{ parsed: Record<string, any>; expectedOrigin: string }> {
+    let settled = false;
+    let resolveReport!: (body: string) => void;
+    const reportPromise = new Promise<string>((r) => {
+      resolveReport = r;
+    });
+
+    const httpServer = http.createServer((req, res) => {
+      if (opts.handleRoute?.(req, res)) return;
+      if (req.url === '/report' && req.method === 'POST') {
+        let body = '';
+        req.on('data', (chunk) => {
+          body += String(chunk);
+        });
+        req.on('end', () => {
+          res.writeHead(200, { 'Content-Type': 'text/plain' });
+          res.end('ok');
+          settled = true;
+          resolveReport(body);
+        });
+        return;
+      }
+      res.writeHead(200, {
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Security-Policy': strictCsp,
+      });
+      res.end(opts.outerHtml);
+    });
+
+    await new Promise<void>((r) => httpServer.listen(0, '127.0.0.1', () => r()));
+    const addr = httpServer.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const expectedOrigin = `http://127.0.0.1:${port}`;
+    const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), opts.tmpPrefix));
+
+    const child = spawn(
+      chromeBin!,
+      [
+        '--headless=new',
+        '--disable-gpu',
+        '--disable-extensions',
+        '--no-sandbox',
+        `--user-data-dir=${userDataDir}`,
+        `${expectedOrigin}/`,
+      ],
+      { stdio: 'ignore' },
+    );
+
+    let rejectChild!: (err: Error) => void;
+    const childFailurePromise = new Promise<never>((_, reject) => {
+      rejectChild = reject;
+    });
+    child.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        rejectChild(err instanceof Error ? err : new Error(String(err)));
+      }
+    });
+    child.on('exit', (code, signal) => {
+      if (!settled) {
+        settled = true;
+        rejectChild(new Error(`Headless Chrome exited prematurely before /report (code=${code}, signal=${signal})`));
+      }
+    });
+
+    let timeoutId: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const raw = await Promise.race([
+        reportPromise,
+        childFailurePromise,
+        new Promise<string>((_, reject) => {
+          timeoutId = setTimeout(
+            () => reject(new Error(`Headless Chrome strict-CSP E2E timed out after ${opts.timeoutMs}ms`)),
+            opts.timeoutMs,
+          );
+        }),
+      ]);
+      return { parsed: JSON.parse(raw) as Record<string, any>, expectedOrigin };
+    } finally {
+      settled = true;
+      if (timeoutId !== undefined) clearTimeout(timeoutId);
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+      httpServer.close();
+      const cleanupTimer = setTimeout(() => {
+        try {
+          fs.rmSync(userDataDir, { recursive: true, force: true });
+        } catch {
+          // ignore
+        }
+      }, 250);
+      cleanupTimer.unref();
+    }
+  }
 
   itWithChrome(
-    'runs inside a TRUE nested about:srcdoc host iframe WITHOUT allow-modals: virtual Location/localStorage, cleanup_protector, Top-Layer dialog confirm Shadow-DOM click replay, style penetration, swipe switch, and Plot Manager flows under strict CSP',
+    'runs inside a TRUE nested about:srcdoc host iframe WITHOUT allow-modals: virtual Location/localStorage, cleanup_protector, async callGenericPopup Top-Layer dialog, style penetration, swipe switch, and Plot Manager flows under strict CSP',
     async () => {
-      const repoRoot = fileURLToPath(new URL('..', import.meta.url));
-      const require = createRequire(path.join(repoRoot, 'package.json'));
-      const esbuild = require('esbuild') as typeof import('esbuild');
-
-      const rawPlugin: import('esbuild').Plugin = {
-        name: 'vite-raw',
-        setup(build) {
-          build.onResolve({ filter: /\?raw$/ }, (args) => {
-            const clean = args.path.replace(/\?raw$/, '');
-            const resolved = require.resolve(clean, { paths: [args.resolveDir, repoRoot] });
-            return { path: resolved, namespace: 'vite-raw' };
-          });
-          build.onLoad({ filter: /.*/, namespace: 'vite-raw' }, (args) => ({
-            contents: fs.readFileSync(args.path, 'utf8'),
-            loader: 'text',
-          }));
-        },
-      };
+      const { esbuild, rawPlugin } = getEsbuildWithRawPlugin();
 
       const bundled = await esbuild.build({
         stdin: {
@@ -565,10 +498,11 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
   </div>
 </div>
 <div id="send_form"><textarea id="send_textarea"></textarea><button id="send_but">Send</button></div>
-<dialog id="host-script-modal" aria-label="脚本操作确认">
+<dialog id="host-script-modal" aria-label="脚本弹窗">
   <p id="host-script-modal-msg"></p>
+  <input id="host-script-modal-input" type="text" hidden />
   <button type="button" id="host-script-modal-cancel">取消</button>
-  <button type="button" id="host-script-modal-confirm">确认执行</button>
+  <button type="button" id="host-script-modal-confirm">确认</button>
 </dialog>
 <script>${harnessJs}</script>
 <script>
@@ -616,65 +550,55 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       rawHostLocalStorageThrows = e && e.name === 'SecurityError';
     }
 
-    // Install Top-Layer <dialog> window.confirm + composedPath() Shadow DOM button click replay (mirroring App.tsx)
+    // Async Top-Layer <dialog> for SillyTavern.callGenericPopup (no window.confirm override, no DOM click replay)
     const modalDialog = document.getElementById('host-script-modal');
     const modalMsgEl = document.getElementById('host-script-modal-msg');
+    const modalInputEl = document.getElementById('host-script-modal-input');
+    const modalCancelBtn = document.getElementById('host-script-modal-cancel');
     const modalConfirmBtn = document.getElementById('host-script-modal-confirm');
-    const approvedConfirmMap = new Map();
-    let lastUserClick = null;
-    let replayingModal = false;
-    let activeModalState = null;
+    const POPUP_TYPE = { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4 };
+    const POPUP_RESULT = { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null };
+    let activePopup = null;
+    const popupSnapshots = [];
 
-    const onCaptureClick = (evt) => {
-      if (replayingModal) return;
-      const path = typeof evt.composedPath === 'function' ? evt.composedPath() : [];
-      if (modalDialog && path.includes(modalDialog)) return;
-      let clickable = null;
-      for (const node of path) {
-        if (node instanceof HTMLElement) {
-          if (!clickable) clickable = node;
-          if (node.matches('button, a, [role="button"], input[type="button"], input[type="submit"], summary')) {
-            clickable = node;
-            break;
-          }
-        }
+    const finishActivePopup = (confirmed) => {
+      const popup = activePopup;
+      activePopup = null;
+      if (modalDialog.open) modalDialog.close();
+      if (!popup) return;
+      if (!confirmed) {
+        popup.resolve(popup.type === POPUP_TYPE.INPUT ? false : POPUP_RESULT.NEGATIVE);
+        return;
       }
-      if (!clickable && evt.target instanceof HTMLElement) clickable = evt.target;
-      if (clickable) lastUserClick = { element: clickable, at: Date.now() };
+      if (popup.type === POPUP_TYPE.INPUT) {
+        popup.resolve(modalInputEl.value);
+      } else {
+        popup.resolve(POPUP_RESULT.AFFIRMATIVE);
+      }
     };
-    window.addEventListener('pointerdown', onCaptureClick, true);
-    window.addEventListener('click', onCaptureClick, true);
+    modalConfirmBtn.addEventListener('click', () => finishActivePopup(true));
+    modalCancelBtn.addEventListener('click', () => finishActivePopup(false));
+    modalDialog.addEventListener('cancel', (evt) => {
+      evt.preventDefault();
+      finishActivePopup(false);
+    });
 
-    window.confirm = (rawMsg) => {
-      const msg = rawMsg == null ? '' : String(rawMsg);
-      const now = Date.now();
-      const approvedUntil = approvedConfirmMap.get(msg);
-      if (approvedUntil && approvedUntil > now) {
-        approvedConfirmMap.delete(msg);
-        return true;
-      }
-      const target = lastUserClick && (now - lastUserClick.at <= 15000) && lastUserClick.element.isConnected
-        ? lastUserClick.element
-        : null;
-      activeModalState = { message: msg, replayTarget: target };
-      modalMsgEl.textContent = msg;
+    const openHostPopup = (content, type, inputValue) => new Promise((resolve) => {
+      const resolvedType = typeof type === 'number' ? type : POPUP_TYPE.CONFIRM;
+      const text = typeof content === 'string'
+        ? content
+        : (content && typeof content === 'object' && 'textContent' in content ? String(content.textContent || '') : String(content ?? ''));
+      modalMsgEl.textContent = text;
+      modalInputEl.hidden = resolvedType !== POPUP_TYPE.INPUT;
+      modalInputEl.value = resolvedType === POPUP_TYPE.INPUT ? String(inputValue ?? '') : '';
+      activePopup = { type: resolvedType, resolve };
       if (!modalDialog.open) modalDialog.showModal();
-      return false;
-    };
-
-    modalConfirmBtn.addEventListener('click', () => {
-      const modal = activeModalState;
-      activeModalState = null;
-      if (!modal) return;
-      approvedConfirmMap.set(modal.message, Date.now() + 20000);
-      modalDialog.close();
-      window.setTimeout(() => {
-        const target = modal.replayTarget;
-        if (target && target.isConnected && !target.disabled) {
-          replayingModal = true;
-          try { target.click(); } finally { replayingModal = false; }
-        }
-      }, 0);
+      popupSnapshots.push({
+        type: resolvedType,
+        message: text,
+        dialogOpen: Boolean(modalDialog.open),
+        dialogIsTopLayerModal: Boolean(modalDialog.matches(':modal')),
+      });
     });
 
     const H = window.__E2E_HARNESS__;
@@ -696,21 +620,6 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       global: [{ id: 'g-init', script_name: 'InitGlobal', enabled: true, scope: 'global' }],
       preset: [],
       character: [],
-    };
-    const scriptTrees = {
-      global: [],
-      preset: [],
-      character: [
-        { type: 'script', id: 'ark-sim-1', name: 'ARK Sim', content: '// ark', enabled: true },
-        { type: 'script', id: 'protector-sim-1', name: 'Protector Sim', content: '// protector', enabled: true },
-        { type: 'script', id: 'pm-sim-1', name: 'Plot Manager Sim', content: '// pm v2.8', enabled: true },
-      ],
-    };
-
-    window.__tavernGetScriptTreesSync = (type) =>
-      scriptTrees[type] ? structuredClone(scriptTrees[type]) : undefined;
-    window.__tavernSetScriptTreesSync = (type, trees) => {
-      if (Array.isArray(trees)) scriptTrees[type] = structuredClone(trees);
     };
 
     let iframeRef = null;
@@ -751,7 +660,9 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       getTokenCountAsync: async (v) => String(v ?? '').length,
       getRequestHeaders: () => ({ 'Content-Type': 'application/json' }),
       getWorldInfoNames: () => Array.from(worldbooks.keys()),
-      POPUP_RESULT: { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null },
+      POPUP_TYPE,
+      POPUP_RESULT,
+      callGenericPopup: (content, type, inputValue) => openHostPopup(content, type, inputValue),
       loadWorldInfo: async (name) => worldbooks.get(name) || null,
       saveWorldInfo: async (name, doc) => {
         worldbooks.set(name, doc);
@@ -796,14 +707,6 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
             savedRegexes[payload.scope] = Array.isArray(payload.regexes) ? payload.regexes : [];
             return { ok: true, data: { regexes: savedRegexes[payload.scope] } };
           }
-          if (op === 'scriptTreesGet') {
-            return { ok: true, data: { ok: true, type: payload.type, trees: scriptTrees[payload.type] || [] } };
-          }
-          if (op === 'scriptTreesReplace') {
-            scriptTrees[payload.type] = Array.isArray(payload.trees) ? payload.trees : [];
-            window.__tavernSetScriptTreesSync(payload.type, scriptTrees[payload.type]);
-            return { ok: true, data: { ok: true, changed: true, type: payload.type, trees: scriptTrees[payload.type] } };
-          }
           return { ok: false, error: 'unsupported ' + op };
         });
       }
@@ -839,7 +742,7 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
 
     // Intentionally omits pagehide cleanup to verify cleanup_protector automatically cleans
     // parent global writes (__CUSTOM_LOCK__), parent.document.createElement nodes, and Shadow DOM hosts!
-    const protectorAndModalSimContent = \`
+    const protectorSimContent = \`
       window.parent.__CUSTOM_LOCK__ = 1;
       const customDiv = window.parent.document.createElement('div');
       customDiv.id = 'protector-custom-div';
@@ -847,23 +750,12 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       window.parent.document.body.appendChild(customDiv);
 
       const shadowHost = window.parent.document.createElement('div');
-      shadowHost.id = 'pm-shadow-confirm-host';
+      shadowHost.id = 'pm-shadow-host';
       const sr = shadowHost.attachShadow({ mode: 'open' });
-      const btn = window.parent.document.createElement('button');
-      btn.id = 'pm-shadow-upgrade-btn';
-      btn.textContent = '更新综合世界书至 v1.42';
-      let confirmAttempts = 0;
-      let confirmedRunCount = 0;
-      btn.addEventListener('click', () => {
-        confirmAttempts += 1;
-        const view = window.parent.document.defaultView;
-        if (!view.confirm('更新《明日方舟剧情世界书》至 v1.42？')) return;
-        confirmedRunCount += 1;
-      });
-      sr.appendChild(btn);
+      const badge = window.parent.document.createElement('span');
+      badge.textContent = 'Shadow DOM Child';
+      sr.appendChild(badge);
       window.parent.document.body.appendChild(shadowHost);
-
-      window.parent.__READ_MODAL_STATE__ = () => ({ confirmAttempts, confirmedRunCount });
 
       const leakyStyle = document.createElement('style');
       leakyStyle.textContent = '.leaky-sim { opacity: 0.9; }';
@@ -922,25 +814,32 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
           { type: 'global' },
         );
         res.foundNewRegexSync = Boolean(getTavernRegexes({ type: 'global' }).find((r) => r.script_name === '三标签正则'));
-
-        // Synchronous getScriptTrees({ type: 'character' }).filter(...) + updateScriptTreesWith round-trip
-        const syncTrees = getScriptTrees({ type: 'character' });
-        res.syncTreesIsArray = Array.isArray(syncTrees);
-        res.locatedSelf = Boolean(syncTrees.filter((n) => n.enabled).find((n) => n.id === getScriptId()));
-        await updateScriptTreesWith(
-          (list) => list.map((n) => (n.id === getScriptId() ? { ...n, content: '// pm v2.9' } : n)),
-          { type: 'character' },
-        );
-        const treesAfter = getScriptTrees({ type: 'character' });
-        res.updatedTreeContent = treesAfter.find((n) => n.id === getScriptId())?.content || null;
         return res;
       })();
+
+      // Async callGenericPopup Top-Layer <dialog> flow driven from inside helper iframe
+      window.parent.__RUN_ASYNC_POPUPS__ = async () => {
+        const confirmOk = await SillyTavern.callGenericPopup(
+          '确认更新《明日方舟剧情世界书》至 v1.42？',
+          SillyTavern.POPUP_TYPE.CONFIRM,
+        );
+        const inputVal = await SillyTavern.getContext().callGenericPopup(
+          '输入版本备注',
+          SillyTavern.POPUP_TYPE.INPUT,
+          'v1.42',
+        );
+        const confirmCancel = await SillyTavern.callGenericPopup(
+          '取消测试弹窗',
+          SillyTavern.POPUP_TYPE.CONFIRM,
+        );
+        return { confirmOk, inputVal, confirmCancel };
+      };
     \`;
 
     const stageHtml = H.buildHelperScriptsStageHtml(
       [
         { id: 'ark-sim-1', name: 'ARK Sim', content: arkSimContent },
-        { id: 'protector-sim-1', name: 'Protector Sim', content: protectorAndModalSimContent },
+        { id: 'protector-sim-1', name: 'Protector Sim', content: protectorSimContent },
         { id: 'pm-sim-1', name: 'Plot Manager Sim', content: pmSimContent },
       ],
       { userName: 'Doctor', charName: 'Amiya' },
@@ -983,26 +882,24 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
 
     await new Promise((r) => setTimeout(r, 150));
 
-    // Exercise Top-Layer <dialog> window.confirm + Shadow DOM button click replay inside no-allow-modals about:srcdoc host
-    const shadowHost = document.getElementById('pm-shadow-confirm-host');
-    const shadowBtn = shadowHost?.shadowRoot?.getElementById('pm-shadow-upgrade-btn');
-    shadowBtn?.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, composed: true }));
-    shadowBtn?.dispatchEvent(new MouseEvent('click', { bubbles: true, composed: true }));
-
-    const modalAfterFirstClick = {
-      dialogOpen: Boolean(modalDialog.open),
-      dialogIsTopLayerModal: Boolean(modalDialog.matches(':modal')),
-      dialogMessage: modalMsgEl.textContent || '',
-      stateBeforeApprove: window.__READ_MODAL_STATE__?.() || null,
+    // Exercise async callGenericPopup Top-Layer <dialog> inside no-allow-modals about:srcdoc host
+    const waitDialogOpen = async () => {
+      for (let i = 0; i < 40; i += 1) {
+        if (modalDialog.open) return true;
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      return false;
     };
-
+    const popupPromise = window.__RUN_ASYNC_POPUPS__();
+    await waitDialogOpen();
     modalConfirmBtn.click();
-    await new Promise((r) => setTimeout(r, 50));
-
-    const modalAfterConfirmReplay = {
-      dialogOpen: Boolean(modalDialog.open),
-      stateAfterApprove: window.__READ_MODAL_STATE__?.() || null,
-    };
+    await waitDialogOpen();
+    modalInputEl.value = 'v1.42-ok';
+    modalConfirmBtn.click();
+    await waitDialogOpen();
+    modalCancelBtn.click();
+    const asyncPopupResults = await popupPromise;
+    const dialogOpenAfterPopups = Boolean(modalDialog.open);
 
     const mesText = document.querySelector('#chat > .mes[mesid="0"] .mes_text');
     const mountedEl = mesText?.querySelector('.ark-e2e-card');
@@ -1032,7 +929,7 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       hasActiveLock: '__ARK_STATUSBAR_ACTIVE_LOCK__' in window,
       hasCustomLock: '__CUSTOM_LOCK__' in window,
       remainingCustomDiv: Boolean(document.getElementById('protector-custom-div')),
-      remainingShadowHost: Boolean(document.getElementById('pm-shadow-confirm-host')),
+      remainingShadowHost: Boolean(document.getElementById('pm-shadow-host')),
       remainingStageTaggedNodes: document.querySelectorAll('[data-th-stage-id="e2e-helper-1"]').length,
       remainingScriptStyleDivs: document.head.querySelectorAll('div[script_id]').length,
       remainingMountedEl: Boolean(document.querySelector('.ark-e2e-card')),
@@ -1042,8 +939,9 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       rawHostEnv,
       rawHostLocalStorageThrows,
       effectiveHostBaseUrl,
-      modalAfterFirstClick,
-      modalAfterConfirmReplay,
+      popupSnapshots,
+      asyncPopupResults,
+      dialogOpenAfterPopups,
       beforeTeardown,
       swipeSwitches,
       activeGreetingIndex,
@@ -1097,83 +995,11 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
 </body>
 </html>`;
 
-      const strictCsp = [
-        "default-src 'none'",
-        "script-src 'self' 'unsafe-inline'",
-        "style-src 'self' 'unsafe-inline'",
-        "connect-src 'self'",
-        "img-src 'self' data: blob:",
-        "font-src 'self' data: blob:",
-      ].join('; ');
-
-      let resolveReport!: (body: string) => void;
-      const reportPromise = new Promise<string>((r) => {
-        resolveReport = r;
+      const { parsed, expectedOrigin } = await runHeadlessChromePage({
+        outerHtml: outerPageHtml,
+        timeoutMs: 30_000,
+        tmpPrefix: 'tavern-e2e-chrome-',
       });
-
-      const server = http.createServer((req, res) => {
-        if (req.url === '/report' && req.method === 'POST') {
-          let body = '';
-          req.on('data', (chunk) => {
-            body += String(chunk);
-          });
-          req.on('end', () => {
-            res.writeHead(200, { 'Content-Type': 'text/plain' });
-            res.end('ok');
-            resolveReport(body);
-          });
-          return;
-        }
-        res.writeHead(200, {
-          'Content-Type': 'text/html; charset=utf-8',
-          'Content-Security-Policy': strictCsp,
-        });
-        res.end(outerPageHtml);
-      });
-
-      await new Promise<void>((r) => server.listen(0, '127.0.0.1', () => r()));
-      const addr = server.address();
-      const port = typeof addr === 'object' && addr ? addr.port : 0;
-      const expectedOrigin = `http://127.0.0.1:${port}`;
-      const userDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-e2e-chrome-'));
-
-      const child = spawn(
-        chromeBin!,
-        [
-          '--headless=new',
-          '--disable-gpu',
-          '--disable-extensions',
-          '--no-sandbox',
-          `--user-data-dir=${userDataDir}`,
-          `${expectedOrigin}/`,
-        ],
-        { stdio: 'ignore' },
-      );
-
-      let parsed: Record<string, any>;
-      try {
-        const raw = await Promise.race([
-          reportPromise,
-          new Promise<string>((_, reject) =>
-            setTimeout(() => reject(new Error('Headless Chrome strict-CSP E2E timed out')), 25_000),
-          ),
-        ]);
-        parsed = JSON.parse(raw) as Record<string, any>;
-      } finally {
-        try {
-          child.kill();
-        } catch {
-          // ignore
-        }
-        server.close();
-        setTimeout(() => {
-          try {
-            fs.rmSync(userDataDir, { recursive: true, force: true });
-          } catch {
-            // ignore
-          }
-        }, 250);
-      }
 
       expect(parsed.fatal).toBeUndefined();
       expect(parsed.scriptErrors).toEqual([]);
@@ -1192,17 +1018,33 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
       expect(parsed.rawHostLocalStorageThrows).toBe(true);
       expect(parsed.effectiveHostBaseUrl).toBe(`${expectedOrigin}/`);
 
-      // Verify Top-Layer <dialog> window.confirm + Shadow DOM click replay inside no-allow-modals about:srcdoc host
-      expect(parsed.modalAfterFirstClick).toEqual({
-        dialogOpen: true,
-        dialogIsTopLayerModal: true,
-        dialogMessage: '更新《明日方舟剧情世界书》至 v1.42？',
-        stateBeforeApprove: { confirmAttempts: 1, confirmedRunCount: 0 },
+      // Verify async callGenericPopup Top-Layer <dialog> inside no-allow-modals about:srcdoc host
+      expect(parsed.popupSnapshots).toEqual([
+        {
+          type: 2,
+          message: '确认更新《明日方舟剧情世界书》至 v1.42？',
+          dialogOpen: true,
+          dialogIsTopLayerModal: true,
+        },
+        {
+          type: 3,
+          message: '输入版本备注',
+          dialogOpen: true,
+          dialogIsTopLayerModal: true,
+        },
+        {
+          type: 2,
+          message: '取消测试弹窗',
+          dialogOpen: true,
+          dialogIsTopLayerModal: true,
+        },
+      ]);
+      expect(parsed.asyncPopupResults).toEqual({
+        confirmOk: 1,
+        inputVal: 'v1.42-ok',
+        confirmCancel: 0,
       });
-      expect(parsed.modalAfterConfirmReplay).toEqual({
-        dialogOpen: false,
-        stateAfterApprove: { confirmAttempts: 2, confirmedRunCount: 1 },
-      });
+      expect(parsed.dialogOpenAfterPopups).toBe(false);
 
       expect(parsed.beforeTeardown).toEqual({
         mesTextHidden: false,
@@ -1238,9 +1080,6 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
         syncIsArray: true,
         foundInitialRegex: true,
         foundNewRegexSync: true,
-        syncTreesIsArray: true,
-        locatedSelf: true,
-        updatedTreeContent: '// pm v2.9',
       });
 
       // Verify cleanup_protector automatically restored __CUSTOM_LOCK__ and removed all [data-th-stage-id] nodes
@@ -1255,6 +1094,550 @@ describe('Helper host DOM mount & Plot Manager flows: real headless Chrome stric
         remainingMountedEl: false,
       });
     },
-    30_000,
+    45_000,
+  );
+
+  itWithChrome(
+    'real AppView + styles.css in nested about:srcdoc Chrome: keeps #chat > .mes[mesid="0"] .mes_text mounted UI visible when hiddenFloors > 0 (>10 floors), preserves DOM identity across hiddenFloors > 0 <-> 0 toggles, collapses empty/probe-only shell to 0px, handles async callGenericPopup, and keeps host valHooks.textarea leak-free across card switch',
+    async () => {
+      const { esbuild, rawPlugin } = getEsbuildWithRawPlugin();
+      const bundled = await esbuild.build({
+        entryPoints: [path.join(repoRoot, 'src/ui/main.tsx')],
+        bundle: true,
+        write: false,
+        outdir: 'out',
+        format: 'iife',
+        platform: 'browser',
+        target: 'es2022',
+        jsx: 'automatic',
+        plugins: [rawPlugin],
+      });
+      const jsOut = bundled.outputFiles.find((f) => f.path.endsWith('.js'));
+      const cssOut = bundled.outputFiles.find((f) => f.path.endsWith('.css'));
+      expect(jsOut, 'Expected esbuild JS output for src/ui/main.tsx').toBeDefined();
+      expect(cssOut, 'Expected esbuild CSS output for src/ui/styles.css').toBeDefined();
+      const appJs = jsOut!.text.replace(/<\/script/gi, '<\\/script');
+      const appCss = cssOut!.text.replace(/<\/style/gi, '<\\/style');
+
+      // Spin up a REAL mcp-server with 2 cards and 6 turns (>10 floors => hiddenFloors > 0)
+      const tempDataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tavern-real-app-e2e-'));
+      let serverModule: typeof import('../src/agy/mcp-server.js') | undefined;
+      let client: Client | undefined;
+      let parsed: Record<string, any>;
+
+      try {
+        vi.resetModules();
+        vi.stubEnv('TAVERN_DATA_DIR', tempDataDir);
+        vi.stubEnv('TAVERN_APP_HTML', fileURLToPath(new URL('../src/ui/index.html', import.meta.url)));
+        serverModule = await import('../src/agy/mcp-server.js');
+        client = new Client({ name: 'real-app-hidden-floors-e2e', version: '1.0.0' });
+        const [hostTransport, appTransport] = InMemoryTransport.createLinkedPair();
+        await serverModule.server.connect(hostTransport);
+        await client.connect(appTransport);
+        routeAppToolCalls(client);
+
+      const probePngDataUri =
+        'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==';
+
+      const emptyCardImport = (
+        await client.callTool({
+          name: 'story_app_import_card',
+          arguments: {
+            filename: 'empty-card.json',
+            jsonText: JSON.stringify({
+              spec: 'chara_card_v2',
+              data: {
+                name: '无扩展角色',
+                first_mes: '空白角色开场白正文',
+                extensions: {
+                  tavern_helper: {
+                    scripts: [
+                      {
+                        id: 'noop-helper-1',
+                        name: 'Noop Helper',
+                        content: 'window.parent.__NOOP_HELPER_LOADED__ = true;',
+                        enabled: true,
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          },
+        })
+      ).structuredContent as Record<string, any>;
+      const emptyCardId = emptyCardImport.config.activeCardId as string;
+
+      const arkCardImport = (
+        await client.callTool({
+          name: 'story_app_import_card',
+          arguments: {
+            filename: 'ark-hidden-floors.json',
+            jsonText: JSON.stringify({
+              spec: 'chara_card_v2',
+              data: {
+                name: '明日方舟',
+                first_mes: '开场白0正文_应该折叠隐藏',
+                alternate_greetings: ['开场白1正文_备用开场'],
+                extensions: {
+                  tavern_helper: {
+                    scripts: [
+                      {
+                        id: 'ark-ui-hidden-floors-sim',
+                        name: 'ARK_UI Sim',
+                        content: `
+                          const $mesText = $('#chat > .mes[mesid="0"] .mes_text');
+                          const $panel = $('<div class="ark-ui-mounted" style="display:block;height:120px;background:rgb(20,60,100);color:#fff;">ARK_UI Live</div>');
+                          $mesText.append($panel);
+                          $(window).on('pagehide', () => { $panel.remove(); });
+                        `,
+                        enabled: true,
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+          },
+        })
+      ).structuredContent as Record<string, any>;
+      const arkCardId = arkCardImport.config.activeCardId as string;
+
+      // Seed 6 turns on both cards => 12 message floors + 1 opening = 13 floors > visibleFloorLimit (10) => hiddenFloors = 3
+      const storyLog = new StoryLogStore(tempDataDir);
+      const arkKey = resolveStoryKey(arkCardId, 'default');
+      const emptyKey = resolveStoryKey(emptyCardId, 'default');
+      for (let i = 1; i <= 6; i += 1) {
+        storyLog.appendTurn(arkKey, {
+          userMessage: `博士指令 ${i}`,
+          narrative: `罗德岛第 ${i} 回合剧情推进。`,
+        });
+        storyLog.appendTurn(emptyKey, {
+          userMessage: `空白角色输入 ${i}`,
+          narrative: i === 6 ? `终章画面 ![cg](${probePngDataUri})` : `空白角色第 ${i} 回合正文。`,
+        });
+      }
+
+      const appSrcDocHtml = `<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Real AppView about:srcdoc Host</title>
+<style>${appCss}</style>
+</head>
+<body>
+<div id="root"></div>
+<script>${appJs}</script>
+</body>
+</html>`;
+
+      const outerHtml = `<!doctype html>
+<html>
+<head><meta charset="utf-8"><title>Real AppView E2E Outer Harness</title></head>
+<body>
+<iframe id="real-app-frame" sandbox="allow-scripts allow-same-origin" style="width:1280px;height:900px;border:0"></iframe>
+<script>
+(async () => {
+  const appFrame = document.getElementById('real-app-frame');
+  const cspViolations = [];
+  const pageErrors = [];
+  window.addEventListener('securitypolicyviolation', (e) => {
+    cspViolations.push({ doc: 'outer', directive: e.effectiveDirective, blocked: e.blockedURI });
+  });
+
+  // Bridge MCP App JSON-RPC 2.0 protocol to the real Node mcp-server
+  window.addEventListener('message', async (evt) => {
+    if (evt.source !== appFrame.contentWindow) return;
+    const msg = evt.data;
+    if (!msg || msg.jsonrpc !== '2.0' || !msg.method) return;
+    if (msg.method === 'ui/initialize') {
+      appFrame.contentWindow.postMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          protocolVersion: '2026-01-26',
+          hostInfo: { name: 'real-app-e2e-host', version: '1.0.0' },
+          hostCapabilities: { serverTools: {} },
+          hostContext: { theme: 'dark' },
+        },
+      }, '*');
+      return;
+    }
+    if (msg.method === 'tools/call') {
+      try {
+        const resp = await fetch('/mcp-rpc', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(msg.params),
+        });
+        const result = await resp.json();
+        appFrame.contentWindow.postMessage({ jsonrpc: '2.0', id: msg.id, result }, '*');
+      } catch (err) {
+        appFrame.contentWindow.postMessage({
+          jsonrpc: '2.0',
+          id: msg.id,
+          error: { code: -32000, message: String(err) },
+        }, '*');
+      }
+    }
+  });
+
+  const waitFor = async (predicate, label, timeoutMs = 10000) => {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      try {
+        const val = predicate();
+        if (val) return val;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 30));
+    }
+    throw new Error('Timed out waiting for: ' + label);
+  };
+
+  try {
+    await new Promise((resolve) => {
+      appFrame.onload = () => {
+        const w = appFrame.contentWindow;
+        w.addEventListener('error', (e) => pageErrors.push({ doc: 'app', message: e.message }));
+        w.addEventListener('unhandledrejection', (e) => pageErrors.push({ doc: 'app-rej', message: String(e.reason?.message || e.reason) }));
+        w.addEventListener('securitypolicyviolation', (e) => cspViolations.push({ doc: 'app', directive: e.effectiveDirective, blocked: e.blockedURI }));
+        resolve();
+      };
+      appFrame.srcdoc = ${JSON.stringify(appSrcDocHtml).replace(/<\/script/gi, '<\\/script')};
+    });
+
+    const win = appFrame.contentWindow;
+    const doc = appFrame.contentDocument;
+
+    // Wait for real AppView bootstrap + helper script mount inside #chat > .mes[mesid="0"] .mes_text while hiddenFloors > 0
+    await waitFor(
+      () => doc.querySelector('.load-more-floors-btn') && doc.querySelector('#chat > .mes[mesid="0"] .mes_text .ark-ui-mounted'),
+      'initial hiddenFloors > 0 with ARK_UI mounted',
+    );
+
+    const mesTextRef = doc.querySelector('#chat > .mes[mesid="0"] .mes_text');
+    const arkMountedRef = mesTextRef.querySelector('.ark-ui-mounted');
+    const shellWhenHidden = doc.querySelector('.st-compat-opening-shell');
+    const loadMoreBtn1 = doc.querySelector('.load-more-floors-btn');
+    const valHookBeforeSwitch = win.jQuery?.valHooks?.textarea || null;
+    const valHookInstalledBefore = Boolean(win.jQuery?.__tavernComposerValHookInstalled);
+    const tempValHookStateBefore = Boolean(win.jQuery?.__tavernTempValHookState);
+
+    const stateHiddenInitial = {
+      loadMoreText: loadMoreBtn1?.textContent?.trim() || '',
+      hasOpeningHeader: doc.body.textContent.includes('#0 · 开场白'),
+      hasOpeningProse: doc.body.textContent.includes('开场白0正文_应该折叠隐藏'),
+      hasExpandOpeningBtn: doc.body.textContent.includes('展开开场白'),
+      hasSwipeBar: Boolean(doc.querySelector('.greeting-swipe-bar')),
+      hasShellClass: Boolean(shellWhenHidden),
+      shellDisplay: shellWhenHidden ? win.getComputedStyle(shellWhenHidden).display : null,
+      shellHeight: shellWhenHidden ? Math.round(shellWhenHidden.getBoundingClientRect().height) : 0,
+      mesTextDisplay: win.getComputedStyle(mesTextRef).display,
+      arkDisplay: win.getComputedStyle(arkMountedRef).display,
+      arkHeight: Math.round(arkMountedRef.getBoundingClientRect().height),
+    };
+
+    // Click load-more button to transition hiddenFloors > 0 -> hiddenFloors === 0
+    loadMoreBtn1.click();
+    await waitFor(
+      () => !doc.querySelector('.load-more-floors-btn') && doc.body.textContent.includes('#0 · 开场白'),
+      'transition to hiddenFloors === 0',
+    );
+
+    const mesTextWhenZero = doc.querySelector('#chat > .mes[mesid="0"] .mes_text');
+    const arkWhenZero = doc.querySelector('.ark-ui-mounted');
+    const stateZeroFloors = {
+      hasLoadMoreBtn: Boolean(doc.querySelector('.load-more-floors-btn')),
+      hasOpeningHeader: doc.body.textContent.includes('#0 · 开场白'),
+      hasSwipeBar: Boolean(doc.querySelector('.greeting-swipe-bar')),
+      mesTextPreserved: mesTextWhenZero === mesTextRef,
+      arkNodePreserved: arkWhenZero === arkMountedRef,
+      arkDisplay: arkWhenZero ? win.getComputedStyle(arkWhenZero).display : null,
+      arkHeight: arkWhenZero ? Math.round(arkWhenZero.getBoundingClientRect().height) : 0,
+    };
+
+    // Append turn #7 on server and push fresh tool-result => transitions hiddenFloors === 0 -> hiddenFloors > 0 again
+    const appendResp = await fetch('/append-ark-turn', { method: 'POST' });
+    const freshArkBootstrap = await appendResp.json();
+    win.postMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: freshArkBootstrap,
+    }, '*');
+    await waitFor(
+      () => doc.querySelector('.load-more-floors-btn') && !doc.body.textContent.includes('#0 · 开场白'),
+      'transition back to hiddenFloors > 0 after turn 7',
+    );
+
+    const mesTextHiddenAgain = doc.querySelector('#chat > .mes[mesid="0"] .mes_text');
+    const arkHiddenAgain = doc.querySelector('.ark-ui-mounted');
+    const stateHiddenAgain = {
+      loadMoreText: doc.querySelector('.load-more-floors-btn')?.textContent?.trim() || '',
+      hasOpeningHeader: doc.body.textContent.includes('#0 · 开场白'),
+      hasSwipeBar: Boolean(doc.querySelector('.greeting-swipe-bar')),
+      mesTextPreserved: mesTextHiddenAgain === mesTextRef,
+      arkNodePreserved: arkHiddenAgain === arkMountedRef,
+      mesTextDisplay: mesTextHiddenAgain ? win.getComputedStyle(mesTextHiddenAgain).display : null,
+      arkDisplay: arkHiddenAgain ? win.getComputedStyle(arkHiddenAgain).display : null,
+      arkHeight: arkHiddenAgain ? Math.round(arkHiddenAgain.getBoundingClientRect().height) : 0,
+    };
+
+    // Verify real AppView async callGenericPopup Top-Layer <dialog> inside no-allow-modals about:srcdoc
+    const confirmPromise = win.SillyTavern.callGenericPopup('真实AppView确认测试', win.SillyTavern.POPUP_TYPE.CONFIRM);
+    const confirmDialog = await waitFor(
+      () => {
+        const d = doc.querySelector('dialog[aria-label="脚本操作确认"]');
+        return d && d.open ? d : null;
+      },
+      'AppView confirm dialog',
+    );
+    const confirmDialogIsModal = Boolean(confirmDialog.matches(':modal'));
+    confirmDialog.querySelector('.btn-primary').click();
+    const confirmResult = await confirmPromise;
+
+    const inputPromise = win.SillyTavern.callGenericPopup('真实AppView输入测试', win.SillyTavern.POPUP_TYPE.INPUT, 'init');
+    const inputDialog = await waitFor(
+      () => {
+        const d = doc.querySelector('dialog[aria-label="脚本输入提示"]');
+        return d && d.open ? d : null;
+      },
+      'AppView input dialog',
+    );
+    const inputDialogIsModal = Boolean(inputDialog.matches(':modal'));
+    const inputEl = inputDialog.querySelector('input');
+    const nativeInputSetter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value').set;
+    nativeInputSetter.call(inputEl, 'real-popup-value');
+    inputEl.dispatchEvent(new win.Event('input', { bubbles: true }));
+    inputDialog.querySelector('.btn-primary').click();
+    const inputResult = await inputPromise;
+
+    // Switch to card-empty (which has 6 turns => hiddenFloors > 0, no mounted UI, only probe img)
+    const switchResp = await fetch('/select-empty-card', { method: 'POST' });
+    const emptyBootstrap = await switchResp.json();
+    win.postMessage({
+      jsonrpc: '2.0',
+      method: 'ui/notifications/tool-result',
+      params: emptyBootstrap,
+    }, '*');
+
+    await waitFor(
+      () =>
+        !doc.querySelector('.ark-ui-mounted') &&
+        doc.querySelector('.load-more-floors-btn') &&
+        doc.querySelector('#chat > .mes[mesid="0"] .mes_text img[data-tavern-probe-img="1"]'),
+      'empty card with hiddenFloors > 0 and probe img',
+    );
+
+    const emptyShell = doc.querySelector('.st-compat-opening-shell');
+    const emptyMesText = doc.querySelector('#chat > .mes[mesid="0"] .mes_text');
+    const probeCountBeforeClear = emptyMesText.querySelectorAll('img[data-tavern-probe-img="1"]').length;
+    const shellWithProbe = {
+      exists: Boolean(emptyShell),
+      probeCount: probeCountBeforeClear,
+      display: emptyShell ? win.getComputedStyle(emptyShell).display : null,
+      height: emptyShell ? Math.round(emptyShell.getBoundingClientRect().height) : -1,
+    };
+
+    // Remove probe img so .mes_text has 0 children -> shell must still occupy 0px
+    emptyMesText.innerHTML = '';
+    const shellTrulyEmpty = {
+      childCount: emptyMesText.childNodes.length,
+      display: emptyShell ? win.getComputedStyle(emptyShell).display : null,
+      height: emptyShell ? Math.round(emptyShell.getBoundingClientRect().height) : -1,
+    };
+
+    // Verify host jQuery.valHooks.textarea remained identical & leak-free across real card switch
+    const valHookAfterSwitch = win.jQuery?.valHooks?.textarea || null;
+    win.jQuery('#send_textarea').val('synced-after-card-switch');
+    await new Promise((r) => setTimeout(r, 30));
+    const composerValueAfterValHook = doc.getElementById('send_textarea')?.value || '';
+
+    await fetch('/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        stateHiddenInitial,
+        stateZeroFloors,
+        stateHiddenAgain,
+        popupCheck: {
+          confirmDialogIsModal,
+          confirmResult,
+          inputDialogIsModal,
+          inputResult,
+        },
+        shellWithProbe,
+        shellTrulyEmpty,
+        valHookCheck: {
+          installedBefore: valHookInstalledBefore,
+          tempStateBefore: tempValHookStateBefore,
+          sameReferenceAcrossCardSwitch: Boolean(valHookBeforeSwitch && valHookAfterSwitch === valHookBeforeSwitch),
+          installedAfter: Boolean(win.jQuery?.__tavernComposerValHookInstalled),
+          tempStateAfter: Boolean(win.jQuery?.__tavernTempValHookState),
+          composerValueAfterValHook,
+        },
+        pageErrors,
+        cspViolations,
+      }),
+    });
+  } catch (err) {
+    await fetch('/report', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fatal: String(err?.stack || err), pageErrors, cspViolations }),
+    });
+  }
+})();
+</script>
+</body>
+</html>`;
+
+        const mcpClient = client;
+        const result = await runHeadlessChromePage({
+          outerHtml,
+          timeoutMs: 45_000,
+          tmpPrefix: 'tavern-e2e-realapp-',
+          handleRoute(req, res) {
+            if (req.url === '/mcp-rpc' && req.method === 'POST') {
+              let body = '';
+              req.on('data', (chunk) => {
+                body += String(chunk);
+              });
+              req.on('end', async () => {
+                try {
+                  const params = JSON.parse(body) as { name: string; arguments?: Record<string, unknown> };
+                  const rpcResult = await mcpClient.callTool({
+                    name: params.name,
+                    arguments: params.arguments ?? {},
+                  });
+                  res.writeHead(200, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify(rpcResult));
+                } catch (err) {
+                  res.writeHead(500, { 'Content-Type': 'application/json' });
+                  res.end(JSON.stringify({ isError: true, content: [{ type: 'text', text: String(err) }] }));
+                }
+              });
+              return true;
+            }
+            if (req.url === '/append-ark-turn' && req.method === 'POST') {
+              (async () => {
+                storyLog.appendTurn(arkKey, {
+                  userMessage: '博士指令 7',
+                  narrative: '罗德岛第 7 回合剧情推进。',
+                });
+                const boot = await mcpClient.callTool({ name: 'story_app_bootstrap', arguments: {} });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(boot));
+              })().catch((err) => {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: String(err) }));
+              });
+              return true;
+            }
+            if (req.url === '/select-empty-card' && req.method === 'POST') {
+              (async () => {
+                const switched = await mcpClient.callTool({
+                  name: 'story_app_update_config',
+                  arguments: { activeCardId: emptyCardId },
+                });
+                res.writeHead(200, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify(switched));
+              })().catch((err) => {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: String(err) }));
+              });
+              return true;
+            }
+            return false;
+          },
+        });
+        parsed = result.parsed;
+      } finally {
+        await client?.close();
+        await serverModule?.server.close();
+        vi.unstubAllEnvs();
+        const cleanupTimer = setTimeout(() => {
+          try {
+            fs.rmSync(tempDataDir, { recursive: true, force: true });
+          } catch {
+            // ignore
+          }
+        }, 250);
+        cleanupTimer.unref();
+      }
+
+      expect(parsed.fatal).toBeUndefined();
+      expect(parsed.pageErrors).toEqual([]);
+      expect(parsed.cspViolations).toEqual([]);
+
+      // (i) & (ii) When hiddenFloors > 0 (>10 floors), #0 chrome is folded while mounted UI stays genuinely visible
+      expect(parsed.stateHiddenInitial).toMatchObject({
+        hasOpeningHeader: false,
+        hasOpeningProse: false,
+        hasExpandOpeningBtn: false,
+        hasSwipeBar: false,
+        hasShellClass: true,
+        mesTextDisplay: expect.not.stringMatching(/^none$/),
+        arkDisplay: expect.not.stringMatching(/^none$/),
+        arkHeight: 120,
+      });
+      expect(parsed.stateHiddenInitial.loadMoreText).toContain('还有 3 楼未显示');
+      expect(parsed.stateHiddenInitial.shellDisplay).not.toBe('none');
+      expect(parsed.stateHiddenInitial.shellHeight).toBeGreaterThanOrEqual(120);
+
+      // Toggling hiddenFloors > 0 -> 0 shows opening chrome WITHOUT unmounting/rebuilding .mes_text or mounted UI
+      expect(parsed.stateZeroFloors).toEqual({
+        hasLoadMoreBtn: false,
+        hasOpeningHeader: true,
+        hasSwipeBar: true,
+        mesTextPreserved: true,
+        arkNodePreserved: true,
+        arkDisplay: 'block',
+        arkHeight: 120,
+      });
+
+      // Toggling hiddenFloors === 0 -> > 0 folds opening chrome back WITHOUT unmounting/rebuilding .mes_text or mounted UI
+      expect(parsed.stateHiddenAgain).toMatchObject({
+        hasOpeningHeader: false,
+        hasSwipeBar: false,
+        mesTextPreserved: true,
+        arkNodePreserved: true,
+        arkDisplay: 'block',
+        arkHeight: 120,
+      });
+      expect(parsed.stateHiddenAgain.loadMoreText).toContain('还有 5 楼未显示');
+      expect(parsed.stateHiddenAgain.mesTextDisplay).not.toBe('none');
+
+      // Real AppView async callGenericPopup Top-Layer <dialog> works cleanly in no-allow-modals about:srcdoc
+      expect(parsed.popupCheck).toEqual({
+        confirmDialogIsModal: true,
+        confirmResult: 1,
+        inputDialogIsModal: true,
+        inputResult: 'real-popup-value',
+      });
+
+      // (iii) When .mes_text has only [data-tavern-probe-img="1"] or is empty while hiddenFloors > 0, .st-compat-opening-shell takes 0px
+      expect(parsed.shellWithProbe).toEqual({
+        exists: true,
+        probeCount: 1,
+        display: 'none',
+        height: 0,
+      });
+      expect(parsed.shellTrulyEmpty).toEqual({
+        childCount: 0,
+        display: 'none',
+        height: 0,
+      });
+
+      // Host jQuery.valHooks.textarea stayed identical & leak-free across real card switch
+      expect(parsed.valHookCheck).toEqual({
+        installedBefore: true,
+        tempStateBefore: false,
+        sameReferenceAcrossCardSwitch: true,
+        installedAfter: true,
+        tempStateAfter: false,
+        composerValueAfterValHook: 'synced-after-card-switch',
+      });
+    },
+    60_000,
   );
 });

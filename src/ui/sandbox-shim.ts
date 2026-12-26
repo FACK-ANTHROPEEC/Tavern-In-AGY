@@ -11,24 +11,35 @@ import { buildSandboxExportBridgeScript } from './export-bridge';
 
 const licensedJQuery = '/*' + jqueryLicense + '*/\n' + jquerySource;
 
+interface HostTextareaValHook {
+  get?: (elem: HTMLTextAreaElement) => unknown;
+  set?: (elem: HTMLTextAreaElement, value: unknown) => unknown;
+  __tavernOrigValHook?: HostTextareaValHook;
+}
+
 interface HostJQueryLike {
   (obj: Window | Document): { off(): void };
   noConflict(deep: boolean): void;
   valHooks?: {
-    textarea?: {
-      get?: (elem: HTMLTextAreaElement) => unknown;
-      set?: (elem: HTMLTextAreaElement, value: unknown) => unknown;
-    };
+    textarea?: HostTextareaValHook;
   };
   __tavernHostOwned?: boolean;
   __tavernComposerValHookInstalled?: boolean;
+}
+
+interface HostMutationObserverLike {
+  prototype?: {
+    observe?: (target: Node, options?: MutationObserverInit) => void;
+    __tavernObserveProxyUnwrapInstalled?: boolean;
+  };
 }
 
 function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): void {
   if (!jquery || typeof jquery !== 'function' || !jquery.valHooks || jquery.__tavernComposerValHookInstalled) {
     return;
   }
-  const prevHook = jquery.valHooks.textarea;
+  const curHook = jquery.valHooks.textarea;
+  const prevHook = curHook && '__tavernOrigValHook' in curHook ? curHook.__tavernOrigValHook : curHook;
   const prevSet = prevHook && typeof prevHook.set === 'function' ? prevHook.set : null;
   jquery.valHooks.textarea = {
     ...prevHook,
@@ -57,6 +68,130 @@ function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): voi
   });
 }
 
+function installMutationObserverProxyUnwrapOnHost(mo: HostMutationObserverLike | undefined): void {
+  const proto = mo?.prototype;
+  if (!proto || typeof proto.observe !== 'function' || proto.__tavernObserveProxyUnwrapInstalled) {
+    return;
+  }
+  const curObserve = proto.observe as ((target: Node, options?: MutationObserverInit) => void) & {
+    __tavernOrigObserve?: (target: Node, options?: MutationObserverInit) => void;
+  };
+  const origObserve = typeof curObserve.__tavernOrigObserve === 'function' ? curObserve.__tavernOrigObserve : curObserve;
+  proto.observe = function (this: MutationObserver, targetNode: Node, options?: MutationObserverInit) {
+    const raw =
+      targetNode &&
+      (typeof targetNode === 'object' || typeof targetNode === 'function') &&
+      '__tavernRawTarget' in targetNode
+        ? ((targetNode as unknown as { __tavernRawTarget?: Node }).__tavernRawTarget ?? targetNode)
+        : targetNode;
+    return origObserve.call(this, raw, options);
+  };
+  try {
+    Object.defineProperty(proto, '__tavernObserveProxyUnwrapInstalled', {
+      value: true,
+      configurable: true,
+    });
+  } catch {
+    // ignore non-extensible prototype
+  }
+}
+
+function createHostMemoryStorage(): Storage {
+  const memStore = new Map<string, string>();
+  return {
+    getItem(k: string) {
+      return memStore.has(String(k)) ? (memStore.get(String(k)) ?? null) : null;
+    },
+    setItem(k: string, v: string) {
+      memStore.set(String(k), String(v));
+    },
+    removeItem(k: string) {
+      memStore.delete(String(k));
+    },
+    clear() {
+      memStore.clear();
+    },
+    key(i: number) {
+      return Array.from(memStore.keys())[i] ?? null;
+    },
+    get length() {
+      return memStore.size;
+    },
+  };
+}
+
+function ensureHostMemoryStorage(targetHost: Record<string, unknown>): Storage {
+  if (!targetHost.__TAVERN_MEM_LOCAL_STORAGE__) {
+    Object.defineProperty(targetHost, '__TAVERN_MEM_LOCAL_STORAGE__', {
+      value: createHostMemoryStorage(),
+      configurable: true,
+      writable: true,
+    });
+  }
+  return targetHost.__TAVERN_MEM_LOCAL_STORAGE__ as Storage;
+}
+
+function ensureHostSharedGlobals(targetHost: Record<string, unknown>): {
+  sharedGlobals: Map<string, unknown>;
+  sharedPendingGlobals: Map<string, { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }>;
+} {
+  if (!(targetHost.__TAVERN_SHARED_GLOBALS__ instanceof Map)) {
+    Object.defineProperty(targetHost, '__TAVERN_SHARED_GLOBALS__', {
+      value: new Map<string, unknown>(),
+      configurable: true,
+      writable: true,
+    });
+  }
+  if (!(targetHost.__TAVERN_PENDING_GLOBALS__ instanceof Map)) {
+    Object.defineProperty(targetHost, '__TAVERN_PENDING_GLOBALS__', {
+      value: new Map<string, { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }>(),
+      configurable: true,
+      writable: true,
+    });
+  }
+  return {
+    sharedGlobals: targetHost.__TAVERN_SHARED_GLOBALS__ as Map<string, unknown>,
+    sharedPendingGlobals: targetHost.__TAVERN_PENDING_GLOBALS__ as Map<
+      string,
+      { promise: Promise<unknown>; resolve: (val: unknown) => void; waiters?: number }
+    >,
+  };
+}
+
+function attachHostRuntimeHelpers(host: Record<string, unknown>): () => void {
+  const entries: Array<[string, unknown]> = [
+    ['__tavernEnsureComposerValHook', installComposerValHookOnJQuery],
+    ['__tavernEnsureMutationObserverProxyUnwrap', installMutationObserverProxyUnwrapOnHost],
+    ['__tavernEnsureMemLocalStorage', ensureHostMemoryStorage],
+    ['__tavernEnsureSharedGlobals', ensureHostSharedGlobals],
+  ];
+  const installed: Array<[string, unknown]> = [];
+  for (const [key, fn] of entries) {
+    if (typeof host[key] === 'function') continue;
+    try {
+      Object.defineProperty(host, key, {
+        value: fn,
+        configurable: true,
+        writable: true,
+      });
+      installed.push([key, fn]);
+    } catch {
+      // ignore non-extensible host mock
+    }
+  }
+  return () => {
+    for (const [key, fn] of installed) {
+      if (host[key] === fn) {
+        try {
+          delete host[key];
+        } catch {
+          // ignore non-configurable mock property
+        }
+      }
+    }
+  };
+}
+
 /**
  * Ensure bundled jQuery is available on the host panel window so same-origin
  * regex/card widgets without helper scripts can still run parent.$('#send_textarea').
@@ -64,7 +199,15 @@ function installComposerValHookOnJQuery(jquery: HostJQueryLike | undefined): voi
 export function ensureHostJQuery(): void {
   if (typeof window === 'undefined' || typeof document === 'undefined') return;
   const host = window as unknown as Record<string, unknown>;
-  if ('$' in host || 'jQuery' in host) return;
+  attachHostRuntimeHelpers(host);
+  installMutationObserverProxyUnwrapOnHost(host.MutationObserver as HostMutationObserverLike | undefined);
+  if ('$' in host || 'jQuery' in host) {
+    const existing = host.jQuery as HostJQueryLike | undefined;
+    if (typeof existing === 'function' && existing.__tavernHostOwned) {
+      installComposerValHookOnJQuery(existing);
+    }
+    return;
+  }
   const script = document.createElement('script');
   script.textContent = licensedJQuery;
   document.head.appendChild(script);
@@ -80,6 +223,8 @@ export function ensureHostJQuery(): void {
 export function installPanelBridge(frame: HTMLIFrameElement) {
   const host = window as unknown as Record<string, unknown>;
   const cleanup: (() => void)[] = [];
+  cleanup.push(attachHostRuntimeHelpers(host));
+  installMutationObserverProxyUnwrapOnHost(host.MutationObserver as HostMutationObserverLike | undefined);
   let trackedChildWin: Window | null = frame.contentWindow;
   if (typeof frame.addEventListener === 'function' && typeof frame.removeEventListener === 'function') {
     const onLoad = () => {
@@ -109,7 +254,10 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
         }
         try {
           const hostJq = host.jQuery as ((target: unknown) => { off?: (ev?: string) => void }) | undefined;
-          if (typeof hostJq === 'function') hostJq(childWin)?.off?.('pagehide');
+          if (typeof hostJq === 'function') {
+            hostJq(childWin)?.off?.();
+            if (childWin.document) hostJq(childWin.document)?.off?.();
+          }
         } catch {
           // ignore host jQuery detach failure
         }
@@ -181,7 +329,6 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     'executeSlashCommandsWithOptions', 'getScriptId', 'getScriptName', 'getScriptInfo', 'replaceScriptInfo',
     'getButtonEvent', 'getScriptButtons', 'replaceScriptButtons', 'appendInexistentScriptButtons', 'updateScriptButtonsWith', 'getIframeName',
     'isCharacterTavernRegexesEnabled', 'getTavernRegexes', 'replaceTavernRegexes', 'updateTavernRegexesWith',
-    'getScriptTrees', 'replaceScriptTrees', 'updateScriptTreesWith',
     'getPresetNames', 'getLoadedPresetName', 'getPreset', 'replacePreset', 'updatePresetWith',
     'createPreset', 'createOrReplacePreset', 'loadPreset', 'deletePreset', 'renamePreset',
     'getCurrentCharacterName', 'getCharData',
@@ -201,6 +348,7 @@ export function installPanelBridge(frame: HTMLIFrameElement) {
     if (disposed) return;
     disposed = true;
     cleanup.forEach(dispose => dispose());
+    trackedChildWin = null;
   };
 }
 
@@ -364,8 +512,6 @@ export function normalizeSandboxMessageOps(raw: unknown): SandboxMessageOp[] {
 export type SandboxHelperControlOp =
   | 'regexGet'
   | 'regexReplace'
-  | 'scriptTreesGet'
-  | 'scriptTreesReplace'
   | 'worldbookCreate'
   | 'worldbookDelete'
   | 'worldbookRebind'
@@ -1058,6 +1204,47 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   const WID = ${safeJsonForInlineScript(opts.widgetId)};
   const IS_HELPER_RUNTIME = ${opts.helperRuntime ? 'true' : 'false'};
   const originalParent = window.parent;
+  let stageTornDown = false;
+  const immediateTeardownTasks = [];
+  const deferredTeardownTasks = [];
+  function isStageAlive() {
+    try {
+      return !stageTornDown && !window.__tavernPagehideDispatched && !window.closed;
+    } catch {
+      return !stageTornDown;
+    }
+  }
+  function onStageImmediateTeardown(fn) {
+    if (typeof fn !== 'function') return;
+    if (stageTornDown) {
+      try { fn(); } catch {}
+      return;
+    }
+    immediateTeardownTasks.push(fn);
+  }
+  function runImmediateStageTeardown() {
+    if (stageTornDown) return;
+    stageTornDown = true;
+    const tasks = immediateTeardownTasks.splice(0, immediateTeardownTasks.length);
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      try { tasks[i](); } catch {}
+    }
+  }
+  function runAllStageCleanup() {
+    runImmediateStageTeardown();
+    const tasks = deferredTeardownTasks.splice(0, deferredTeardownTasks.length);
+    for (let i = tasks.length - 1; i >= 0; i--) {
+      try { tasks[i](); } catch {}
+    }
+  }
+  window.__tavernRunStageCleanup = runAllStageCleanup;
+  function handleStageUnloadEvent() {
+    window.__tavernPagehideDispatched = true;
+    runImmediateStageTeardown();
+    Promise.resolve().then(runAllStageCleanup);
+  }
+  window.addEventListener('pagehide', handleStageUnloadEvent, { once: true });
+  window.addEventListener('unload', handleStageUnloadEvent, { once: true });
   function createMemoryStorage() {
     const memStore = new Map();
     return {
@@ -1149,10 +1336,13 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       originalParent.localStorage.getItem('__tavern_ls_probe__');
     } catch {
       try {
-        if (!originalParent.__TAVERN_MEM_LOCAL_STORAGE__) {
-          originalParent.__TAVERN_MEM_LOCAL_STORAGE__ = createMemoryStorage();
+        if (originalParent.__TAVERN_MEM_LOCAL_STORAGE__) {
+          fallbackHostStorage = originalParent.__TAVERN_MEM_LOCAL_STORAGE__;
+        } else if (typeof originalParent.__tavernEnsureMemLocalStorage === 'function') {
+          fallbackHostStorage = originalParent.__tavernEnsureMemLocalStorage(originalParent);
+        } else {
+          fallbackHostStorage = createMemoryStorage();
         }
-        fallbackHostStorage = originalParent.__TAVERN_MEM_LOCAL_STORAGE__;
       } catch {
         fallbackHostStorage = createMemoryStorage();
       }
@@ -1160,6 +1350,23 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const parentDocFnCache = new WeakMap();
     const parentWinFnCache = new WeakMap();
     const recordedParentWrites = new Map();
+    const recordedParentListeners = [];
+    function trackParentListener(targetObj, type, listener, options) {
+      if (typeof type !== 'string' || !type) return;
+      if (typeof listener !== 'function' && (!listener || typeof listener !== 'object')) return;
+      const capture = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
+      recordedParentListeners.push({ target: targetObj, type, listener, capture });
+    }
+    function untrackParentListener(targetObj, type, listener, options) {
+      const capture = Boolean(typeof options === 'boolean' ? options : (options && options.capture));
+      for (let i = recordedParentListeners.length - 1; i >= 0; i--) {
+        const rec = recordedParentListeners[i];
+        if (rec.target === targetObj && rec.type === type && rec.listener === listener && rec.capture === capture) {
+          recordedParentListeners.splice(i, 1);
+          break;
+        }
+      }
+    }
     let parentProxy = null;
     const parentDocumentProxy = new Proxy(originalParent.document, {
       get(target, prop) {
@@ -1194,10 +1401,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           if (!canOverrideProxyGet(target, prop)) return val;
           let wrapped = parentDocFnCache.get(val);
           if (!wrapped) {
+            const isAddListener = prop === 'addEventListener';
+            const isRemoveListener = prop === 'removeEventListener';
             wrapped = new Proxy(val, {
               apply(rawFn, thisArg, args) {
                 const effectiveThis = (thisArg === parentDocumentProxy || thisArg == null) ? target : thisArg;
-                return Reflect.apply(rawFn, effectiveThis, args.map(unwrapProxyArg));
+                const unwrappedArgs = args.map(unwrapProxyArg);
+                const result = Reflect.apply(rawFn, effectiveThis, unwrappedArgs);
+                if (effectiveThis === target) {
+                  if (isAddListener) trackParentListener(target, unwrappedArgs[0], unwrappedArgs[1], unwrappedArgs[2]);
+                  else if (isRemoveListener) untrackParentListener(target, unwrappedArgs[0], unwrappedArgs[1], unwrappedArgs[2]);
+                }
+                return result;
               },
               construct(rawFn, args, newTarget) {
                 return Reflect.construct(rawFn, args.map(unwrapProxyArg), newTarget === wrapped ? rawFn : newTarget);
@@ -1246,6 +1461,8 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
           let wrapped = parentWinFnCache.get(val);
           if (!wrapped) {
             const isJq = prop === '$' || prop === 'jQuery';
+            const isAddListener = prop === 'addEventListener';
+            const isRemoveListener = prop === 'removeEventListener';
             wrapped = new Proxy(val, {
               apply(rawFn, thisArg, args) {
                 const effectiveThis = (thisArg === parentProxy || thisArg == null) ? target : thisArg;
@@ -1255,7 +1472,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
                   if (nextArgs.length > 1) nextArgs[1] = unwrapProxyArg(nextArgs[1]);
                   return Reflect.apply(rawFn, effectiveThis, nextArgs);
                 }
-                return Reflect.apply(rawFn, effectiveThis, args);
+                const result = Reflect.apply(rawFn, effectiveThis, args);
+                if (effectiveThis === target) {
+                  if (isAddListener) trackParentListener(target, args[0], args[1], args[2]);
+                  else if (isRemoveListener) untrackParentListener(target, args[0], args[1], args[2]);
+                }
+                return result;
               },
               construct(rawFn, args, newTarget) {
                 return Reflect.construct(rawFn, args, newTarget === wrapped ? rawFn : newTarget);
@@ -1334,6 +1556,15 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     function runHelperStageCleanup() {
       if (stageCleaned) return;
       stageCleaned = true;
+      for (let i = recordedParentListeners.length - 1; i >= 0; i--) {
+        const rec = recordedParentListeners[i];
+        try {
+          if (rec.target && typeof rec.target.removeEventListener === 'function') {
+            rec.target.removeEventListener(rec.type, rec.listener, rec.capture);
+          }
+        } catch {}
+      }
+      recordedParentListeners.length = 0;
       for (const [prop, record] of recordedParentWrites.entries()) {
         try {
           if (record.exists) {
@@ -1370,13 +1601,9 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         } catch {}
       }
     }
-    window.__tavernRunStageCleanup = runHelperStageCleanup;
-    window.addEventListener('pagehide', function() {
-      window.__tavernPagehideDispatched = true;
-      Promise.resolve().then(runHelperStageCleanup);
-    }, { once: true });
+    deferredTeardownTasks.push(runHelperStageCleanup);
   }
-  function installMutationObserverProxyUnwrap(MO) {
+  function installLocalMutationObserverProxyUnwrap(MO) {
     if (!MO || !MO.prototype || typeof MO.prototype.observe !== 'function' || MO.prototype.__tavernObserveProxyUnwrapInstalled) {
       return;
     }
@@ -1392,9 +1619,29 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     } catch {}
   }
   if (IS_HELPER_RUNTIME) {
-    installMutationObserverProxyUnwrap(typeof MutationObserver !== 'undefined' ? MutationObserver : null);
+    const localMO = typeof MutationObserver !== 'undefined' ? MutationObserver : null;
+    installLocalMutationObserverProxyUnwrap(localMO);
     if (canProxyParent) {
-      try { installMutationObserverProxyUnwrap(originalParent.MutationObserver); } catch {}
+      try {
+        const parentMO = originalParent.MutationObserver;
+        const proto = parentMO && parentMO !== localMO ? parentMO.prototype : null;
+        if (proto && typeof proto.observe === 'function' && !proto.__tavernObserveProxyUnwrapInstalled) {
+          if (typeof originalParent.__tavernEnsureMutationObserverProxyUnwrap === 'function') {
+            originalParent.__tavernEnsureMutationObserverProxyUnwrap(parentMO);
+          } else {
+            const curObserve = proto.observe;
+            const origObserve = typeof curObserve.__tavernOrigObserve === 'function' ? curObserve.__tavernOrigObserve : curObserve;
+            const wrappedObserve = function(targetNode, options) {
+              return origObserve.call(this, unwrapProxyArg(targetNode), options);
+            };
+            wrappedObserve.__tavernOrigObserve = origObserve;
+            proto.observe = wrappedObserve;
+            onStageImmediateTeardown(() => {
+              if (proto.observe === wrappedObserve) proto.observe = origObserve;
+            });
+          }
+        }
+      } catch {}
     }
   }
   let STAT = ${safeJsonForInlineScript(opts.statData ?? {})};
@@ -1533,7 +1780,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         const rawUrl = isReqObj ? String(input.url) : String(input);
         if (typeof URL === 'function') {
           const parsed = new URL(rawUrl, effectiveSandboxBaseUri);
-          if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+          if (parsed.protocol === 'https:') {
             targetHost = parsed.hostname.toLowerCase();
           }
         }
@@ -1608,24 +1855,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   ${buildSandboxExportBridgeScript()}
   if (IS_HELPER_RUNTIME) {
     window.alert = text => originalParent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
-    const rawConfirm = typeof window.confirm === 'function' ? window.confirm.bind(window) : null;
-    const rawPrompt = typeof window.prompt === 'function' ? window.prompt.bind(window) : null;
-    window.confirm = (msg) => {
-      try {
-        if (originalParent && originalParent !== window && typeof originalParent.confirm === 'function') {
-          return originalParent.confirm(msg);
-        }
-      } catch {}
-      return rawConfirm ? rawConfirm(msg) : false;
-    };
-    window.prompt = (msg, def) => {
-      try {
-        if (originalParent && originalParent !== window && typeof originalParent.prompt === 'function') {
-          return originalParent.prompt(msg, def);
-        }
-      } catch {}
-      return rawPrompt ? rawPrompt(msg, def) : null;
-    };
   }
 
   function reportScriptError(scriptName, err, loc){
@@ -3347,53 +3576,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     return replaceTavernRegexes(nextList, option);
   }
 
-  // --- Script Tree control APIs ---
-  function normalizeScriptTreeType(option){
-    const raw = (option && typeof option === 'object') ? (option.type || option.scope) : option;
-    const norm = String(raw || '').trim().toLowerCase();
-    if (norm === 'global' || norm === 'preset' || norm === 'character') return norm;
-    if (norm === 'char') return 'character';
-    return 'character';
-  }
-  function getScriptTrees(option){
-    const type = normalizeScriptTreeType(option);
-    try {
-      const syncFn = originalParent && originalParent !== window ? originalParent.__tavernGetScriptTreesSync : null;
-      if (typeof syncFn === 'function') {
-        const syncTrees = syncFn.call(originalParent, type);
-        if (Array.isArray(syncTrees)) return cloneDeep(syncTrees);
-      }
-    } catch {}
-    return requestHelperControl('scriptTreesGet', { type: type }).then(function(data){
-      return cloneDeep(Array.isArray(data.trees) ? data.trees : []);
-    });
-  }
-  async function replaceScriptTrees(trees, option){
-    if (!Array.isArray(trees)) throw new Error('replaceScriptTrees requires an array');
-    const type = normalizeScriptTreeType(option);
-    try {
-      if (originalParent && originalParent !== window && typeof originalParent.__tavernSetScriptTreesSync === 'function') {
-        originalParent.__tavernSetScriptTreesSync(type, cloneDeep(trees));
-      }
-    } catch {}
-    const data = await requestHelperControl('scriptTreesReplace', { type: type, trees: trees });
-    const resolvedTrees = Array.isArray(data.trees) ? data.trees : trees;
-    try {
-      if (originalParent && originalParent !== window && typeof originalParent.__tavernSetScriptTreesSync === 'function') {
-        originalParent.__tavernSetScriptTreesSync(type, cloneDeep(resolvedTrees));
-      }
-    } catch {}
-    return cloneDeep(resolvedTrees);
-  }
-  async function updateScriptTreesWith(updater, option){
-    if (typeof updater !== 'function') throw new Error('updateScriptTreesWith requires an updater function');
-    const current = await getScriptTrees(option);
-    const draft = cloneDeep(current);
-    const updated = await updater(draft);
-    const nextTrees = Array.isArray(updated) ? updated : draft;
-    return replaceScriptTrees(nextTrees, option);
-  }
-
   // --- Preset control APIs ---
   function getPresetNames(){
     return PRESET_NAMES.slice();
@@ -3971,9 +4153,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     getTavernRegexes,
     replaceTavernRegexes,
     updateTavernRegexesWith,
-    getScriptTrees,
-    replaceScriptTrees,
-    updateScriptTreesWith,
     getPresetNames,
     getLoadedPresetName,
     getPreset,
@@ -4345,9 +4524,17 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       get: () => sharedGlobalHost.DSHLocalPacks || baseGallery
     });
   }
-  const sharedGlobals = sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map());
-  const sharedPendingGlobals = sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map());
+  const hostShared = (sharedGlobalHost !== window && typeof sharedGlobalHost.__tavernEnsureSharedGlobals === 'function')
+    ? sharedGlobalHost.__tavernEnsureSharedGlobals(sharedGlobalHost)
+    : null;
+  const sharedGlobals = hostShared
+    ? hostShared.sharedGlobals
+    : (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ || (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ = new Map()));
+  const sharedPendingGlobals = hostShared
+    ? hostShared.sharedPendingGlobals
+    : (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ || (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ = new Map()));
   const ownPublishedGlobals = new Set();
+  const ownPendingGlobals = new Map();
 
   function waitGlobalInitialized(name){
     if (name in window) return Promise.resolve(window[name]);
@@ -4361,13 +4548,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       try { window[name] = val; } catch {}
       return Promise.resolve(val);
     }
-    if (!sharedPendingGlobals.has(name)) {
+    let entry = sharedPendingGlobals.get(name);
+    if (!entry) {
       let resolve;
       const promise = new Promise(function(done){ resolve = done; });
-      sharedPendingGlobals.set(name, { promise, resolve });
+      entry = { promise, resolve, waiters: 0 };
+      sharedPendingGlobals.set(name, entry);
     }
-    return sharedPendingGlobals.get(name).promise.then(function(val){
-      try { window[name] = val; } catch {}
+    if (ownPendingGlobals.get(name) !== entry) {
+      entry.waiters = (entry.waiters || 0) + 1;
+      ownPendingGlobals.set(name, entry);
+    }
+    return entry.promise.then(function(val){
+      if (ownPendingGlobals.get(name) === entry) ownPendingGlobals.delete(name);
+      if (isStageAlive()) {
+        try { window[name] = val; } catch {}
+      }
       return val;
     });
   }
@@ -4384,11 +4580,11 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
     const waiting = sharedPendingGlobals.get(name);
     if (waiting) {
       sharedPendingGlobals.delete(name);
+      if (ownPendingGlobals.get(name) === waiting) ownPendingGlobals.delete(name);
       waiting.resolve(value);
     }
   }
-  window.addEventListener('pagehide', function(){
-    window.__tavernPagehideDispatched = true;
+  onStageImmediateTeardown(function(){
     for (const name of ownPublishedGlobals) {
       try {
         if (sharedGlobals.get(name) === window[name]) sharedGlobals.delete(name);
@@ -4396,7 +4592,26 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
       } catch {}
     }
     ownPublishedGlobals.clear();
-  }, { once: true });
+    for (const [name, entry] of ownPendingGlobals.entries()) {
+      try {
+        if (sharedPendingGlobals.get(name) === entry) {
+          entry.waiters = Math.max(0, (entry.waiters || 1) - 1);
+          if (entry.waiters <= 0) sharedPendingGlobals.delete(name);
+        }
+      } catch {}
+    }
+    ownPendingGlobals.clear();
+    if (!hostShared && sharedGlobalHost !== window) {
+      try {
+        if (sharedGlobalHost.__TAVERN_SHARED_GLOBALS__ === sharedGlobals && sharedGlobals.size === 0) {
+          delete sharedGlobalHost.__TAVERN_SHARED_GLOBALS__;
+        }
+        if (sharedGlobalHost.__TAVERN_PENDING_GLOBALS__ === sharedPendingGlobals && sharedPendingGlobals.size === 0) {
+          delete sharedGlobalHost.__TAVERN_PENDING_GLOBALS__;
+        }
+      } catch {}
+    }
+  });
 
   function errorCatched(fn){
     if (typeof fn !== 'function') return fn;
@@ -4992,11 +5207,18 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
   const usingHostJQuery = Boolean(parentJQ);
   const baseJQuery = parentJQ || (typeof window.jQuery === 'function' ? window.jQuery : createJQueryShim());
-  if (baseJQuery.valHooks && !baseJQuery.__tavernComposerValHookInstalled) {
-    const prevTextareaHook = baseJQuery.valHooks.textarea;
-    const prevSet = prevTextareaHook && typeof prevTextareaHook.set === 'function' ? prevTextareaHook.set : null;
-    baseJQuery.valHooks.textarea = Object.assign({}, prevTextareaHook, {
+  function buildComposerTextareaValHook(prevHook, guardAlive, onDead) {
+    const prevSet = prevHook && typeof prevHook.set === 'function' ? prevHook.set : null;
+    const hook = Object.assign({}, prevHook, {
       set(elem, value) {
+        if (guardAlive && !guardAlive()) {
+          if (onDead) onDead();
+          const currentHook = baseJQuery.valHooks && baseJQuery.valHooks.textarea;
+          if (currentHook && currentHook !== hook && typeof currentHook.set === 'function') {
+            return currentHook.set.call(this, elem, value);
+          }
+          return prevSet ? prevSet.call(this, elem, value) : undefined;
+        }
         if (!elem || elem.id !== 'send_textarea') {
           return prevSet ? prevSet.call(this, elem, value) : undefined;
         }
@@ -5006,16 +5228,57 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         }
         if (typeof elem.dispatchEvent === 'function') {
           try {
-            const EventCtor = (elem.ownerDocument && elem.ownerDocument.defaultView && elem.ownerDocument.defaultView.Event) || Event;
-            elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
+            const EventCtor =
+              (elem.ownerDocument && elem.ownerDocument.defaultView && elem.ownerDocument.defaultView.Event) ||
+              (originalParent && originalParent.Event) ||
+              (typeof Event === 'function' ? Event : null);
+            if (EventCtor) elem.dispatchEvent(new EventCtor('input', { bubbles: true }));
           } catch {}
         }
         return elem;
       },
     });
-    try {
-      Object.defineProperty(baseJQuery, '__tavernComposerValHookInstalled', { value: true, configurable: true });
-    } catch {}
+    return hook;
+  }
+  if (baseJQuery.valHooks) {
+    if (!usingHostJQuery) {
+      if (!baseJQuery.__tavernComposerValHookInstalled) {
+        baseJQuery.valHooks.textarea = buildComposerTextareaValHook(baseJQuery.valHooks.textarea, null, null);
+        try {
+          Object.defineProperty(baseJQuery, '__tavernComposerValHookInstalled', { value: true, configurable: true });
+        } catch {}
+      }
+    } else if (!baseJQuery.__tavernComposerValHookInstalled) {
+      let installedInHostRealm = false;
+      try {
+        if (typeof originalParent.__tavernEnsureComposerValHook === 'function') {
+          originalParent.__tavernEnsureComposerValHook(baseJQuery);
+          installedInHostRealm = Boolean(baseJQuery.__tavernComposerValHookInstalled);
+        }
+      } catch {}
+      if (!installedInHostRealm) {
+        // Bare mock parent.jQuery (no ensureHostJQuery/installPanelBridge):
+        // install a single-stage reversible hook without permanent flags or closure chaining.
+        const prev = baseJQuery.valHooks.textarea;
+        const hadOrigHook = prev && '__tavernHadOrigValHook' in prev
+          ? Boolean(prev.__tavernHadOrigValHook)
+          : Object.prototype.hasOwnProperty.call(baseJQuery.valHooks, 'textarea');
+        const origHook = prev && '__tavernHadOrigValHook' in prev ? prev.__tavernOrigValHook : prev;
+        const restoreHook = () => {
+          if (baseJQuery.valHooks && baseJQuery.valHooks.textarea === tempHook) {
+            if (hadOrigHook) baseJQuery.valHooks.textarea = origHook;
+            else delete baseJQuery.valHooks.textarea;
+          }
+        };
+        const tempHook = buildComposerTextareaValHook(origHook, isStageAlive, restoreHook);
+        try {
+          Object.defineProperty(tempHook, '__tavernHadOrigValHook', { value: hadOrigHook, configurable: true });
+          Object.defineProperty(tempHook, '__tavernOrigValHook', { value: origHook, configurable: true });
+        } catch {}
+        baseJQuery.valHooks.textarea = tempHook;
+        onStageImmediateTeardown(restoreHook);
+      }
+    }
   }
   const jQueryShim = new Proxy(baseJQuery, {
     apply(target, receiver, args){
@@ -5207,9 +5470,6 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   window.getTavernRegexes = getTavernRegexes;
   window.replaceTavernRegexes = replaceTavernRegexes;
   window.updateTavernRegexesWith = updateTavernRegexesWith;
-  window.getScriptTrees = getScriptTrees;
-  window.replaceScriptTrees = replaceScriptTrees;
-  window.updateScriptTreesWith = updateScriptTreesWith;
   window.getPresetNames = getPresetNames;
   window.getLoadedPresetName = getLoadedPresetName;
   window.getPreset = getPreset;
@@ -5248,13 +5508,22 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
 
   try {
     const parentEvents = originalParent?.SillyTavern?.getContext?.()?.eventSource;
-    if (parentEvents && originalParent !== window) {
+    if (parentEvents && originalParent !== window && typeof parentEvents.on === 'function') {
       const updated = (name, entries) => {
+        if (!isStageAlive()) return;
         WORLDBOOK_CACHE.set(name, cloneDeep(entries));
         emitLocal(eventTypes.WORLDINFO_UPDATED, [name, entries]);
       };
       parentEvents.on(eventTypes.WORLDINFO_UPDATED, updated);
-      window.addEventListener('pagehide', () => parentEvents.removeListener(eventTypes.WORLDINFO_UPDATED, updated), { once: true });
+      onStageImmediateTeardown(() => {
+        try {
+          if (typeof parentEvents.removeListener === 'function') {
+            parentEvents.removeListener(eventTypes.WORLDINFO_UPDATED, updated);
+          } else if (typeof parentEvents.off === 'function') {
+            parentEvents.off(eventTypes.WORLDINFO_UPDATED, updated);
+          }
+        } catch {}
+      });
     }
   } catch { /* Opaque floor frames use their own worldbook bridge. */ }
 

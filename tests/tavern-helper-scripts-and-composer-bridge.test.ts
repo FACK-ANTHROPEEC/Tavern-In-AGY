@@ -12,6 +12,7 @@ import { TavernStorage } from '../src/core/storage';
 import {
   buildHelperScriptsStageHtml,
   buildSandboxedSrcDoc,
+  ensureHostJQuery,
   installPanelBridge,
   replyToHelperControl,
   sanitizeHelperScriptForInlineStage,
@@ -833,9 +834,9 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     expect(th.getPresetNames()).toEqual(['DefaultPreset']);
   });
 
-  it('supports synchronous getTavernRegexes with scopedRegexes, opt.type, script tree APIs, and SillyTavern direct properties', async () => {
+  it('supports synchronous getTavernRegexes with scopedRegexes, opt.type, live sync messages, and SillyTavern direct properties', async () => {
     const srcDoc = buildSandboxedSrcDoc('<div></div>', {
-      widgetId: 'w-sync-regex-trees',
+      widgetId: 'w-sync-regex-live',
       charName: '明日方舟',
       userName: '博士',
       charWorldbookName: 'MainBook',
@@ -860,11 +861,6 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
       preset: [{ id: 'p-1', script_name: '预设正则', enabled: true, scope: 'preset' }],
       character: [{ id: 'c-1', script_name: '角色正则', enabled: true, scope: 'character' }],
     };
-    const scriptTrees: Record<string, Array<Record<string, unknown>>> = {
-      global: [{ type: 'script', id: 'g-s1', name: 'GlobalHelper', content: 'console.log("g")', enabled: true }],
-      preset: [{ type: 'script', id: 'p-s1', name: 'PresetHelper', content: 'console.log("p")', enabled: true }],
-      character: [{ type: 'script', id: 'pm-1', name: '剧情管理器', content: '// v2.8', enabled: true }],
-    };
     const controlCalls: Array<{ op: string; payload: Record<string, unknown> }> = [];
 
     const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
@@ -873,15 +869,6 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
         const sc = String(payload.scope || 'character');
         savedRegexes[sc] = Array.isArray(payload.regexes) ? (payload.regexes as Array<Record<string, unknown>>) : [];
         return { ok: true, data: { regexes: savedRegexes[sc] } };
-      }
-      if (op === 'scriptTreesGet') {
-        const tp = String(payload.type || 'character');
-        return { ok: true, data: { ok: true, type: tp, trees: scriptTrees[tp] ?? [] } };
-      }
-      if (op === 'scriptTreesReplace') {
-        const tp = String(payload.type || 'character');
-        scriptTrees[tp] = Array.isArray(payload.trees) ? (payload.trees as Array<Record<string, unknown>>) : [];
-        return { ok: true, data: { ok: true, changed: true, type: tp, trees: scriptTrees[tp] } };
       }
       return { ok: false, error: `unsupported ${op}` };
     };
@@ -1003,21 +990,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     expect(th.getWorldbookNames()).toEqual(['MainBook', 'PlotBook']);
     expect(th.getGlobalWorldbookNames()).toEqual(['PlotBook']);
 
-    // 4. getScriptTrees / replaceScriptTrees / updateScriptTreesWith
-    expect(typeof sandboxWindow.getScriptTrees).toBe('function');
-    expect(typeof sandboxWindow.replaceScriptTrees).toBe('function');
-    expect(typeof sandboxWindow.updateScriptTreesWith).toBe('function');
-    const charTrees = await th.getScriptTrees({ type: 'character' });
-    expect(charTrees).toEqual([{ type: 'script', id: 'pm-1', name: '剧情管理器', content: '// v2.8', enabled: true }]);
-    await th.updateScriptTreesWith(
-      (trees: Array<Record<string, unknown>>) =>
-        trees.map((node) => (node.id === 'pm-1' ? { ...node, content: '// v2.9' } : node)),
-      { type: 'character' },
-    );
-    expect(scriptTrees.character[0].content).toBe('// v2.9');
-    expect((await th.getScriptTrees({ type: 'char' }))[0].content).toBe('// v2.9');
-
-    // 5. SillyTavern direct properties + getContext() delegation
+    // 4. SillyTavern direct properties + getContext() delegation
     for (const key of [
       'saveChat',
       'saveChatConditional',
@@ -1048,7 +1021,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     ]);
   });
 
-  it('supports synchronous getScriptTrees().filter() via __tavernGetScriptTreesSync, Pinia 4 __VUE_* globals, and dynamic SillyTavern method forwarding', async () => {
+  it('exposes Pinia 4 __VUE_* globals only for helperRuntime and dynamically forwards SillyTavern methods including async callGenericPopup', async () => {
     // Non-helperRuntime frames must NOT pollute card widgets with __VUE_* globals
     const nonHelperDoc = buildSandboxedSrcDoc('<div></div>', {
       widgetId: 'w-non-helper-vue',
@@ -1082,9 +1055,9 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     );
     expect(nonHelperWin.__VUE_PROD_DEVTOOLS__).toBeUndefined();
 
-    // helperRuntime frames expose Pinia 4 __VUE_* globals, sync getScriptTrees, and dynamic SillyTavern forwarding
+    // helperRuntime frames expose Pinia 4 __VUE_* globals and dynamic SillyTavern forwarding
     const srcDoc = buildSandboxedSrcDoc('<div></div>', {
-      widgetId: 'w-sync-trees-st-forward',
+      widgetId: 'w-vue-and-st-forward',
       charName: '明日方舟',
       userName: '博士',
       statData: {},
@@ -1092,14 +1065,6 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     });
     const script = extractMainShimScript(srcDoc);
 
-    const listeners: Array<(evt: unknown) => void> = [];
-    const syncTreeCache: Partial<Record<'global' | 'preset' | 'character', Array<Record<string, unknown>>>> = {
-      character: [
-        { type: 'script', id: 'ark-ui', name: 'ARK_UI v6.1.6', content: '// ark', enabled: true },
-        { type: 'script', id: 'pm-v28', name: '剧情管理器v2.8', content: '// v3.23', enabled: true },
-        { type: 'script', id: 'old-disabled', name: '旧脚本', content: '// off', enabled: false },
-      ],
-    };
     const popupCalls: Array<{ content: unknown; type?: number; inputValue?: string }> = [];
     const extWrites: Array<{ chid: unknown; key: string; val: unknown }> = [];
 
@@ -1122,49 +1087,10 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
       },
     };
 
-    const controlHandler: SandboxHelperControlHandler = async ({ op, payload }) => {
-      if (op === 'scriptTreesGet') {
-        const tp = String(payload.type || 'character') as 'global' | 'preset' | 'character';
-        return {
-          ok: true,
-          data: {
-            ok: true,
-            type: tp,
-            trees: syncTreeCache[tp] ?? [{ type: 'script', id: 'p-async', name: 'PresetAsync', enabled: true }],
-          },
-        };
-      }
-      if (op === 'scriptTreesReplace') {
-        const tp = String(payload.type || 'character') as 'global' | 'preset' | 'character';
-        const nextTrees = Array.isArray(payload.trees) ? (payload.trees as Array<Record<string, unknown>>) : [];
-        syncTreeCache[tp] = nextTrees;
-        return { ok: true, data: { ok: true, changed: true, type: tp, trees: nextTrees } };
-      }
-      return { ok: false, error: `unsupported ${op}` };
-    };
-
     const parentWindow: Record<string, unknown> = {
       origin: 'https://abc.scf.usercontent.goog',
       SillyTavern: { getContext: () => parentContext },
-      __tavernGetScriptTreesSync(type: 'global' | 'preset' | 'character') {
-        return syncTreeCache[type] ? JSON.parse(JSON.stringify(syncTreeCache[type])) : undefined;
-      },
-      __tavernSetScriptTreesSync(type: 'global' | 'preset' | 'character', trees: Array<Record<string, unknown>>) {
-        syncTreeCache[type] = JSON.parse(JSON.stringify(trees));
-      },
-      postMessage(msg: unknown) {
-        if (msg && typeof msg === 'object' && (msg as Record<string, unknown>).type === 'tavern:helperControl') {
-          replyToHelperControl(
-            {
-              postMessage(reply: unknown) {
-                for (const fn of listeners) fn({ source: parentWindow, data: reply });
-              },
-            } as unknown as Window,
-            msg as Record<string, unknown>,
-            controlHandler,
-          );
-        }
-      },
+      postMessage() {},
     };
 
     const sandboxWindow: Record<string, unknown> = {
@@ -1180,9 +1106,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
         querySelectorAll: () => [],
         addEventListener: () => {},
       },
-      addEventListener(type: string, fn: (evt: unknown) => void) {
-        if (type === 'message') listeners.push(fn);
-      },
+      addEventListener: () => {},
       removeEventListener: () => {},
       setTimeout,
       clearTimeout,
@@ -1205,34 +1129,7 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     expect(sandboxWindow.__VUE_OPTIONS_API__).toBe(true);
     expect(sandboxWindow.__VUE_PROD_HYDRATION_MISMATCH_DETAILS__).toBe(false);
 
-    // 2. Synchronous getScriptTrees({ type: 'character' }).filter(...) + updateScriptTreesWith sync write-through
-    const th = sandboxWindow.TavernHelper as Record<string, any>;
-    const rawSyncTrees = th.getScriptTrees({ type: 'character' });
-    expect(Array.isArray(rawSyncTrees)).toBe(true);
-    const enabledCharTrees = (sandboxWindow.getScriptTrees as (opt?: unknown) => Array<Record<string, unknown>>)({
-      type: 'character',
-    }).filter((node) => Boolean(node.enabled));
-    expect(enabledCharTrees.map((n) => n.id)).toEqual(['ark-ui', 'pm-v28']);
-
-    // Mutating returned array does not mutate host sync cache
-    rawSyncTrees[0].name = 'MUTATED';
-    expect(th.getScriptTrees({ type: 'character' })[0].name).toBe('ARK_UI v6.1.6');
-
-    await th.updateScriptTreesWith(
-      (trees: Array<Record<string, unknown>>) =>
-        trees.map((n) => (n.id === 'pm-v28' ? { ...n, content: '// v3.24' } : n)),
-      { type: 'character' },
-    );
-    expect(
-      th.getScriptTrees({ type: 'character' }).find((n: Record<string, unknown>) => n.id === 'pm-v28')?.content,
-    ).toBe('// v3.24');
-
-    // Uncached scope ('preset') falls back cleanly to async helperControl
-    const presetFallback = th.getScriptTrees({ type: 'preset' });
-    expect(typeof presetFallback?.then).toBe('function');
-    expect(await presetFallback).toEqual([{ type: 'script', id: 'p-async', name: 'PresetAsync', enabled: true }]);
-
-    // 3. Dynamic SillyTavern & SillyTavern.getContext() forwarding
+    // 2. Dynamic SillyTavern & SillyTavern.getContext() forwarding
     const st = sandboxWindow.SillyTavern as Record<string, any>;
     expect('getWorldInfoNames' in st).toBe(true);
     expect('callGenericPopup' in st).toBe(true);
@@ -1387,5 +1284,471 @@ describe('helper script sanitization, macros, ACU/ERA aliases & injectPrompts ha
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('IS_HELPER_RUNTIME host jQuery.valHooks.textarea cross-card & reload anti-leak regression', () => {
+  type TextareaHook = {
+    get?: (elem: any) => unknown;
+    set?: (elem: any, value: unknown) => unknown;
+  };
+
+  function createMockHostJQuery(
+    textarea: { id: string; value: string; dispatchEvent: (e: any) => boolean; ownerDocument?: any },
+    opts: { hostOwned?: boolean; initialTextareaHook?: TextareaHook } = {},
+  ) {
+    const offCalls: unknown[] = [];
+    const valHooks: Record<string, TextareaHook | undefined> = {};
+    if (opts.initialTextareaHook) {
+      valHooks.textarea = opts.initialTextareaHook;
+    }
+    const jq = Object.assign(
+      function hostJQ(selector: unknown) {
+        const matched = selector === '#send_textarea' || selector === textarea ? [textarea] : [];
+        return {
+          length: matched.length,
+          0: matched[0],
+          val(next?: unknown) {
+            if (arguments.length === 0) return matched[0]?.value ?? '';
+            const el = matched[0];
+            if (el) {
+              const hook = valHooks.textarea;
+              const handled = hook && typeof hook.set === 'function' ? hook.set.call(el, el, next) : undefined;
+              if (handled === undefined) el.value = next == null ? '' : String(next);
+            }
+            return this;
+          },
+          off() {
+            offCalls.push(selector);
+            return this;
+          },
+        };
+      },
+      {
+        noConflict: vi.fn(),
+        valHooks,
+        ...(opts.hostOwned ? { __tavernHostOwned: true } : {}),
+      },
+    ) as unknown as Record<string, any> & ((sel: unknown) => any);
+    return { jq, offCalls };
+  }
+
+  function mountHelperRealm(parentWindow: Record<string, unknown>, widgetId: string) {
+    const srcDoc = buildSandboxedSrcDoc('<div></div>', {
+      widgetId,
+      charName: `Char-${widgetId}`,
+      userName: 'Doctor',
+      statData: {},
+      helperRuntime: true,
+    });
+    const script = extractMainShimScript(srcDoc);
+    const windowListeners = new Map<string, Array<(evt: unknown) => void>>();
+
+    const sandboxDoc = {
+      nodeType: 9,
+      readyState: 'complete',
+      body: { scrollHeight: 100 },
+      documentElement: { scrollHeight: 100 },
+      createElement: () => ({ nodeType: 1, appendChild() {}, insertBefore() {}, setAttribute() {}, addEventListener() {} }),
+      getElementById: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      addEventListener: () => {},
+      removeEventListener: () => {},
+    };
+
+    const realmObj: Record<string, unknown> = {
+      parent: parentWindow,
+      document: sandboxDoc,
+      closed: false,
+      addEventListener(type: string, fn: (evt: unknown) => void) {
+        if (!windowListeners.has(type)) windowListeners.set(type, []);
+        windowListeners.get(type)!.push(fn);
+      },
+      removeEventListener(type: string, fn: (evt: unknown) => void) {
+        const list = windowListeners.get(type);
+        if (!list) return;
+        const idx = list.indexOf(fn);
+        if (idx >= 0) list.splice(idx, 1);
+      },
+      dispatchEvent(evt: { type: string }) {
+        for (const fn of [...(windowListeners.get(evt.type) ?? [])]) fn(evt);
+        return true;
+      },
+      setTimeout,
+      clearTimeout,
+      console,
+    };
+    realmObj.window = realmObj;
+    realmObj.self = realmObj;
+    realmObj.globalThis = realmObj;
+
+    const ctx = vm.createContext(realmObj);
+    // Define Event inside the child VM realm so we can detect cross-realm execution or dead-realm calls
+    vm.runInContext(
+      `
+      this.__deadTrap = false;
+      this.__eventConstructCount = 0;
+      this.Event = class ChildRealmEvent {
+        constructor(type, init) {
+          this.type = type;
+          this.bubbles = Boolean(init && init.bubbles);
+          globalThis.__eventConstructCount += 1;
+          if (globalThis.__deadTrap) {
+            globalThis.__deadTrapHit = (globalThis.__deadTrapHit || 0) + 1;
+          }
+        }
+      };
+      `,
+      ctx,
+    );
+    vm.runInContext(script, ctx);
+
+    const unmount = () => {
+      realmObj.__deadTrap = true;
+      (realmObj.dispatchEvent as (e: { type: string }) => void)({ type: 'pagehide' });
+      realmObj.closed = true;
+    };
+    const silentClose = () => {
+      realmObj.__deadTrap = true;
+      realmObj.closed = true;
+    };
+
+    return {
+      ctx,
+      win: realmObj,
+      RealmFunction: vm.runInContext('Function', ctx) as FunctionConstructor,
+      getDeadTrapHits: () => Number(realmObj.__deadTrapHit || 0),
+      unmount,
+      silentClose,
+    };
+  }
+
+  it('reuses host-Realm valHooks.textarea without iframe closures across card A -> card B -> reload when ensureHostJQuery() or installPanelBridge() is used, and does not override confirm/prompt or expose removed script_trees APIs', () => {
+    const dispatched: string[] = [];
+    const hostEventCtor = class HostEvent {
+      type: string;
+      bubbles: boolean;
+      constructor(type: string, init?: { bubbles?: boolean }) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+      }
+    };
+    const hostTextarea = {
+      id: 'send_textarea',
+      value: '',
+      ownerDocument: { defaultView: { Event: hostEventCtor } },
+      dispatchEvent(evt: { type: string }) {
+        dispatched.push(evt.type);
+        return true;
+      },
+    };
+
+    // --- Path 1: Host has already run ensureHostJQuery() ---
+    const { jq: hostJQ } = createMockHostJQuery(hostTextarea, { hostOwned: true });
+    let parentConfirmCalls = 0;
+    let parentPromptCalls = 0;
+    const hostWin: Record<string, unknown> = {
+      $: hostJQ,
+      jQuery: hostJQ,
+      Event: hostEventCtor,
+      confirm: () => {
+        parentConfirmCalls += 1;
+        return true;
+      },
+      prompt: () => {
+        parentPromptCalls += 1;
+        return 'from-host';
+      },
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (hostWin.document as Record<string, unknown>).defaultView = hostWin;
+    hostTextarea.ownerDocument = hostWin.document as any;
+
+    vi.stubGlobal('window', hostWin);
+    vi.stubGlobal('document', hostWin.document);
+    try {
+      ensureHostJQuery();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(hostJQ.__tavernComposerValHookInstalled).toBe(true);
+    expect(typeof hostWin.__tavernEnsureComposerValHook).toBe('function');
+    const hostHook = hostJQ.valHooks.textarea;
+    expect(hostHook?.set).toBeTypeOf('function');
+    expect(hostHook!.set instanceof Function).toBe(true);
+
+    // Card A mounts
+    const cardA = mountHelperRealm(hostWin, 'card-a-stage-1');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.__tavernTempValHookState).toBeUndefined();
+
+    // Verify removed APIs are NOT exposed and window.confirm/prompt are NOT forwarded to parent
+    const thA = cardA.win.TavernHelper as Record<string, unknown>;
+    expect('getScriptTrees' in cardA.win).toBe(false);
+    expect('replaceScriptTrees' in cardA.win).toBe(false);
+    expect('updateScriptTreesWith' in cardA.win).toBe(false);
+    expect('getScriptTrees' in thA).toBe(false);
+    expect('replaceScriptTrees' in thA).toBe(false);
+    expect('updateScriptTreesWith' in thA).toBe(false);
+    expect(cardA.win.confirm).toBeUndefined();
+    expect(cardA.win.prompt).toBeUndefined();
+    expect(parentConfirmCalls).toBe(0);
+    expect(parentPromptCalls).toBe(0);
+
+    (cardA.win.$ as (sel: string) => any)('#send_textarea').val('from-card-a');
+    expect(hostTextarea.value).toBe('from-card-a');
+    expect(dispatched).toEqual(['input']);
+
+    // Unmount Card A -> switch to Card B -> reload Card B
+    cardA.unmount();
+    const cardB = mountHelperRealm(hostWin, 'card-b-stage-1');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.valHooks.textarea.set instanceof cardA.RealmFunction).toBe(false);
+
+    cardB.unmount();
+    const cardBReload = mountHelperRealm(hostWin, 'card-b-stage-2');
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    expect(hostJQ.__tavernTempValHookState).toBeUndefined();
+
+    (cardBReload.win.$ as (sel: string) => any)('#send_textarea').val('from-card-b-reloaded');
+    expect(hostTextarea.value).toBe('from-card-b-reloaded');
+    expect(dispatched).toEqual(['input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardB.getDeadTrapHits()).toBe(0);
+
+    // Unmount Card B Reload -> host hook remains purely in host Realm with zero dead iframe closures
+    cardBReload.unmount();
+    expect(hostJQ.valHooks.textarea).toBe(hostHook);
+    hostJQ('#send_textarea').val('after-all-unmount');
+    expect(hostTextarea.value).toBe('after-all-unmount');
+    expect(dispatched).toEqual(['input', 'input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardBReload.getDeadTrapHits()).toBe(0);
+
+    // --- Path 2: Bare host jQuery paired with installPanelBridge() delegates to host Realm ---
+    dispatched.length = 0;
+    const { jq: bridgedJQ } = createMockHostJQuery(hostTextarea, { hostOwned: false });
+    const bridgedHostWin: Record<string, unknown> = {
+      $: bridgedJQ,
+      jQuery: bridgedJQ,
+      Event: hostEventCtor,
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (bridgedHostWin.document as Record<string, unknown>).defaultView = bridgedHostWin;
+    hostTextarea.ownerDocument = bridgedHostWin.document as any;
+
+    let teardownBridge!: () => void;
+    vi.stubGlobal('window', bridgedHostWin);
+    vi.stubGlobal('document', bridgedHostWin.document);
+    try {
+      const dummyFrame = { contentWindow: null } as unknown as HTMLIFrameElement;
+      teardownBridge = installPanelBridge(dummyFrame);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect(typeof bridgedHostWin.__tavernEnsureComposerValHook).toBe('function');
+
+    const card = mountHelperRealm(bridgedHostWin, 'bridged-card-a');
+    expect(bridgedJQ.__tavernComposerValHookInstalled).toBe(true);
+    expect(bridgedJQ.__tavernTempValHookState).toBeUndefined();
+    expect(bridgedJQ.valHooks.textarea.set instanceof Function).toBe(true);
+    expect(bridgedJQ.valHooks.textarea.set instanceof card.RealmFunction).toBe(false);
+
+    (card.win.$ as (sel: string) => any)('#send_textarea').val('via-host-delegation');
+    expect(hostTextarea.value).toBe('via-host-delegation');
+    expect(dispatched).toEqual(['input']);
+
+    card.unmount();
+    vi.stubGlobal('window', bridgedHostWin);
+    vi.stubGlobal('document', bridgedHostWin.document);
+    try {
+      teardownBridge();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+    expect('__tavernEnsureComposerValHook' in bridgedHostWin).toBe(false);
+  });
+
+  it('uses single-stage reversible temp valHooks on bare parent.jQuery without permanent flags or closure chaining across overlapping card switch, sandbox reload, silent close, and full teardown', () => {
+    const dispatched: string[] = [];
+    const origSetCalls: Array<{ id: string; value: unknown }> = [];
+    const hostEventCtor = class HostEvent {
+      type: string;
+      bubbles: boolean;
+      constructor(type: string, init?: { bubbles?: boolean }) {
+        this.type = type;
+        this.bubbles = Boolean(init?.bubbles);
+      }
+    };
+    const hostTextarea = {
+      id: 'send_textarea',
+      value: '',
+      ownerDocument: { defaultView: { Event: hostEventCtor } },
+      dispatchEvent(evt: { type: string }) {
+        dispatched.push(evt.type);
+        return true;
+      },
+    };
+    const origTextareaHook: TextareaHook = {
+      set(elem: any, value: unknown) {
+        origSetCalls.push({ id: elem?.id ?? '', value });
+        return undefined;
+      },
+    };
+
+    // Bare parent.jQuery WITHOUT ensureHostJQuery() and WITHOUT __tavernEnsureComposerValHook
+    const { jq: bareJQ } = createMockHostJQuery(hostTextarea, {
+      hostOwned: false,
+      initialTextareaHook: origTextareaHook,
+    });
+    const bareHostWin: Record<string, unknown> = {
+      $: bareJQ,
+      jQuery: bareJQ,
+      Event: hostEventCtor,
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: (id: string) => (id === 'send_textarea' ? hostTextarea : null),
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (bareHostWin.document as Record<string, unknown>).defaultView = bareHostWin;
+    hostTextarea.ownerDocument = bareHostWin.document as any;
+
+    // 1. Mount Card A on bare parent.jQuery -> must NOT set permanent __tavernComposerValHookInstalled or state object
+    const cardA = mountHelperRealm(bareHostWin, 'bare-card-a');
+    expect(bareJQ.__tavernComposerValHookInstalled).toBeUndefined();
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+    expect(bareJQ.valHooks.textarea).not.toBe(origTextareaHook);
+    expect(bareJQ.valHooks.textarea.__tavernOrigValHook).toBe(origTextareaHook);
+
+    (cardA.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-a');
+    expect(hostTextarea.value).toBe('bare-from-a');
+    expect(dispatched).toEqual(['input']);
+    expect(origSetCalls).toEqual([{ id: 'send_textarea', value: 'bare-from-a' }]);
+
+    // 2. Overlapping card switch: Card B mounts BEFORE Card A unmounts, directly unwrapping origTextareaHook without chaining Card A
+    const cardB = mountHelperRealm(bareHostWin, 'bare-card-b');
+    cardA.unmount();
+
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+    expect(bareJQ.valHooks.textarea.set instanceof cardA.RealmFunction).toBe(false);
+    expect(bareJQ.valHooks.textarea.set instanceof cardB.RealmFunction).toBe(true);
+    expect(bareJQ.valHooks.textarea.__tavernOrigValHook).toBe(origTextareaHook);
+
+    (cardB.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-b');
+    expect(hostTextarea.value).toBe('bare-from-b');
+    expect(dispatched).toEqual(['input', 'input']);
+    expect(origSetCalls).toEqual([
+      { id: 'send_textarea', value: 'bare-from-a' },
+      { id: 'send_textarea', value: 'bare-from-b' },
+    ]);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+
+    // 3. Unmount Card B -> must cleanly restore original valHooks.textarea
+    cardB.unmount();
+    expect(bareJQ.valHooks.textarea).toBe(origTextareaHook);
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+
+    // 4. Sandbox reload (Card B2) -> must NOT skip installation due to a stale flag
+    const cardBReload = mountHelperRealm(bareHostWin, 'bare-card-b-reload');
+    expect(bareJQ.valHooks.textarea).not.toBe(origTextareaHook);
+    (cardBReload.win.$ as (sel: string) => any)('#send_textarea').val('bare-from-b-reload');
+    expect(hostTextarea.value).toBe('bare-from-b-reload');
+    expect(dispatched).toEqual(['input', 'input', 'input']);
+    expect(cardA.getDeadTrapHits()).toBe(0);
+    expect(cardB.getDeadTrapHits()).toBe(0);
+
+    // Full teardown restores everything cleanly
+    cardBReload.unmount();
+    expect(bareJQ.valHooks.textarea).toBe(origTextareaHook);
+    expect('__tavernTempValHookState' in bareJQ).toBe(false);
+
+    // 5. Bare parent.jQuery with NO original valHooks.textarea + silent close (no pagehide fired)
+    const { jq: emptyBareJQ } = createMockHostJQuery(hostTextarea, { hostOwned: false });
+    expect('textarea' in emptyBareJQ.valHooks).toBe(false);
+    const emptyHostWin: Record<string, unknown> = {
+      ...bareHostWin,
+      $: emptyBareJQ,
+      jQuery: emptyBareJQ,
+    };
+    const cardC = mountHelperRealm(emptyHostWin, 'bare-card-c');
+    expect('textarea' in emptyBareJQ.valHooks).toBe(true);
+
+    // Silently close Card C without firing pagehide; next valHooks call must self-detach and not run dead Card C closure
+    cardC.silentClose();
+    dispatched.length = 0;
+    const silentRes = emptyBareJQ.valHooks.textarea.set(hostTextarea, 'after-silent-close');
+    expect(silentRes).toBeUndefined();
+    expect('textarea' in emptyBareJQ.valHooks).toBe(false);
+    expect('__tavernTempValHookState' in emptyBareJQ).toBe(false);
+    expect(dispatched).toEqual([]);
+    expect(cardC.getDeadTrapHits()).toBe(0);
+  });
+
+  it('keeps shared waitGlobalInitialized pending entry alive for iframe B when iframe A unmounts early, and cleans up once the last waiter exits', async () => {
+    const sharedHostWin: Record<string, unknown> = {
+      document: {
+        nodeType: 9,
+        defaultView: null as unknown,
+        getElementById: () => null,
+        querySelectorAll: () => [],
+      },
+      postMessage() {},
+    };
+    (sharedHostWin.document as Record<string, unknown>).defaultView = sharedHostWin;
+
+    const frameA = mountHelperRealm(sharedHostWin, 'wait-global-a');
+    const frameB = mountHelperRealm(sharedHostWin, 'wait-global-b');
+    const framePublisher = mountHelperRealm(sharedHostWin, 'wait-global-pub');
+
+    const waitA1 = (frameA.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+    // Duplicate wait on the same name from iframe A must only increment waiters once
+    const waitA2 = (frameA.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+    const waitB = (frameB.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('SharedPlotApi');
+
+    const pendingMap = sharedHostWin.__TAVERN_PENDING_GLOBALS__ as Map<string, { waiters: number }>;
+    expect(typeof pendingMap?.get).toBe('function');
+    expect(pendingMap.get('SharedPlotApi')?.waiters).toBe(2);
+
+    // Unmount iframe A before SharedPlotApi is initialized: pending entry must survive for iframe B!
+    frameA.unmount();
+    expect(pendingMap.has('SharedPlotApi')).toBe(true);
+    expect(pendingMap.get('SharedPlotApi')?.waiters).toBe(1);
+
+    // Publisher initializes SharedPlotApi -> iframe B must resolve cleanly (not hang!) and dead iframe A must not be written
+    const apiPayload = { version: '3.24', ready: true };
+    (framePublisher.win.initializeGlobal as (name: string, val: unknown) => void)('SharedPlotApi', apiPayload);
+
+    await expect(waitB).resolves.toEqual(apiPayload);
+    await expect(waitA1).resolves.toEqual(apiPayload);
+    await expect(waitA2).resolves.toEqual(apiPayload);
+    expect(frameB.win.SharedPlotApi).toEqual(apiPayload);
+    expect('SharedPlotApi' in frameA.win).toBe(false);
+    expect(pendingMap.has('SharedPlotApi')).toBe(false);
+
+    // Unresolved wait: when the last waiter exits, the pending entry and empty bare-host maps are cleaned up
+    void (frameB.win.waitGlobalInitialized as (name: string) => Promise<unknown>)('OrphanApi');
+    expect(pendingMap.get('OrphanApi')?.waiters).toBe(1);
+    frameB.unmount();
+    expect(pendingMap.has('OrphanApi')).toBe(false);
+
+    framePublisher.unmount();
+    expect('__TAVERN_SHARED_GLOBALS__' in sharedHostWin).toBe(false);
+    expect('__TAVERN_PENDING_GLOBALS__' in sharedHostWin).toBe(false);
   });
 });

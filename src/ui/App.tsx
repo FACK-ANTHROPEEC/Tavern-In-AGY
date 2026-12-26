@@ -129,14 +129,6 @@ const ST_POPUP_RESULT = {
   CANCELLED: null,
 } as const;
 
-type ScriptTreeScope = 'global' | 'preset' | 'character';
-
-function normalizeScriptTreeScope(raw: string): ScriptTreeScope | null {
-  if (raw === 'global' || raw === 'preset' || raw === 'character') return raw;
-  if (raw === 'char' || raw === 'scoped') return 'character';
-  return null;
-}
-
 function extractPopupMessageText(content: unknown): string {
   if (content == null) return '';
   if (typeof content === 'string') {
@@ -1043,30 +1035,28 @@ export function AppView() {
   const [scriptModal, setScriptModal] = useState<{
     kind: 'confirm' | 'prompt' | 'notice';
     message: string;
-    defaultValue?: string;
-    replayTarget: HTMLElement | null;
-    asyncResolve?: (val: unknown) => void;
+    asyncResolve: (val: unknown) => void;
   } | null>(null);
   const [scriptPromptDraft, setScriptPromptDraft] = useState('');
   const scriptModalDialog = useRef<HTMLDialogElement>(null);
-  const lastUserClickRef = useRef<{ element: HTMLElement; at: number } | null>(null);
-  const replayingScriptModalRef = useRef(false);
-  const approvedConfirmMapRef = useRef(new Map<string, number>());
-  const approvedPromptMapRef = useRef(new Map<string, { value: string; expiresAt: number }>());
+  const activeScriptModalRef = useRef<typeof scriptModal>(null);
+  activeScriptModalRef.current = scriptModal;
   const openOrReplaceScriptModal = useCallback(
     (
       next: {
         kind: 'confirm' | 'prompt' | 'notice';
         message: string;
-        defaultValue?: string;
-        replayTarget: HTMLElement | null;
-        asyncResolve?: (val: unknown) => void;
+        asyncResolve: (val: unknown) => void;
       } | null,
     ) => {
       setScriptModal((prev) => {
-        if (prev?.asyncResolve && prev !== next) {
+        if (prev && prev !== next) {
           prev.asyncResolve(
-            prev.kind === 'prompt' ? null : prev.kind === 'notice' ? 1 : 0,
+            prev.kind === 'prompt'
+              ? ST_POPUP_RESULT.CANCELLED
+              : prev.kind === 'notice'
+                ? ST_POPUP_RESULT.AFFIRMATIVE
+                : ST_POPUP_RESULT.NEGATIVE,
           );
         }
         return next;
@@ -1075,106 +1065,29 @@ export function AppView() {
     [],
   );
   useEffect(() => {
-    if (scriptModal && scriptModalDialog.current && !scriptModalDialog.current.open) {
-      scriptModalDialog.current.showModal();
+    const dialog = scriptModalDialog.current;
+    if (scriptModal && dialog && !dialog.open) {
+      if (typeof dialog.showModal === 'function') {
+        dialog.showModal();
+      } else {
+        dialog.setAttribute('open', '');
+      }
     }
   }, [scriptModal]);
-  useLayoutEffect(() => {
-    const onCaptureClick = (evt: MouseEvent) => {
-      if (replayingScriptModalRef.current) return;
-      const path = typeof evt.composedPath === 'function' ? evt.composedPath() : [];
-      if (scriptModalDialog.current && path.includes(scriptModalDialog.current)) return;
-      let clickable: HTMLElement | null = null;
-      for (const node of path) {
-        if (node instanceof HTMLElement) {
-          if (!clickable) clickable = node;
-          if (node.matches('button, a, [role="button"], input[type="button"], input[type="submit"], summary')) {
-            clickable = node;
-            break;
-          }
-        }
-      }
-      if (!clickable && evt.target instanceof HTMLElement) {
-        clickable = evt.target;
-      }
-      if (clickable) {
-        lastUserClickRef.current = { element: clickable, at: Date.now() };
-      }
-    };
-    window.addEventListener('pointerdown', onCaptureClick, true);
-    window.addEventListener('click', onCaptureClick, true);
-
-    const nativeAlert = typeof window.alert === 'function' ? window.alert.bind(window) : null;
-    const nativeConfirm = typeof window.confirm === 'function' ? window.confirm.bind(window) : null;
-    const nativePrompt = typeof window.prompt === 'function' ? window.prompt.bind(window) : null;
-    const isSandboxedHost = () => !companionMode;
-    const captureReplayTarget = (): HTMLElement | null => {
-      const rec = lastUserClickRef.current;
-      if (!rec || Date.now() - rec.at > 15_000) return null;
-      return rec.element.isConnected ? rec.element : null;
-    };
-
-    window.alert = (rawMsg?: unknown) => {
-      const message = rawMsg == null ? '' : String(rawMsg);
-      if (isSandboxedHost() || !nativeAlert) {
-        setHelperNotice(message);
-        return;
-      }
-      const start = performance.now();
-      nativeAlert(message);
-      if (performance.now() - start < 15 && window.self !== window.top) {
-        setHelperNotice(message);
-      }
-    };
-
-    window.confirm = (rawMsg?: string): boolean => {
-      const message = rawMsg == null ? '' : String(rawMsg);
-      const now = Date.now();
-      const approvedUntil = approvedConfirmMapRef.current.get(message);
-      if (approvedUntil && approvedUntil > now) {
-        approvedConfirmMapRef.current.delete(message);
-        return true;
-      }
-      if (!isSandboxedHost() && nativeConfirm) {
-        const start = performance.now();
-        const res = nativeConfirm(message);
-        if (res || performance.now() - start >= 15 || window.self === window.top) {
-          return res;
-        }
-      }
-      openOrReplaceScriptModal({ kind: 'confirm', message, replayTarget: captureReplayTarget() });
-      return false;
-    };
-
-    window.prompt = (rawMsg?: string, rawDefault?: string): string | null => {
-      const message = rawMsg == null ? '' : String(rawMsg);
-      const defaultValue = rawDefault == null ? '' : String(rawDefault);
-      const now = Date.now();
-      const approved = approvedPromptMapRef.current.get(message);
-      if (approved && approved.expiresAt > now) {
-        approvedPromptMapRef.current.delete(message);
-        return approved.value;
-      }
-      if (!isSandboxedHost() && nativePrompt) {
-        const start = performance.now();
-        const res = nativePrompt(message, defaultValue);
-        if (res !== null || performance.now() - start >= 15 || window.self === window.top) {
-          return res;
-        }
-      }
-      setScriptPromptDraft(defaultValue);
-      openOrReplaceScriptModal({ kind: 'prompt', message, defaultValue, replayTarget: captureReplayTarget() });
-      return null;
-    };
-
+  useEffect(() => {
     return () => {
-      window.removeEventListener('pointerdown', onCaptureClick, true);
-      window.removeEventListener('click', onCaptureClick, true);
-      if (nativeAlert) window.alert = nativeAlert;
-      if (nativeConfirm) window.confirm = nativeConfirm;
-      if (nativePrompt) window.prompt = nativePrompt;
+      const pending = activeScriptModalRef.current;
+      if (pending) {
+        pending.asyncResolve(
+          pending.kind === 'prompt'
+            ? ST_POPUP_RESULT.CANCELLED
+            : pending.kind === 'notice'
+              ? ST_POPUP_RESULT.AFFIRMATIVE
+              : ST_POPUP_RESULT.NEGATIVE,
+        );
+      }
     };
-  }, [companionMode, openOrReplaceScriptModal]);
+  }, []);
   const [enhancedConfirmOpen, setEnhancedConfirmOpen] = useState(false);
   const [enhancedConfirmBusy, setEnhancedConfirmBusy] = useState(false);
   const [subagentSwitching, setSubagentSwitching] = useState(false);
@@ -1216,48 +1129,6 @@ export function AppView() {
       options?: { throwOnError?: boolean; timeout?: number },
     ) => Promise<BootstrapData | undefined>) | null
   >(null);
-  const scriptTreesCacheRef = useRef<
-    Partial<Record<ScriptTreeScope, Array<Record<string, unknown>>>>
-  >({});
-  useLayoutEffect(() => {
-    const host = window as Window & {
-      __tavernGetScriptTreesSync?: (
-        type: 'global' | 'preset' | 'character',
-      ) => Array<Record<string, unknown>> | undefined;
-      __tavernSetScriptTreesSync?: (
-        type: 'global' | 'preset' | 'character',
-        trees: Array<Record<string, unknown>>,
-      ) => void;
-    };
-    host.__tavernGetScriptTreesSync = (type: 'global' | 'preset' | 'character') => {
-      const scope = normalizeScriptTreeScope(String(type ?? ''));
-      if (!scope) return undefined;
-      const cached = scriptTreesCacheRef.current[scope];
-      return cached ? structuredClone(cached) : undefined;
-    };
-    host.__tavernSetScriptTreesSync = (
-      type: 'global' | 'preset' | 'character',
-      trees: Array<Record<string, unknown>>,
-    ) => {
-      const scope = normalizeScriptTreeScope(String(type ?? ''));
-      if (scope && Array.isArray(trees)) {
-        scriptTreesCacheRef.current[scope] = structuredClone(trees);
-      }
-    };
-    return () => {
-      delete host.__tavernGetScriptTreesSync;
-      delete host.__tavernSetScriptTreesSync;
-    };
-  }, []);
-  const scriptReloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  useEffect(() => {
-    return () => {
-      if (scriptReloadTimerRef.current !== null) {
-        clearTimeout(scriptReloadTimerRef.current);
-        scriptReloadTimerRef.current = null;
-      }
-    };
-  }, []);
   const collectAvailableWorldbookNames = useCallback((overrideData?: BootstrapData | null): string[] => {
     const curData = overrideData ?? latestDataForProxyRef.current;
     const curFrontend = frontendRef.current;
@@ -1434,7 +1305,6 @@ export function AppView() {
   const handleHelperControl = useCallback<SandboxHelperControlHandler>(async ({ op, payload }) => {
     const app = appRef.current;
     if (!app) return { ok: false, error: '侧栏尚未连接后端服务' };
-    const opName: string = op;
 
     try {
       if (op === 'regexGet') {
@@ -1653,52 +1523,6 @@ export function AppView() {
         if (res?.isError) return { ok: false, error: '重命名预设失败' };
         scheduleBootstrapSync();
         return { ok: true, data: { ok: true, ...sc } };
-      }
-      if (opName === 'scriptTreesGet') {
-        const rawType = String(payload.type ?? 'character');
-        const scriptType: ScriptTreeScope =
-          rawType === 'global' || rawType === 'preset' ? rawType : 'character';
-        const res = await callAppTool(app, 'story_app_get_script_trees', { type: scriptType });
-        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
-        if (!res?.isError && Array.isArray(sc.trees)) {
-          scriptTreesCacheRef.current[scriptType] = structuredClone(
-            sc.trees as Array<Record<string, unknown>>,
-          );
-        }
-        return res?.isError ? { ok: false, error: '读取脚本列表失败' } : { ok: true, data: sc };
-      }
-      if (opName === 'scriptTreesReplace') {
-        const rawType = String(payload.type ?? 'character');
-        const scriptType: ScriptTreeScope =
-          rawType === 'global' || rawType === 'preset' ? rawType : 'character';
-        const rawTrees = Array.isArray(payload.trees)
-          ? (payload.trees as Array<Record<string, unknown>>)
-          : [];
-        const serialized = JSON.stringify(rawTrees);
-        let replaceArgs: Record<string, unknown>;
-        if (serialized.length > 240_000) {
-          const staged = await stageUploadTextWithApp(app, serialized, '助手脚本', setStatusMsg);
-          if (!staged) return { ok: false, error: '助手脚本分片上传失败' };
-          replaceArgs = { type: scriptType, ...staged, receiptOnly: true };
-        } else {
-          replaceArgs = { type: scriptType, trees: rawTrees, receiptOnly: true };
-        }
-        const res = await callAppTool(app, 'story_app_replace_script_trees', replaceArgs);
-        const sc = (res?.structuredContent ?? {}) as Record<string, unknown>;
-        if (res?.isError) return { ok: false, error: '保存脚本失败' };
-        scriptTreesCacheRef.current[scriptType] = structuredClone(rawTrees);
-        if (sc.changed) {
-          scheduleBootstrapSync();
-          if (scriptReloadTimerRef.current !== null) {
-            clearTimeout(scriptReloadTimerRef.current);
-          }
-          scriptReloadTimerRef.current = setTimeout(() => {
-            scriptReloadTimerRef.current = null;
-            setFrontendRetry((r) => r + 1);
-            setRuntimeRevision((r) => r + 1);
-          }, 50);
-        }
-        return { ok: true, data: { ...sc, trees: rawTrees } };
       }
       return { ok: false, error: `未知控制操作: ${String(op)}` };
     } catch (err) {
@@ -3907,8 +3731,6 @@ export function AppView() {
           openOrReplaceScriptModal({
             kind,
             message,
-            ...(kind === 'prompt' ? { defaultValue: initialDraft } : {}),
-            replayTarget: null,
             asyncResolve: settle,
           });
         });
@@ -4504,53 +4326,6 @@ export function AppView() {
       (s) => s.enabled && isProseBeautifierScript(s.content),
     );
   }, [frontend]);
-
-  const prevScriptTreesScopeRef = useRef<{ cardId?: string; presetId?: string }>({});
-  const hasHydratedBootstrap = Boolean(data && !data.panelPreview);
-  useEffect(() => {
-    if (!hasHydratedBootstrap) return;
-    const app = appRef.current;
-    if (!app) return;
-    const curCardId = activeCard?.id;
-    const curPresetId = activePreset?.id;
-    if (prevScriptTreesScopeRef.current.cardId !== curCardId) {
-      delete scriptTreesCacheRef.current.character;
-    }
-    if (prevScriptTreesScopeRef.current.presetId !== curPresetId) {
-      delete scriptTreesCacheRef.current.preset;
-    }
-    prevScriptTreesScopeRef.current = { cardId: curCardId, presetId: curPresetId };
-
-    let cancelled = false;
-    const scopes: ScriptTreeScope[] = ['global', 'preset', 'character'];
-    void Promise.all(
-      scopes.map(async (scope) => {
-        if (scope === 'character' && !curCardId) {
-          if (!cancelled) scriptTreesCacheRef.current.character = [];
-          return;
-        }
-        if (scope === 'preset' && !curPresetId) {
-          if (!cancelled) scriptTreesCacheRef.current.preset = [];
-          return;
-        }
-        try {
-          const res = await callAppTool(app, 'story_app_get_script_trees', { type: scope });
-          if (cancelled || res?.isError) return;
-          const sc = (res?.structuredContent ?? {}) as { trees?: unknown };
-          if (Array.isArray(sc.trees)) {
-            scriptTreesCacheRef.current[scope] = structuredClone(
-              sc.trees as Array<Record<string, unknown>>,
-            );
-          }
-        } catch {
-          // ignore transient fetch errors; async fallback via helperControl remains available
-        }
-      }),
-    );
-    return () => {
-      cancelled = true;
-    };
-  }, [hasHydratedBootstrap, activeCard?.id, activePreset?.id, enabledHelperSig, frontendRetry]);
 
   // Auto-load global, preset and character helpers into the same background sandbox.
   useEffect(() => {
@@ -5420,10 +5195,15 @@ export function AppView() {
           }
           className="card-box helper-notice"
           onClose={() => {
+            if (scriptModalDialog.current?.open) return;
             setScriptModal((prev) => {
-              if (prev?.asyncResolve) {
+              if (prev) {
                 prev.asyncResolve(
-                  prev.kind === 'prompt' ? null : prev.kind === 'notice' ? 1 : 0,
+                  prev.kind === 'prompt'
+                    ? ST_POPUP_RESULT.CANCELLED
+                    : prev.kind === 'notice'
+                      ? ST_POPUP_RESULT.AFFIRMATIVE
+                      : ST_POPUP_RESULT.NEGATIVE,
                 );
               }
               return null;
@@ -5451,26 +5231,11 @@ export function AppView() {
               onKeyDown={(e) => {
                 if (e.key === 'Enter') {
                   e.preventDefault();
-                  const modal = scriptModal;
-                  const value = scriptPromptDraft;
-                  if (modal.asyncResolve) {
-                    modal.asyncResolve(value);
-                    scriptModalDialog.current?.close();
-                    setScriptModal(null);
-                    return;
+                  scriptModal.asyncResolve(scriptPromptDraft);
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
                   }
-                  approvedPromptMapRef.current.set(modal.message, { value, expiresAt: Date.now() + 20_000 });
-                  scriptModalDialog.current?.close();
                   setScriptModal(null);
-                  window.setTimeout(() => {
-                    const target = modal.replayTarget;
-                    if (target && target.isConnected && !('disabled' in target && (target as HTMLButtonElement).disabled)) {
-                      replayingScriptModalRef.current = true;
-                      try { target.click(); } finally { replayingScriptModalRef.current = false; }
-                    } else {
-                      setStatusMsg('已记录输入内容（20 秒内有效），请再次点击原按钮完成操作');
-                    }
-                  }, 0);
                 }
               }}
             />
@@ -5481,11 +5246,14 @@ export function AppView() {
                 type="button"
                 className="btn"
                 onClick={() => {
-                  const modal = scriptModal;
-                  if (modal.asyncResolve) {
-                    modal.asyncResolve(modal.kind === 'prompt' ? null : 0);
+                  scriptModal.asyncResolve(
+                    scriptModal.kind === 'prompt'
+                      ? ST_POPUP_RESULT.CANCELLED
+                      : ST_POPUP_RESULT.NEGATIVE,
+                  );
+                  if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                    scriptModalDialog.current.close();
                   }
-                  scriptModalDialog.current?.close();
                   setScriptModal(null);
                 }}
               >
@@ -5496,36 +5264,13 @@ export function AppView() {
               type="button"
               className="btn btn-primary"
               onClick={() => {
-                const modal = scriptModal;
-                if (modal.asyncResolve) {
-                  modal.asyncResolve(modal.kind === 'prompt' ? scriptPromptDraft : 1);
-                  scriptModalDialog.current?.close();
-                  setScriptModal(null);
-                  return;
+                scriptModal.asyncResolve(
+                  scriptModal.kind === 'prompt' ? scriptPromptDraft : ST_POPUP_RESULT.AFFIRMATIVE,
+                );
+                if (scriptModalDialog.current?.open && typeof scriptModalDialog.current.close === 'function') {
+                  scriptModalDialog.current.close();
                 }
-                if (modal.kind === 'confirm') {
-                  approvedConfirmMapRef.current.set(modal.message, Date.now() + 20_000);
-                } else if (modal.kind === 'prompt') {
-                  approvedPromptMapRef.current.set(modal.message, {
-                    value: scriptPromptDraft,
-                    expiresAt: Date.now() + 20_000,
-                  });
-                }
-                scriptModalDialog.current?.close();
                 setScriptModal(null);
-                window.setTimeout(() => {
-                  const target = modal.replayTarget;
-                  if (target && target.isConnected && !('disabled' in target && (target as HTMLButtonElement).disabled)) {
-                    replayingScriptModalRef.current = true;
-                    try { target.click(); } finally { replayingScriptModalRef.current = false; }
-                  } else {
-                    setStatusMsg(
-                      modal.kind === 'confirm'
-                        ? '已授权确认（20 秒内有效），请再次点击原按钮继续执行'
-                        : '已记录输入内容（20 秒内有效），请再次点击原按钮完成操作',
-                    );
-                  }
-                }, 0);
               }}
             >
               {scriptModal.kind === 'confirm'
@@ -5802,7 +5547,7 @@ export function AppView() {
         </>
       )}
       {(tab === 'chat' || panelScope) && (() => {
-        const showOpeningCard = tab === 'chat' && hiddenFloors === 0 && Boolean(activeCard && opening);
+        const showOpeningChrome = tab === 'chat' && hiddenFloors === 0 && Boolean(activeCard && opening);
         const allOpeningGreetings = activeCard
           ? (activeCard.allGreetings && activeCard.allGreetings.length > 0
               ? activeCard.allGreetings
@@ -5846,13 +5591,13 @@ export function AppView() {
               </button>
             )}
 
-            {/* Keep #chat > .mes[mesid="0"] .mes_text alive at the #0 opening slot across tab switches & scroll windows. */}
-            {(showOpeningCard || panelScope) && (
+            {/* Keep #chat > .mes[mesid="0"] .mes_text alive & visible in chat even when hiddenFloors > 0. */}
+            {(showOpeningChrome || panelScope) && (
               <div
-                className={showOpeningCard ? 'story-paper' : 'st-compat-opening-shell'}
-                style={tab === 'chat' && hiddenFloors === 0 ? undefined : { display: 'none' }}
+                className={showOpeningChrome ? 'story-paper' : 'st-compat-opening-shell'}
+                style={tab === 'chat' ? undefined : { display: 'none' }}
               >
-                {showOpeningCard && activeCard && (
+                {showOpeningChrome && activeCard && (
                   <div className="row">
                     <span className="muted">#0 · 开场白 · {activeCard.name}</span>
                     <div className="floor-actions floor-actions-visible">
@@ -5920,7 +5665,7 @@ export function AppView() {
                     </div>
                   )}
 
-                  {showOpeningCard && activeCard && (
+                  {showOpeningChrome && activeCard && (
                     editingOpening ? (
                       <textarea
                         className="textarea"
@@ -5971,7 +5716,7 @@ export function AppView() {
                   )}
                 </div>
 
-                {showOpeningCard && allOpeningGreetings.length > 1 && (
+                {showOpeningChrome && allOpeningGreetings.length > 1 && (
                   <div className="greeting-swipe-bar">
                     <button
                       className="btn btn-xs"
