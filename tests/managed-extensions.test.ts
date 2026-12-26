@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
@@ -1875,6 +1876,224 @@ function findLocalChromeBinary(): string | null {
   return null;
 }
 
+interface MinimalCdpSocket {
+  send(text: string): void;
+  close(): void;
+}
+
+function encodeMaskedWsFrame(opcode: number, payload: Buffer): Buffer {
+  const len = payload.length;
+  let headerLen = 2;
+  if (len >= 126 && len <= 0xffff) headerLen += 2;
+  else if (len > 0xffff) headerLen += 8;
+
+  const maskKey = crypto.randomBytes(4);
+  const frame = Buffer.allocUnsafe(headerLen + 4 + len);
+  frame[0] = 0x80 | (opcode & 0x0f);
+  if (len < 126) {
+    frame[1] = 0x80 | len;
+  } else if (len <= 0xffff) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(len, 2);
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(len), 2);
+  }
+  maskKey.copy(frame, headerLen);
+  for (let i = 0; i < len; i += 1) {
+    frame[headerLen + 4 + i] = payload[i] ^ maskKey[i & 3];
+  }
+  return frame;
+}
+
+/**
+ * Zero-dependency RFC 6455 loopback client fallback for Node 20 CI where
+ * globalThis.WebSocket is not exposed by default.
+ */
+function openRawCdpSocket(
+  wsUrl: string,
+  onMessage: (text: string) => void,
+): Promise<MinimalCdpSocket> {
+  return new Promise((resolve, reject) => {
+    const parsed = new URL(wsUrl);
+    const wsKey = crypto.randomBytes(16).toString('base64');
+    const expectedAccept = crypto
+      .createHash('sha1')
+      .update(`${wsKey}258EAFA5-E914-47DA-95CA-C5AB0DC85B11`)
+      .digest('base64');
+
+    let settled = false;
+    const req = http.request({
+      hostname: parsed.hostname,
+      port: parsed.port ? Number(parsed.port) : 80,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: 'GET',
+      headers: {
+        Connection: 'Upgrade',
+        Upgrade: 'websocket',
+        'Sec-WebSocket-Version': '13',
+        'Sec-WebSocket-Key': wsKey,
+      },
+    });
+
+    req.on('response', (res) => {
+      res.resume();
+      if (!settled) {
+        settled = true;
+        reject(new Error(`CDP WS handshake rejected with HTTP ${res.statusCode ?? 0}`));
+      }
+    });
+
+    req.on('error', (err) => {
+      if (!settled) {
+        settled = true;
+        reject(new Error(`CDP WS error: ${err.message}`));
+      }
+    });
+
+    req.on('upgrade', (res, socket, head) => {
+      socket.on('error', () => {
+        // Prevent unhandled error crashes during teardown / close.
+      });
+
+      const accept = String(res.headers['sec-websocket-accept'] ?? '');
+      if (accept !== expectedAccept) {
+        socket.destroy();
+        if (!settled) {
+          settled = true;
+          reject(new Error('CDP WS invalid Sec-WebSocket-Accept header'));
+        }
+        return;
+      }
+
+      let closed = false;
+      let buf = head.length > 0 ? Buffer.from(head) : Buffer.alloc(0);
+      let fragChunks: Buffer[] = [];
+
+      const drainFrames = () => {
+        while (buf.length >= 2) {
+          const b0 = buf[0];
+          const b1 = buf[1];
+          const fin = (b0 & 0x80) !== 0;
+          const opcode = b0 & 0x0f;
+          const masked = (b1 & 0x80) !== 0;
+          let payloadLen = b1 & 0x7f;
+          let offset = 2;
+
+          if (payloadLen === 126) {
+            if (buf.length < 4) return;
+            payloadLen = buf.readUInt16BE(2);
+            offset = 4;
+          } else if (payloadLen === 127) {
+            if (buf.length < 10) return;
+            payloadLen = Number(buf.readBigUInt64BE(2));
+            offset = 10;
+          }
+
+          const maskBytes = masked ? 4 : 0;
+          if (buf.length < offset + maskBytes + payloadLen) return;
+
+          let payload = buf.subarray(offset + maskBytes, offset + maskBytes + payloadLen);
+          if (masked) {
+            const maskKey = buf.subarray(offset, offset + 4);
+            const unmasked = Buffer.allocUnsafe(payloadLen);
+            for (let i = 0; i < payloadLen; i += 1) {
+              unmasked[i] = payload[i] ^ maskKey[i & 3];
+            }
+            payload = unmasked;
+          } else {
+            payload = Buffer.from(payload);
+          }
+
+          buf = buf.subarray(offset + maskBytes + payloadLen);
+
+          if (opcode === 0x1 || opcode === 0x0) {
+            fragChunks.push(payload);
+            if (fin) {
+              const text = Buffer.concat(fragChunks).toString('utf8');
+              fragChunks = [];
+              onMessage(text);
+            }
+          } else if (opcode === 0x9) {
+            if (!closed && !socket.destroyed) {
+              socket.write(encodeMaskedWsFrame(0x0a, payload));
+            }
+          } else if (opcode === 0x8) {
+            if (!closed && !socket.destroyed) {
+              closed = true;
+              socket.write(encodeMaskedWsFrame(0x08, Buffer.alloc(0)));
+              socket.end();
+            }
+            return;
+          }
+        }
+      };
+
+      socket.on('data', (chunk: Buffer) => {
+        buf = buf.length === 0 ? chunk : Buffer.concat([buf, chunk]);
+        drainFrames();
+      });
+
+      const handle: MinimalCdpSocket = {
+        send(text: string) {
+          if (closed || socket.destroyed) return;
+          socket.write(encodeMaskedWsFrame(0x01, Buffer.from(text, 'utf8')));
+        },
+        close() {
+          if (closed) return;
+          closed = true;
+          try {
+            if (!socket.destroyed) {
+              socket.write(encodeMaskedWsFrame(0x08, Buffer.alloc(0)));
+              socket.end();
+            }
+          } catch {
+            socket.destroy();
+          }
+        },
+      };
+
+      settled = true;
+      resolve(handle);
+      if (buf.length > 0) drainFrames();
+    });
+
+    req.end();
+  });
+}
+
+function openCdpSocket(
+  wsUrl: string,
+  onMessage: (text: string) => void,
+  forceRawFallback = false,
+): Promise<MinimalCdpSocket> {
+  if (!forceRawFallback && typeof globalThis.WebSocket === 'function') {
+    return new Promise((resolve, reject) => {
+      const ws = new globalThis.WebSocket(wsUrl);
+      let settled = false;
+      ws.onmessage = (ev) => {
+        onMessage(String(ev.data));
+      };
+      ws.onopen = () => {
+        if (!settled) {
+          settled = true;
+          resolve({
+            send: (text) => ws.send(text),
+            close: () => ws.close(),
+          });
+        }
+      };
+      ws.onerror = (e) => {
+        if (!settled) {
+          settled = true;
+          reject(new Error(`CDP WS error: ${String(e)}`));
+        }
+      };
+    });
+  }
+  return openRawCdpSocket(wsUrl, onMessage);
+}
+
 describe('managed ST extensions: real headless Chrome strict-CSP E2E', () => {
   const chromeBin = findLocalChromeBinary();
   const itWithChrome = chromeBin ? it : it.skip;
@@ -2371,28 +2590,26 @@ window.__E2E_RESULT__ = (async () => {
               const pageTarget = targets.find((t) => t.type === 'page');
               if (!pageTarget) throw new Error('No page target in headless Chrome');
 
-              const ws = new WebSocket(pageTarget.webSocketDebuggerUrl);
               let seq = 0;
               const pending = new Map<number, (msg: Record<string, unknown>) => void>();
-              ws.onmessage = (ev) => {
-                const msg = JSON.parse(String(ev.data)) as Record<string, unknown>;
-                const id = typeof msg.id === 'number' ? msg.id : 0;
-                if (id && pending.has(id)) {
-                  pending.get(id)!(msg);
-                  pending.delete(id);
-                }
-              };
+              const ws = await openCdpSocket(
+                pageTarget.webSocketDebuggerUrl,
+                (rawData) => {
+                  const msg = JSON.parse(rawData) as Record<string, unknown>;
+                  const id = typeof msg.id === 'number' ? msg.id : 0;
+                  if (id && pending.has(id)) {
+                    pending.get(id)!(msg);
+                    pending.delete(id);
+                  }
+                },
+                process.env.TAVERN_FORCE_RAW_CDP_WS === '1',
+              );
               const send = (method: string, params: Record<string, unknown> = {}) =>
                 new Promise<Record<string, unknown>>((res) => {
                   const id = ++seq;
                   pending.set(id, res);
                   ws.send(JSON.stringify({ id, method, params }));
                 });
-
-              await new Promise<void>((res, rej) => {
-                ws.onopen = () => res();
-                ws.onerror = (e) => rej(new Error(`CDP WS error: ${String(e)}`));
-              });
 
               await send('Page.enable');
               await send('Runtime.enable');
