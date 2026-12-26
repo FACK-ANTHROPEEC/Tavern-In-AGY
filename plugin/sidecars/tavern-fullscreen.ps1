@@ -121,13 +121,22 @@ function Show-TavernPanel($h, $root) {
         $lastWindow = $lastPanel = $null
         for ($i = 0; $i -le 10; $i++) {
             if ([TavernFit]::GetForegroundWindow() -ne $h) { throw "窗口已失焦" }
-            $doc = Find-Control $root Document 'TavernInAGY'
-            if (!$doc -or ![TavernFit]::GetWindowRect($h, [ref]$rect)) {
-                throw '找不到酒馆面板。 Panel unavailable.'
+            # UI Automation can briefly report the old document after a native resize.
+            for ($sample = 0; ; $sample++) {
+                $doc = Find-Control $root Document 'TavernInAGY'
+                if (![TavernFit]::GetWindowRect($h, [ref]$rect)) { throw 'Window unavailable' }
+                $window = [Drawing.Rectangle]::FromLTRB($rect.l, $rect.t, $rect.r, $rect.b)
+                try {
+                    if (!$doc) { throw '找不到酒馆面板。 Panel unavailable.' }
+                    $panel = $doc.Current.BoundingRectangle
+                    $fit = Get-PanelAdjustment $window $panel $screen $lastWindow $lastPanel
+                    break
+                } catch {
+                    if ($sample -ge 5) { throw }
+                    Start-Sleep -Milliseconds 120
+                }
             }
-            $window = [Drawing.Rectangle]::FromLTRB($rect.l, $rect.t, $rect.r, $rect.b)
-            $panel = $doc.Current.BoundingRectangle
-            $fit = Get-PanelAdjustment $window $panel $screen $lastWindow $lastPanel
+            if ([TavernFit]::GetForegroundWindow() -ne $h) { throw '窗口已失焦' }
             $lastWindow = $window
             $lastPanel = $panel
             if ($Verify) { Write-Output "Panel $panel / screen $screen" }
