@@ -1333,6 +1333,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     latestOptions: session.latestOptions,
     earlierFloorCount: countStoryFloors(bootstrapEarlierTurns),
     storyTurns: bootstrapStoryTurns,
+    pendingSwipe: opts?.slimForPanelOpen ? undefined : storyLog.pendingSwipe(storyKey, storyTurns),
     chatSlots,
     activeChatSlot,
     storyRevision: observedStory?.key === storyKey ? observedStory.revision : undefined,
@@ -5020,6 +5021,66 @@ registerAppAction(
   },
 );
 
+function syncAfterHistoryChange(
+  config: TavernConfig, storyKey: string,
+  beforeRollback: ReturnType<typeof storyLog.readTurns>, remainingAfterRollback: ReturnType<typeof storyLog.readTurns>,
+) {
+  // Only dropped floors shift the director schedule. Switching candidates preserves floor numbers.
+  const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
+  const deletedOldIndexes = beforeRollback.filter((t) => t.index > remainingAfterRollback.length && !survivingIds.has(t.turnId)).map((t) => t.index);
+  const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
+  if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
+    storage.saveStoryDirectorState(
+      storyKey,
+      shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
+    );
+  }
+  const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
+  syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
+  syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
+
+  // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
+  syncSessionToStoryKey(config, storyKey);
+  const shared = storage.getSession(DEFAULT_SESSION_ID);
+  clearTurnHandoff(shared);
+  shared.directorTurnState = 'idle';
+  shared.stagedSidePaneInput = undefined;
+  shared.stagedSidePaneInputAt = undefined;
+  shared.pendingDirectorInput = undefined;
+  shared.pendingDirectorInputAt = undefined;
+  shared.stagedScriptPrompts = undefined;
+  shared.stagedScriptPromptsAt = undefined;
+  shared.pendingDirectorScriptPrompts = undefined;
+  shared.pendingAnalyzerQueue = undefined;
+  shared.activeAnalyzerJob = undefined;
+  shared.analyzerDispatchCount = 0;
+  storage.saveSession(shared);
+}
+
+registerAppAction(
+  'story_app_swipe_reply',
+  {
+    title: 'Select or regenerate the latest reply',
+    inputSchema: {
+      cardId: z.string(), chatSlot: z.string(), turnId: z.string().nullable(),
+      direction: z.enum(['left', 'right', 'restore']), restoreId: z.string().optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  ({ cardId, chatSlot, turnId, direction, restoreId }) => {
+    const config = storage.getConfig();
+    if (!cardId || config.activeCardId !== cardId || (config.activeChatSlots?.[cardId] || 'default') !== chatSlot ||
+        getHeavySubsystems().imDispatcher.isDirectorBusy(storage)) {
+      throw new Error('当前存档已切换或正在生成，请稍后刷新');
+    }
+    const storyKey = getActiveStoryKey(config);
+    const before = storyLog.readTurns(storyKey);
+    const swipe = storyLog.swipeReply(storyKey, turnId, direction, restoreId);
+    if (swipe.changed) syncAfterHistoryChange(config, storyKey, before, storyLog.readTurns(storyKey));
+    return { content: [], structuredContent: { ...buildBootstrapPayload(), swipe } };
+  },
+);
+
 registerAppAction(
   'story_app_rollback_turn',
   {
@@ -5038,36 +5099,7 @@ registerAppAction(
     const beforeRollback = storyLog.readTurns(storyKey);
     storyLog.rollbackToTurn(storyKey, turnId, inclusive);
     const remainingAfterRollback = storyLog.readTurns(storyKey);
-    // Story director schedule/goal floors follow the surviving indexes (RUBY floorShift rule).
-    const survivingIds = new Set(remainingAfterRollback.map((t) => t.turnId));
-    const deletedOldIndexes = beforeRollback.filter((t) => !survivingIds.has(t.turnId)).map((t) => t.index);
-    const directorStateBeforeRollback = storage.getStoryDirectorState(storyKey);
-    if (directorStateBeforeRollback && deletedOldIndexes.length > 0) {
-      storage.saveStoryDirectorState(
-        storyKey,
-        shiftDirectorStateOnRollback(directorStateBeforeRollback, deletedOldIndexes, remainingAfterRollback.length),
-      );
-    }
-    const activeCardForRollback = config.activeCardId ? storage.getCard(config.activeCardId) : null;
-    syncAnalyzerOnHistoryMutation(storage, activeCardForRollback, storyKey, remainingAfterRollback);
-    syncTableDbAfterRollback(storage, storyKey, remainingAfterRollback, activeCardForRollback);
-
-    // Restore MVU stat_data (including alternate greeting index), live state, and latestOptions atomically
-    syncSessionToStoryKey(config, storyKey);
-    const shared = storage.getSession(DEFAULT_SESSION_ID);
-    clearTurnHandoff(shared);
-    shared.directorTurnState = 'idle';
-    shared.stagedSidePaneInput = undefined;
-    shared.stagedSidePaneInputAt = undefined;
-    shared.pendingDirectorInput = undefined;
-    shared.pendingDirectorInputAt = undefined;
-    shared.stagedScriptPrompts = undefined;
-    shared.stagedScriptPromptsAt = undefined;
-    shared.pendingDirectorScriptPrompts = undefined;
-    shared.pendingAnalyzerQueue = undefined;
-    shared.activeAnalyzerJob = undefined;
-    shared.analyzerDispatchCount = 0;
-    storage.saveSession(shared);
+    syncAfterHistoryChange(config, storyKey, beforeRollback, remainingAfterRollback);
 
     return {
       content: [{ type: 'text', text: 'story and stat_data rolled back' }],
