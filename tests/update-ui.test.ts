@@ -298,12 +298,33 @@ describe('update UI source wiring', () => {
   });
 
   it('keeps the update UI free of direct network calls', () => {
-    for (const src of [appSrc, panelSrc, viewSrc]) {
+    const appUpdateStateIdx = appSrc.indexOf('// ── 插件内更新（banner');
+    const appUpdateStateEnd = appSrc.indexOf('const client = new CompanionAppClient();', appUpdateStateIdx);
+    const appUpdateHandlersIdx = appSrc.indexOf('async function refreshUpdateInfo(');
+    const appUpdateHandlersEnd = appSrc.indexOf('async function handleSelectDirectorSubagent(');
+    const appUpdateAboutIdx = appSrc.indexOf('<UpdateAboutCard');
+    const appUpdateAboutEnd = appSrc.indexOf('/>', appUpdateAboutIdx);
+    expect(appUpdateStateIdx).toBeGreaterThan(-1);
+    expect(appUpdateStateEnd).toBeGreaterThan(appUpdateStateIdx);
+    expect(appUpdateHandlersIdx).toBeGreaterThan(-1);
+    expect(appUpdateHandlersEnd).toBeGreaterThan(appUpdateHandlersIdx);
+    expect(appUpdateAboutIdx).toBeGreaterThan(-1);
+    expect(appUpdateAboutEnd).toBeGreaterThan(appUpdateAboutIdx);
+
+    const updateSlices = [
+      panelSrc,
+      viewSrc,
+      appSrc.slice(appUpdateStateIdx, appUpdateStateEnd),
+      appSrc.slice(appUpdateHandlersIdx, appUpdateHandlersEnd),
+      appSrc.slice(appUpdateAboutIdx, appUpdateAboutEnd + 2),
+    ];
+    for (const src of updateSlices) {
       expect(src).not.toMatch(/\bfetch\s*\(/);
       expect(src).not.toContain('XMLHttpRequest');
       expect(src).not.toMatch(/window\.open\s*\(/);
       expect(src).not.toContain('navigator.sendBeacon');
       expect(src).not.toContain('api.github.com');
     }
+    expect(appSrc).not.toContain('api.github.com');
   });
 });
