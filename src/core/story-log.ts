@@ -232,7 +232,7 @@ export class StoryLogStore {
   deleteSlot(storyKey: string): void {
     const p = this.filePath(storyKey);
     try {
-      fs.rmSync(p + '.swipes', { force: true });
+      this.clearSwipes(storyKey);
       if (fs.existsSync(p)) {
         fs.unlinkSync(p);
       }
@@ -331,6 +331,15 @@ export class StoryLogStore {
 
   private saveSwipes(storyKey: string, swipes: ReplySwipes) {
     this.replaceLogFile(this.filePath(storyKey) + '.swipes', JSON.stringify(swipes));
+  }
+
+  private clearSwipes(storyKey: string): void {
+    // Node 24 on Windows can abort in rmSync on non-ASCII paths, even for missing files.
+    try {
+      fs.unlinkSync(this.filePath(storyKey) + '.swipes');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
   }
 
   pendingSwipe(storyKey: string, turns: StoryTurn[]) {
@@ -546,7 +555,7 @@ export class StoryLogStore {
     const kept = inclusive ? turns.slice(0, idx + 1) : turns.slice(0, idx);
     const reindexed = kept.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, reindexed);
-    if (kept.length < turns.length) fs.rmSync(this.filePath(storyKey) + '.swipes', { force: true });
+    if (kept.length < turns.length) this.clearSwipes(storyKey);
     return reindexed;
   }
 
@@ -741,7 +750,7 @@ export class StoryLogStore {
   replaceTurns(storyKey: string, turns: StoryTurn[]): StoryTurn[] {
     const normalized = turns.map((t, i) => ({ ...t, index: i + 1 }));
     this.rewrite(storyKey, normalized);
-    fs.rmSync(this.filePath(storyKey) + '.swipes', { force: true });
+    this.clearSwipes(storyKey);
     return normalized;
   }
 
