@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
 import dns from 'node:dns/promises';
 import fs from 'node:fs';
+import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import tls from 'node:tls';
 import zlib from 'node:zlib';
 import type {
   ManagedExtensionInfo,
@@ -49,6 +51,13 @@ export type GitExecFn = (
 
 export interface RemoteExtensionSafetyOptions {
   dnsLookup?: DnsLookupAllFn;
+  /**
+   * When true and a valid outbound HTTP/HTTPS proxy is configured in the environment
+   * for this target host, skip local `dns.lookup` (which may fail or be poisoned when
+   * only a proxy port is active) while still enforcing strict HTTPS, credential,
+   * hostname, and literal-IP SSRF checks.
+   */
+  allowProxyBypassDns?: boolean;
 }
 
 export interface ExtensionInstallOptions extends RemoteExtensionSafetyOptions {
@@ -354,6 +363,93 @@ export function isBlockedIpAddress(rawIp: string): boolean {
   return true;
 }
 
+function isClashFakeIpOctets(a: number, b: number): boolean {
+  // 198.18.0.0/15 (RFC 2544 benchmarking range, widely used by Clash / Mihomo /
+  // Sing-box / Surge TUN Fake-IP pools for public domains).
+  return a === 198 && (b === 18 || b === 19);
+}
+
+/**
+ * Detects Clash / Mihomo / Sing-box TUN Fake-IP addresses (`198.18.0.0/15` or
+ * IPv4-mapped `::ffff:198.18.0.0/111`). Used ONLY when a public domain name
+ * resolves via DNS; literal IP URLs like `https://198.18.0.1/...` remain blocked.
+ */
+export function isClashFakeIpAddress(rawIp: string): boolean {
+  const trimmed = String(rawIp || '').trim();
+  if (!trimmed || trimmed.includes('%')) return false;
+  const unbracketed =
+    trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+  const version = net.isIP(unbracketed);
+  if (version === 4) {
+    const octets = parseIpv4Octets(unbracketed);
+    return Boolean(octets && isClashFakeIpOctets(octets[0], octets[1]));
+  }
+  if (version === 6) {
+    const w = parseIpv6Words(unbracketed);
+    if (!w || w.length !== 8) return false;
+    const allZeroPrefix = (count: number) => w.slice(0, count).every((x) => x === 0);
+    if ((allZeroPrefix(5) && w[5] === 0xffff) || allZeroPrefix(6)) {
+      const a = (w[6] >> 8) & 0xff;
+      const b = w[6] & 0xff;
+      return isClashFakeIpOctets(a, b);
+    }
+  }
+  return false;
+}
+
+function isNoProxyTarget(hostname: string, port: number, env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.NO_PROXY || env.no_proxy || '';
+  if (!raw.trim()) return false;
+  const hostLower = hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  for (const token of raw.split(',')) {
+    const entry = token.trim().toLowerCase();
+    if (!entry) continue;
+    if (entry === '*') return true;
+    const colonIdx = entry.lastIndexOf(':');
+    let entryHost = entry;
+    let entryPort: number | null = null;
+    if (colonIdx > 0 && !entry.includes(']') && /^\d+$/.test(entry.slice(colonIdx + 1))) {
+      entryHost = entry.slice(0, colonIdx);
+      entryPort = Number(entry.slice(colonIdx + 1));
+    }
+    if (entryPort !== null && entryPort !== port) continue;
+    const normalized = entryHost.replace(/^\.+/, '');
+    if (!normalized) continue;
+    if (hostLower === normalized || hostLower.endsWith(`.${normalized}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function resolveOutboundHttpsProxyUrl(
+  targetUrl: URL,
+  env: NodeJS.ProcessEnv = process.env,
+): URL | null {
+  const host = targetUrl.hostname.replace(/^\[|\]$/g, '').replace(/\.+$/, '');
+  const port = targetUrl.port ? Number(targetUrl.port) : 443;
+  if (isNoProxyTarget(host, port, env)) return null;
+  const raw =
+    env.HTTPS_PROXY ||
+    env.https_proxy ||
+    env.HTTP_PROXY ||
+    env.http_proxy ||
+    '';
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  const withScheme = /^[a-zA-Z][a-zA-Z\d+\-.]*:\/\//.test(trimmed)
+    ? trimmed
+    : `http://${trimmed}`;
+  try {
+    const parsed = new URL(withScheme);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+    if (!parsed.hostname) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 const defaultDnsLookup: DnsLookupAllFn = async (hostname: string) => {
   const records = await dns.lookup(hostname, { all: true, verbatim: true });
   return records.map((r) => ({ address: r.address, family: r.family }));
@@ -410,6 +506,11 @@ export async function assertSafeRemoteExtensionUrl(
     throw new Error(`安全拦截：禁止访问非公网单标签主机名 (${unbracketedHost})`);
   }
 
+  if (opts?.allowProxyBypassDns && !opts?.dnsLookup && resolveOutboundHttpsProxyUrl(url)) {
+    // Outbound HTTP/HTTPS proxy handles remote DNS resolution over CONNECT tunnel.
+    return { url, addresses: [] };
+  }
+
   const lookupFn = opts?.dnsLookup ?? defaultDnsLookup;
   let resolved: Array<{ address: string; family: number }>;
   try {
@@ -425,7 +526,7 @@ export async function assertSafeRemoteExtensionUrl(
   const addresses: string[] = [];
   for (const rec of resolved) {
     const addr = String(rec?.address || '').trim();
-    if (!addr || isBlockedIpAddress(addr)) {
+    if (!addr || (isBlockedIpAddress(addr) && !isClashFakeIpAddress(addr))) {
       throw new Error(`安全拦截：域名 ${unbracketedHost} 解析到了受限内网/环回地址 (${addr || 'empty'})`);
     }
     addresses.push(addr);
@@ -693,18 +794,101 @@ export function extractGitRepoFromHomePage(
   }
 }
 
-const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
-  new Promise<SingleHopHttpResponse>((resolve, reject) => {
+function openProxyConnectTunnel(
+  proxyUrl: URL,
+  targetHost: string,
+  targetPort: number,
+  timeoutMs: number,
+): Promise<net.Socket> {
+  return new Promise<net.Socket>((resolve, reject) => {
     let settled = false;
     const finishErr = (err: Error) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      reject(err);
+    };
+    const proxyHost = proxyUrl.hostname.replace(/^\[|\]$/g, '');
+    const proxyPort = proxyUrl.port
+      ? Number(proxyUrl.port)
+      : proxyUrl.protocol === 'https:'
+        ? 443
+        : 80;
+    const authority =
+      net.isIP(targetHost) === 6 ? `[${targetHost}]:${targetPort}` : `${targetHost}:${targetPort}`;
+    const connectHeaders: Record<string, string> = {
+      Host: authority,
+      'User-Agent': 'TavernInAGY-ExtensionManager/1.0',
+    };
+    if (proxyUrl.username || proxyUrl.password) {
+      const authRaw = `${decodeURIComponent(proxyUrl.username)}:${decodeURIComponent(proxyUrl.password)}`;
+      connectHeaders['Proxy-Authorization'] = `Basic ${Buffer.from(authRaw, 'utf8').toString('base64')}`;
+    }
+
+    const transport = proxyUrl.protocol === 'https:' ? https : http;
+    const proxyReq = transport.request({
+      host: proxyHost,
+      port: proxyPort,
+      method: 'CONNECT',
+      path: authority,
+      headers: connectHeaders,
+      ...(proxyUrl.protocol === 'https:' && net.isIP(proxyHost) === 0
+        ? { servername: proxyHost }
+        : {}),
+    });
+
+    const timer = setTimeout(() => {
+      proxyReq.destroy();
+      finishErr(new Error(`代理隧道连接超时 (${Math.round(timeoutMs / 1000)}s)`));
+    }, timeoutMs);
+
+    proxyReq.on('connect', (res, socket, head) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
+      clearTimeout(timer);
+      const code = res.statusCode ?? 0;
+      if (code < 200 || code >= 300) {
+        socket.destroy();
+        settled = true;
+        reject(new Error(`代理服务器拒绝隧道连接 (HTTP ${code})`));
+        return;
+      }
+      if (head && head.length > 0) {
+        socket.unshift(head);
+      }
+      settled = true;
+      resolve(socket);
+    });
+
+    proxyReq.on('error', (err) => {
+      finishErr(new Error(`代理连接失败: ${err instanceof Error ? err.message : String(err)}`));
+    });
+    proxyReq.end();
+  });
+}
+
+const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
+  new Promise<SingleHopHttpResponse>((resolve, reject) => {
+    let settled = false;
+    let activeReq: http.ClientRequest | null = null;
+    let activeTunnelSocket: net.Socket | null = null;
+    const finishErr = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (activeTunnelSocket && !activeTunnelSocket.destroyed) {
+        activeTunnelSocket.destroy();
+      }
       reject(err);
     };
     const hostUnbracketed =
       url.hostname.startsWith('[') && url.hostname.endsWith(']')
         ? url.hostname.slice(1, -1)
         : url.hostname.replace(/\.+$/, '');
+    const targetPort = url.port ? Number(url.port) : 443;
+    const proxyUrl = resolveOutboundHttpsProxyUrl(url);
     const pins =
       opts.pinnedAddresses && opts.pinnedAddresses.length > 0
         ? opts.pinnedAddresses
@@ -716,49 +900,73 @@ const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
               },
             ]
           : [];
-    const req = https.request(
-      {
+
+    const timer = setTimeout(() => {
+      activeReq?.destroy();
+      if (activeTunnelSocket && !activeTunnelSocket.destroyed) {
+        activeTunnelSocket.destroy();
+      }
+      finishErr(new Error(`扩展下载请求超时 (${Math.round(opts.timeoutMs / 1000)}s)`));
+    }, opts.timeoutMs);
+
+    const startHttpsRequest = (tunnelSocket?: net.Socket) => {
+      if (settled) {
+        tunnelSocket?.destroy();
+        return;
+      }
+      const reqOptions: https.RequestOptions = {
         protocol: url.protocol,
         hostname: hostUnbracketed,
-        port: url.port ? Number(url.port) : 443,
+        port: targetPort,
         path: `${url.pathname}${url.search}`,
         method: opts.method,
         headers: opts.headers,
         servername: net.isIP(hostUnbracketed) === 0 ? hostUnbracketed : undefined,
-        ...(pins.length > 0
+        ...(tunnelSocket
           ? {
-              lookup: (_host, lookupOpts, cb) => {
-                const reqFamily =
-                  typeof lookupOpts === 'number'
-                    ? lookupOpts
-                    : typeof lookupOpts === 'object' && lookupOpts !== null && 'family' in lookupOpts
-                      ? Number(lookupOpts.family) || 0
-                      : 0;
-                const filtered =
-                  reqFamily === 4 || reqFamily === 6
-                    ? pins.filter((p) => p.family === reqFamily)
-                    : pins;
-                const effectivePins = filtered.length > 0 ? filtered : pins;
-                if (
-                  typeof lookupOpts === 'object' &&
-                  lookupOpts !== null &&
-                  'all' in lookupOpts &&
-                  lookupOpts.all
-                ) {
-                  cb(null, effectivePins);
-                } else {
-                  cb(null, effectivePins[0].address, effectivePins[0].family);
-                }
-              },
+              agent: false,
+              createConnection: () =>
+                tls.connect({
+                  socket: tunnelSocket,
+                  servername: net.isIP(hostUnbracketed) === 0 ? hostUnbracketed : undefined,
+                }),
             }
-          : {}),
-      },
-      (res) => {
+          : pins.length > 0
+            ? {
+                lookup: (_host, lookupOpts, cb) => {
+                  const reqFamily =
+                    typeof lookupOpts === 'number'
+                      ? lookupOpts
+                      : typeof lookupOpts === 'object' && lookupOpts !== null && 'family' in lookupOpts
+                        ? Number(lookupOpts.family) || 0
+                        : 0;
+                  const filtered =
+                    reqFamily === 4 || reqFamily === 6
+                      ? pins.filter((p) => p.family === reqFamily)
+                      : pins;
+                  const effectivePins = filtered.length > 0 ? filtered : pins;
+                  if (
+                    typeof lookupOpts === 'object' &&
+                    lookupOpts !== null &&
+                    'all' in lookupOpts &&
+                    lookupOpts.all
+                  ) {
+                    cb(null, effectivePins);
+                  } else {
+                    cb(null, effectivePins[0].address, effectivePins[0].family);
+                  }
+                },
+              }
+            : {}),
+      };
+
+      const req = https.request(reqOptions, (res) => {
         const statusCode = res.statusCode ?? 0;
         if (opts.method === 'HEAD' || (statusCode >= 300 && statusCode < 400)) {
           res.resume();
           if (!settled) {
             settled = true;
+            clearTimeout(timer);
             resolve({ statusCode, headers: res.headers, body: Buffer.alloc(0) });
           }
           return;
@@ -795,6 +1003,7 @@ const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
         res.on('end', () => {
           if (settled) return;
           settled = true;
+          clearTimeout(timer);
           resolve({
             statusCode,
             headers: res.headers,
@@ -802,20 +1011,28 @@ const defaultHttpsRequestOnce: SingleHopHttpsRequestFn = (url, opts) =>
           });
         });
         res.on('error', (err) => finishErr(err instanceof Error ? err : new Error(String(err))));
-      },
-    );
+      });
 
-    const timer = setTimeout(() => {
-      req.destroy();
-      finishErr(new Error(`扩展下载请求超时 (${Math.round(opts.timeoutMs / 1000)}s)`));
-    }, opts.timeoutMs);
+      activeReq = req;
+      req.on('close', () => clearTimeout(timer));
+      req.on('error', (err) => {
+        finishErr(err instanceof Error ? err : new Error(String(err)));
+      });
+      req.end();
+    };
 
-    req.on('close', () => clearTimeout(timer));
-    req.on('error', (err) => {
-      clearTimeout(timer);
-      finishErr(err instanceof Error ? err : new Error(String(err)));
-    });
-    req.end();
+    if (proxyUrl) {
+      openProxyConnectTunnel(proxyUrl, hostUnbracketed, targetPort, opts.timeoutMs)
+        .then((socket) => {
+          activeTunnelSocket = socket;
+          startHttpsRequest(socket);
+        })
+        .catch((err) => {
+          finishErr(err instanceof Error ? err : new Error(String(err)));
+        });
+    } else {
+      startHttpsRequest();
+    }
   });
 
 async function fetchSafeHttps(
@@ -836,7 +1053,10 @@ async function fetchSafeHttps(
 
   for (let hop = 0; hop <= EXT_MAX_REDIRECTS; hop += 1) {
     const remainingMs = Math.max(1_000, deadline - Date.now());
-    const safe = await assertSafeRemoteExtensionUrl(currentUrl, { dnsLookup: opts.dnsLookup });
+    const safe = await assertSafeRemoteExtensionUrl(currentUrl, {
+      dnsLookup: opts.dnsLookup,
+      allowProxyBypassDns: !opts.dnsLookup && !opts.httpsRequestOnce,
+    });
     const pinnedAddresses = safe.addresses.map((address) => ({
       address,
       family: net.isIP(address) || 4,
@@ -1277,7 +1497,10 @@ export async function downloadExtensionPayloadFromUrl(
   }
 
   // Git repository download: validate SSRF on target host first
-  await assertSafeRemoteExtensionUrl(parsed.cloneUrl!, { dnsLookup: opts?.dnsLookup });
+  await assertSafeRemoteExtensionUrl(parsed.cloneUrl!, {
+    dnsLookup: opts?.dnsLookup,
+    allowProxyBypassDns: !opts?.dnsLookup && !opts?.httpsRequestOnce,
+  });
   const gitExec = opts?.gitExec ?? defaultGitExec;
 
   // Attempt 1: shallow `git clone --depth=1` (with HTTP redirects & LFS smudge disabled to enforce SSRF checks)
@@ -1478,7 +1701,10 @@ async function resolveSafeGitSmartHttpRedirectUrl(
   const finalNoQuery = res.finalUrl.split(/[?#]/, 1)[0];
   if (finalNoQuery.endsWith('/info/refs')) {
     const resolvedRepoUrl = finalNoQuery.slice(0, -'/info/refs'.length);
-    await assertSafeRemoteExtensionUrl(resolvedRepoUrl, { dnsLookup: opts.dnsLookup });
+    await assertSafeRemoteExtensionUrl(resolvedRepoUrl, {
+      dnsLookup: opts.dnsLookup,
+      allowProxyBypassDns: !opts.dnsLookup && !opts.httpsRequestOnce,
+    });
     return resolvedRepoUrl;
   }
   return undefined;
@@ -1644,7 +1870,10 @@ export async function checkRemoteExtensionUpdate(
           currentCommitSha: info.commitSha,
         };
       }
-      await assertSafeRemoteExtensionUrl(parsed.cloneUrl, { dnsLookup: opts?.dnsLookup });
+      await assertSafeRemoteExtensionUrl(parsed.cloneUrl, {
+        dnsLookup: opts?.dnsLookup,
+        allowProxyBypassDns: !opts?.dnsLookup && !opts?.httpsRequestOnce,
+      });
       const gitExec = opts?.gitExec ?? defaultGitExec;
 
       let remoteCommitSha: string | undefined;

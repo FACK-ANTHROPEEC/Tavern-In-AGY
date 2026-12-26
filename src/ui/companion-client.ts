@@ -241,13 +241,38 @@ export class CompanionAppClient implements AppRpcClient {
         : (params.arguments ?? {});
 
     const e2e = encryptCompanionJson(this.encKey, { action, params: actionParams }, 'rpc:req');
-    const res = await fetch('/api/rpc', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'same-origin',
-      signal: options?.signal,
-      body: JSON.stringify({ e2e }),
-    });
+    const timeoutMs =
+      typeof options?.timeout === 'number' && Number.isFinite(options.timeout) && options.timeout > 0
+        ? options.timeout
+        : undefined;
+    const timeoutController = timeoutMs !== undefined ? new AbortController() : null;
+    const onParentAbort = () => timeoutController?.abort();
+    if (timeoutController && options?.signal) {
+      if (options.signal.aborted) {
+        timeoutController.abort();
+      } else {
+        options.signal.addEventListener('abort', onParentAbort, { once: true });
+      }
+    }
+    const timeoutTimer =
+      timeoutController && timeoutMs !== undefined
+        ? window.setTimeout(() => timeoutController.abort(), timeoutMs)
+        : null;
+    let res: Response;
+    try {
+      res = await fetch('/api/rpc', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'same-origin',
+        signal: timeoutController ? timeoutController.signal : options?.signal,
+        body: JSON.stringify({ e2e }),
+      });
+    } finally {
+      if (timeoutTimer !== null) window.clearTimeout(timeoutTimer);
+      if (timeoutController && options?.signal) {
+        options.signal.removeEventListener('abort', onParentAbort);
+      }
+    }
 
     if (res.status === 401) {
       this.handleUnauthorized('登录会话或端到端密钥已失效，请重新配对。');

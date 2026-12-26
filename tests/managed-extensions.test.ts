@@ -16,7 +16,9 @@ import {
   downloadExtensionPayloadFromUrl,
   extractGitRepoFromHomePage,
   extractZipBufferSafe,
+  isClashFakeIpAddress,
   parseExtensionInstallUrl,
+  resolveOutboundHttpsProxyUrl,
   type DnsLookupAllFn,
   type GitExecFn,
   type SingleHopHttpsRequestFn,
@@ -280,6 +282,55 @@ describe('managed ST extensions: URL parser & SSRF security boundaries', () => {
       dnsLookup: publicDnsLookup,
     });
     expect(allowed.addresses).toEqual(['140.82.121.4']);
+
+    // Literal 198.18.0.0/15 IP remains blocked, while public domain DNS resolving to Clash/Mihomo
+    // TUN Fake-IP (198.18.0.0/15) is permitted unless mixed with a real private/loopback IP.
+    expect(isClashFakeIpAddress('198.18.0.42')).toBe(true);
+    expect(isClashFakeIpAddress('::ffff:198.19.1.5')).toBe(true);
+    expect(isClashFakeIpAddress('127.0.0.1')).toBe(false);
+    await expect(
+      assertSafeRemoteExtensionUrl('https://198.18.0.1/ext.zip', { dnsLookup: publicDnsLookup }),
+    ).rejects.toThrow(/安全拦截/);
+    const fakeIpAllowed = await assertSafeRemoteExtensionUrl('https://github.com/Alice/ext', {
+      dnsLookup: async () => [{ address: '198.18.0.42', family: 4 }],
+    });
+    expect(fakeIpAllowed.addresses).toEqual(['198.18.0.42']);
+    await expect(
+      assertSafeRemoteExtensionUrl('https://mixed-fakeip.example.com/ext.zip', {
+        dnsLookup: async () => [
+          { address: '198.18.0.42', family: 4 },
+          { address: '127.0.0.1', family: 4 },
+        ],
+      }),
+    ).rejects.toThrow(/安全拦截/);
+
+    // Outbound HTTP/HTTPS proxy resolution respects NO_PROXY and allows skipping local DNS only
+    // for validated public HTTPS hostnames (still blocking localhost & literal private IPs).
+    expect(
+      resolveOutboundHttpsProxyUrl(new URL('https://github.com/Alice/ext'), {
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        NO_PROXY: 'localhost,127.0.0.1,.internal.corp',
+      })?.toString(),
+    ).toBe('http://127.0.0.1:7897/');
+    expect(
+      resolveOutboundHttpsProxyUrl(new URL('https://git.internal.corp/a/b'), {
+        HTTPS_PROXY: 'http://127.0.0.1:7897',
+        NO_PROXY: 'localhost,.internal.corp',
+      }),
+    ).toBeNull();
+    vi.stubEnv('HTTPS_PROXY', 'http://127.0.0.1:7897');
+    vi.stubEnv('NO_PROXY', 'localhost,127.0.0.1');
+    const proxyBypass = await assertSafeRemoteExtensionUrl('https://github.com/Alice/ext', {
+      allowProxyBypassDns: true,
+    });
+    expect(proxyBypass.addresses).toEqual([]);
+    await expect(
+      assertSafeRemoteExtensionUrl('https://localhost/ext.zip', { allowProxyBypassDns: true }),
+    ).rejects.toThrow(/安全拦截/);
+    await expect(
+      assertSafeRemoteExtensionUrl('https://127.0.0.1/ext.zip', { allowProxyBypassDns: true }),
+    ).rejects.toThrow(/安全拦截/);
+    vi.unstubAllEnvs();
 
     // Redirect hop jumping to cloud metadata / private IP / HTTP downgrade must be blocked
     const redirectToMetadataTransport: SingleHopHttpsRequestFn = async (url) => {

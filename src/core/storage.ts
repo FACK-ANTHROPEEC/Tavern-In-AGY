@@ -1299,6 +1299,37 @@ export class TavernStorage {
     }
   }
 
+  private readonly managedExtScanCache = new Map<
+    string,
+    { stamp: string; moduleFiles: string[]; totalAssetBytes: number }
+  >();
+
+  private getManagedExtensionScanStamp(extDir: string, dirMtimeMs: number): string {
+    const statMtime = (p: string): number => {
+      try {
+        return fs.statSync(p).mtimeMs;
+      } catch {
+        return -1;
+      }
+    };
+    return `${dirMtimeMs}:${statMtime(path.join(extDir, 'manifest.json'))}:${statMtime(path.join(extDir, MANAGED_EXT_SOURCE_FILE))}`;
+  }
+
+  private scanManagedExtensionFilesCached(
+    extId: string,
+    extDir: string,
+    dirMtimeMs: number,
+  ): { moduleFiles: string[]; totalAssetBytes: number } {
+    const stamp = this.getManagedExtensionScanStamp(extDir, dirMtimeMs);
+    const cached = this.managedExtScanCache.get(extId);
+    if (cached && cached.stamp === stamp) {
+      return { moduleFiles: cached.moduleFiles, totalAssetBytes: cached.totalAssetBytes };
+    }
+    const fresh = this.scanManagedExtensionFiles(extDir);
+    this.managedExtScanCache.set(extId, { stamp, ...fresh });
+    return fresh;
+  }
+
   private scanManagedExtensionFiles(extDir: string): {
     moduleFiles: string[];
     totalAssetBytes: number;
@@ -1393,7 +1424,11 @@ export class TavernStorage {
           ? cssClean
           : undefined;
 
-      const { moduleFiles, totalAssetBytes } = this.scanManagedExtensionFiles(dir);
+      const { moduleFiles, totalAssetBytes } = this.scanManagedExtensionFilesCached(
+        entry,
+        dir,
+        dirStat.mtimeMs,
+      );
       const fallbackBytes =
         fs.statSync(jsPath).size + (validCss && cssPath ? fs.statSync(cssPath).size : 0);
       const sizeBytes = totalAssetBytes > 0 ? totalAssetBytes : fallbackBytes;
@@ -1904,6 +1939,7 @@ export class TavernStorage {
       this.saveConfig({ managedExtensions: { ...cfgMap, [extId]: { enabled: false } } });
     }
 
+    this.managedExtScanCache.delete(extId);
     const info = this.listManagedExtensions().find((item) => item.id === extId);
     if (!info) throw new Error('扩展写入完成但校验失败');
 
@@ -1921,6 +1957,7 @@ export class TavernStorage {
       fs.rmSync(targetDir, { recursive: true, force: true });
       deleted = true;
     }
+    this.managedExtScanCache.delete(safeExtId);
     const cfgMap = { ...(this.getConfig().managedExtensions ?? {}) };
     if (safeExtId in cfgMap) {
       delete cfgMap[safeExtId];

@@ -750,6 +750,7 @@ export function AppView() {
   const managedExtAttemptedRef = useRef<Set<string>>(new Set());
   const managedExtGraphCleanupsRef = useRef<Map<string, () => void>>(new Map());
   const managedExtMountedRef = useRef(true);
+  const hostMountEnabledRef = useRef(false);
   const disposeManagedExtGraphs = useCallback((extId?: string) => {
     if (!extId) {
       for (const cleanup of managedExtGraphCleanupsRef.current.values()) {
@@ -3383,6 +3384,7 @@ export function AppView() {
   }, [handleApiProxy, handleExportFile, saveSettingsDebounced]);
 
   const hostMountEnabled = !companionMode && Boolean(data) && !data!.panelPreview && data!.config.allowHostDomHelperMount !== false;
+  hostMountEnabledRef.current = hostMountEnabled;
   const hostDomModulePatchEnabled = hostMountEnabled;
   const userDisplayRegexScripts = useMemo(
     () =>
@@ -3523,10 +3525,13 @@ export function AppView() {
     for (const ext of allExts) {
       if (!ext.enabled) {
         clearManagedExtAttempted(ext.id);
+        disposeManagedExtGraphs(ext.id);
+        removeManagedExtStyleTags(ext.id);
       }
     }
     if (!hostMountEnabled) {
       clearManagedExtAttempted();
+      disposeManagedExtGraphs();
       removeManagedExtStyleTags();
       return;
     }
@@ -3534,6 +3539,11 @@ export function AppView() {
     const app = appRef.current;
     if (!app) return;
     ensureHostDomCompatShims();
+    const isExtStillDesired = (targetId: string): boolean => {
+      if (!managedExtMountedRef.current || !hostMountEnabledRef.current) return false;
+      const list = latestDataForProxyRef.current?.managedExtensions ?? [];
+      return list.some((item) => item.id === targetId && item.enabled);
+    };
     const enabledList = allExts.filter((e) => e.enabled);
     for (const ext of enabledList) {
       const attemptKey = `${ext.id}:${ext.version}:${ext.sizeBytes}:${ext.commitSha ?? ''}:${ext.updatedAt ?? ''}`;
@@ -3552,6 +3562,9 @@ export function AppView() {
             action: 'readModules',
             id: ext.id,
           });
+          if (!isExtStillDesired(ext.id)) {
+            return;
+          }
           const sc = (res?.structuredContent ?? {}) as {
             ok?: boolean;
             entryJsFile?: string;
@@ -3585,8 +3598,9 @@ export function AppView() {
             sc.modules,
             window.location.origin,
           );
-          if (!managedExtMountedRef.current) {
+          if (!isExtStillDesired(ext.id)) {
             executed.dispose();
+            removeManagedExtStyleTags(ext.id);
             return;
           }
           managedExtGraphCleanupsRef.current.set(ext.id, executed.dispose);
@@ -3600,7 +3614,9 @@ export function AppView() {
           });
           void eventSource.emit(ST_EVENT_TYPES.APP_READY);
         } catch (err) {
-          setManagedExtErrors((prev) => ({ ...prev, [ext.id]: err instanceof Error ? err.message : String(err) }));
+          if (isExtStillDesired(ext.id)) {
+            setManagedExtErrors((prev) => ({ ...prev, [ext.id]: err instanceof Error ? err.message : String(err) }));
+          }
         } finally {
           managedExtLoadingRef.current.delete(ext.id);
         }

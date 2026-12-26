@@ -1254,7 +1254,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     rewriteSummary: opts?.slimForPanelOpen
       ? undefined
       : summarizeRewriteDocument(storage.getRewriteDocument(), config.rewriteEngine?.activePreset),
-    managedExtensions: storage.listManagedExtensions(),
+    managedExtensions: opts?.slimForPanelOpen ? [] : storage.listManagedExtensions(),
     globalWorldbookNames: config.activeLorebookIds
       .map((id) => lorebooks.find((b) => b.id === id)?.name)
       .filter((n): n is string => Boolean(n)),

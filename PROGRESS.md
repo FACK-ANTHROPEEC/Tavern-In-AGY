@@ -2,9 +2,15 @@
 
 ## 1. 当前状态与里程碑
 - **项目基底**：`TavernInAGY` — 基于 Antigravity 原生插件体系（MCP Apps + Local MCP Server + Lifecycle Hooks + Skill + Custom Agents）打造的本地互动小说与角色扮演创作引擎（Apache-2.0，纯本地官方协议，零反代、零凭据抽取）。
-- **当前阶段**：**v0.14.3+dev**（已在本地完成多窗口手机伴侣/IM 抢单修复与冷启动 `imBridgeStatus` 竞态修复，尚未提交推送）。
+- **当前阶段**：**v0.14.3+dev**（本地 `dev` 已合入 PR #23，并与防多窗口手机/IM 抢单修复、4 项实战隐性 Bug 修复融合完毕，已覆写安装至本地插件目录待实测，尚未推送远程或发版）。
 - **最近完成**：
-  - **多窗口接管凭证与防抢单修复 (`dev` 未提交)**：
+  - **PR #23 合入 + 实战隐性 Bug 加固 (`dev` 本地已提交、未推远端)**：
+    1. 合入 PR #23（CarbonAnime）：解除 >20 MiB 分片上传 / 200 分片 / 128 MiB ST `.jsonl` 聊天记录上限（稀疏 `Map` + 5 分钟滑动续期 + 4 并发 UTF-16 代理对安全上传 + 10 分钟导入超时）；新增原生 ST 风格扩展在线安装（GitHub/Git/ZIP/JS）与一键检查/原位更新；托管扩展执行引擎全面切换为零 `blob:`/`data:`/`eval` 的 CSP 安全内联 `<script type="module">` 图谱执行器（`st-api-proxy.ts` + `export-bridge.ts`）；
+    2. `src/core/ext-installer.ts`：补齐 **Clash/Mihomo/Sing-box TUN Fake-IP（`198.18.0.0/15`）域名放行**（严格保持字面量裸 IP `https://198.18.x.x/` 拦截及真私网拦截）与零依赖 **HTTP `CONNECT` 代理隧道**（自动识别 `HTTPS_PROXY`/`HTTP_PROXY` 并遵守 `NO_PROXY`，纯代理环境下允许跳过本地可能被污染的 DNS 校验）；
+    3. `src/ui/App.tsx`：修复停用单个扩展或关闭总开关时残留 `<style>` / 模块图注册表问题，以及在途异步加载完成后未重检启用状态导致已停用/已删扩展重新注入 DOM 的竞态；
+    4. `src/core/storage.ts` + `src/agy/mcp-server.ts`：为 `listManagedExtensions()` 的目录树扫描增加基于 `mtimeMs` 的内存缓存（写删即失效），且 `buildBootstrapPayload({ slimForPanelOpen: true })` 跳过磁盘全扫托管扩展，防止大型多文件源码扩展打穿 `v0.14.3` 秒开优化；
+    5. `src/ui/companion-client.ts`：合并透传 `options.timeout` 与 `options.signal`，防止手机端长操作或半开连接无界挂起。
+  - **多窗口接管凭证与防抢单修复 (`dev` 本地已提交)**：
     1. `src/core/relay-lease.ts` + `hook-pre-invocation.ts` + `mcp-server.ts`：`/rp` 签发一次性 `rpRelayToken` 由紧随其后的 `story_open_panel` 专属领走；`story_app_companion_poll_inbox` 与 `story_app_im_poll_inbox` 服务端严格校验 `paneId` / `rpRelayToken`，未开 `/rp` 的开发窗口侧边栏严禁上报在线心跳或拉取手机/IM 消息；重启后在已绑定 `/rp` 窗口发出一楼即自动晋升 `verifiedRelayPaneId`，未绑定窗口误触则自动拉黑并回传手机端失败提示；`/rp off` 立即撤销接管并清零 `desktopRelayOnline`；
     2. 顺手修复 `mcp-server.ts` `buildBootstrapPayload({ slimForPanelOpen: true })` 在 `ensureHeavySubsystems()` 未就绪时访问 `buildSanitizedImBridgeStatus(storage)` 的冷启动竞态；
     3. `App.tsx` / `CompanionWebSettings.tsx` / `CompanionMobileChrome.tsx`：桌面侧边栏生成 `paneId`、捕获 `rpRelayToken` 立即重拉轮询，并在未绑定窗口展示「当前窗口未开 /rp（不抢单）」提示；新增 `tests/relay-lease.test.ts`。
@@ -19,7 +25,7 @@
     2. `companion-web.ts`：封禁手机端远程调用托管扩展/本地媒体/扩展配置/卡片属性合并动作，排除分片传输动作出 SSE 刷新广播；
     3. `App.tsx`：内联 module DOM 劫持与宿主扩展锚点严格限定 `!companionMode && allowHostDomHelperMount`；修复 `extensionSettings` 异步拉取未就绪前触发保存清空磁盘配置的竞态；预筛 `userDisplayRegexScripts` 消除打字热路径无效正则开销；
     4. `rewrite-engine.ts` / `commit-turn.ts` / `mcp-server.ts` / `regex-engine.ts`：确定性 `createDeterministicRewriteRng(seed)` 保证双文本随机替换一致；正则边界保护 `<update>` 与 `<UpdateVariable>`；修复导入规则前后端状态同步；兼容含引号分号的 CSS `@import` 剥离。
-- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（56/56 套件、537/537 测试）、`npm run build` 与本地安装实测全绿。
+- **验证状态**：`npm run typecheck`、`npx vitest run --maxWorkers=4`（57/57 套件、552/552 测试，含真实无头 Chrome 严格 CSP 端到端测试与 Fake-IP/代理回归测试）、`npm run build`（`dist/ui/index.html` 1,899.88 kB / gzip 521.08 kB）与本地覆写安装全绿。
 
 ## 2. 架构约束与关键契约
 - **目录与分层红线**：`src/core/` 零 AGY 宿主依赖；`src/agy/` 薄适配层；`src/ui/` 单文件打包（`vite-plugin-singlefile`），暖墨衬线书卷主题固定，移动端专属 UI/CSS 独立放在 `CompanionMobileChrome.tsx` + `companion-mobile.css`。
