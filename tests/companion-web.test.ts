@@ -21,6 +21,7 @@ import {
   CompanionWebManager,
   discoverLanIpv4Addresses,
   injectCompanionBootIntoHtml,
+  sanitizeBootstrapForCompanion,
 } from '../src/agy/companion-web.js';
 import {
   extractTryCloudflareUrl,
@@ -248,14 +249,22 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
     expect(bootPlain?.structuredContent?.companionWebStatus?.pairCode).toBeNull();
     expect(bootPlain?.structuredContent?.companionWebStatus?.qrSvg).toBeNull();
 
-    // 4. Restricted action (save_export) blocked & sensitive config keys stripped on story_app_update_config
-    const exportReq = encryptCompanionJson(encKey, { action: 'story_app_save_export', params: {} }, 'rpc:req');
-    const exportRes = await fetch(`${base}/api/rpc`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
-      body: JSON.stringify({ e2e: exportReq }),
-    });
-    expect(exportRes.status).toBe(403);
+    // 4. Restricted actions blocked & sensitive config keys stripped on story_app_update_config
+    for (const blockedAction of [
+      'story_app_save_export',
+      'story_app_install_update',
+      'story_app_check_update',
+    ]) {
+      const blockedReq = encryptCompanionJson(encKey, { action: blockedAction, params: {} }, 'rpc:req');
+      const blockedRes = await fetch(`${base}/api/rpc`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Cookie: cookieHeader },
+        body: JSON.stringify({ e2e: blockedReq }),
+      });
+      expect(blockedRes.status).toBe(403);
+    }
+
+    expect(sanitizeBootstrapForCompanion({ updateInfo: { status: 'available' }, ok: true })).toEqual({ ok: true });
 
     const cfgReq = encryptCompanionJson(
       encKey,
@@ -266,6 +275,8 @@ describe('CompanionWebManager E2E encrypted HTTP + auth + relay + security flow'
           allowExternalApiProxy: true,
           allowHostDomHelperMount: true,
           companionWeb: { enabled: false },
+          updateChannel: 'beta',
+          autoCheckUpdates: false,
         },
       },
       'rpc:req',

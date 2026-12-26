@@ -56,6 +56,11 @@ export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
   'story_app_st_media',
   'story_app_save_extension_settings',
   'story_app_merge_card_attributes',
+  'story_app_check_update',
+  'story_app_dismiss_update',
+  'story_app_check_activity',
+  'story_app_install_update',
+  'story_app_update_status',
 ]);
 
 /** Sensitive top-level config fields that cannot be modified from a remote Companion client. */
@@ -65,6 +70,8 @@ const RESTRICTED_CONFIG_KEYS = new Set<string>([
   'companionWeb',
   'imBridge',
   'managedExtensions',
+  'updateChannel',
+  'autoCheckUpdates',
 ]);
 
 interface CompanionSecretRecord {
@@ -284,18 +291,22 @@ export function sanitizeBootstrapForCompanion(
   structuredContent: Record<string, unknown> | undefined,
 ): Record<string, unknown> | undefined {
   if (!structuredContent) return structuredContent;
+  const hasUpdateInfo = 'updateInfo' in structuredContent;
   const rawStatus = structuredContent.companionWebStatus;
-  if (!rawStatus || typeof rawStatus !== 'object') return structuredContent;
-  const st = rawStatus as Partial<CompanionWebStatusSummary>;
-  return {
-    ...structuredContent,
-    companionWebStatus: {
+  const hasStatus = Boolean(rawStatus && typeof rawStatus === 'object');
+  if (!hasUpdateInfo && !hasStatus) return structuredContent;
+  const next: Record<string, unknown> = { ...structuredContent };
+  if (hasUpdateInfo) delete next.updateInfo;
+  if (hasStatus) {
+    const st = rawStatus as Partial<CompanionWebStatusSummary>;
+    next.companionWebStatus = {
       ...st,
       pairCode: null,
       pairUrl: null,
       qrSvg: null,
-    },
-  };
+    };
+  }
+  return next;
 }
 
 export class CompanionWebManager {

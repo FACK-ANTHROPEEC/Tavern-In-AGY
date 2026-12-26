@@ -36,7 +36,8 @@ TavernInAGY/
 │   │   ├── lorebook-engine.ts     # ST 世界书扫描（主/次关键词、正则、递归、预算 + AGY 冷却去重）
 │   │   ├── prompt-assembler.ts    # 严格 ST 顺序拼装器（含多开场白选择、记忆摘要契约与开局 MVU 补丁）+ UTF-8 20KB 分块切分器
 │   │   ├── story-log.ts           # 本地 JSONL 剧情楼层读写、编辑、记忆摘要编辑、回滚、无损多周目与滑动窗口/15 万预算续接
-│   │   └── storage.ts             # 原子化本地 JSON 仓储（Windows 并发 EPERM/EBUSY 重试 + 临时文件清理）
+│   │   ├── storage.ts             # 原子化本地 JSON 仓储（Windows 并发 EPERM/EBUSY 重试 + 临时文件清理）
+│   │   └── update-check.ts        # 插件内更新纯逻辑（SemVer 比较、渠道、仓库 URL 严格校验、资产与下载域白名单、结果类型）
 │   ├── agy/                       # 【极薄 AGY 适配层】
 │   │   ├── transcript-reader.ts   # 防御性解析 transcript.jsonl + readLastUserInputStamp 同轮步号指纹
 │   │   ├── hook-session-start.ts  # SessionStart 钩子（20KB 多块 injectSteps + 非导演隔离与分叉绑定 + 外部世界书 statData 回写 default + 导演 5 分钟 TTL 握手 + [Current Turn User Input] 注入 + isWriterSubagent 标记）
@@ -44,7 +45,8 @@ TavernInAGY/
 │   │   ├── hook-pre-tool-use.ts   # 宿主已验证写手绑定时的提交编号补齐
 │   │   ├── analyzer-runner.ts / table-db-runner.ts # 周期分析、填表与剧情规划
 │   │   ├── im-bridge-sidecar.ts   # 可选 IM 通道子进程
-│   │   └── mcp-server.ts          # 6 个公开工具 + 1 个 App 网关；轻量面板载荷、分片导入、周目与状态同步
+│   │   ├── mcp-server.ts          # 6 个公开工具 + 1 个 App 网关；轻量面板载荷、分片导入、周目与状态同步
+│   │   └── update-*.ts            # update-service（检查网络层）/ update-store（update-check.json 缓存）/ update-runtime（lib/*.mjs 动态 import 封装）/ update-activity（进程内任务计数）/ update-lock（锁存活与宽限判定）
 │   └── ui/                        # 【侧边栏 MCP App】React + Vite 单文件（暖墨衬线书卷风）
 │       ├── App.tsx                # 7 个顶栏入口（正文 / 角色 / 玩家 / 预设 / 世界书 / 记忆 / 设置）；「记忆」与「状态与设置」页内均为顶部横行子 TAB 分组
 │       ├── CharacterCardLibrary.tsx # 角色库：20 张分页、搜索、激活置顶、收藏及缩略图
@@ -57,6 +59,7 @@ TavernInAGY/
 │       ├── MvuZodRuntimeHost.tsx  # 静默后台沙箱宿主（onLoad 同步与引用稳定化，自动运行助手脚本注册 Zod Schema 并回写 stat_data）
 │       ├── MvuTreeView.tsx        # 通用可折叠 stat_data 属性树
 │       ├── TavernFrontendHost.tsx # 通用侧边栏卡片前端美化 / 悬浮球舞台（全 iframe 沙箱，无 new Function）
+│       ├── UpdatePanel.tsx / update-view.ts # 更新 banner 与「关于与更新」子页（纯展示 + 判定纯函数）
 │       └── styles.css             # 暖深墨信纸横纹 + 宋体衬线 + 顶栏布局 + 滑块字号/行距变量绑定
 ├── plugin/                        # AGY 插件清单模板（由安装器打包复制至全局插件目录并原子替换）
 │   ├── plugin.json                # 插件清单（版本与前后端保持一致）
@@ -75,7 +78,8 @@ TavernInAGY/
 ├── scripts/uninstall.mjs          # 卸载并干净注销 config.json / hooks.json（默认保留 plugin_data 用户数据）
 ├── scripts/build-release.mjs      # 方案 A：esbuild 预打包后端（免 node_modules）并生成 .bundle.gz 与 Release .zip
 ├── scripts/bump-version.mjs       # 一键同步 package.json / plugin.json / RUNTIME_VERSION / UI_VERSION 版本号
-├── lib/                           # 安装生命周期核心（atomic-fs 原子写、package 校验与 Zip 打包、lifecycle 安装/卸载/回滚）
+├── scripts/update-worker.mjs      # 独立后台更新进程入口（Node ≥ 20 检查 → runUpdateWorkerCli）
+├── lib/                           # 安装生命周期核心（atomic-fs 原子写、package 校验与 Zip 打包、lifecycle 安装/卸载/回滚；另有 update-manager 更新状态机与 worker 启动、activity-probe 更新前任务探测、proxy-detect / proxy-fetch 系统代理探测与经代理 fetch）
 └── tests/                         # Vitest 单元与集成测试；使用项目测试样本，不提交私人素材
 ```
 
@@ -148,9 +152,21 @@ TavernInAGY/
 
 ### 2.5 分层记忆、周期分析与可选 IM（v0.9.0 起）
 - **TableDB**：`table-db-*.ts` 与 `table-db-runner.ts` 提供模板、结构化表行、自动/手动填表、行锁和回滚快照。模板可设为新存档默认；要把模板应用至有数据的当前存档，必须显式选择并二次确认清空范围。
-- **RUBY 周期分析 / 剧情导演**：周期档案分析（兼容角色卡内嵌的 RUBY v3 配置）是结构化数据库的上层动态档案，配置位于「记忆 → 结构化数据库」栏内（与表库同屏；`SharedExecutorSettings` 提供的共享后台执行器选择 / 子智能体档位 / 外部副模型 API 表单位于上方数据库主卡片的 `executorSection` 插槽，周期分析卡片只保留一行当前执行器指引）；不开结构化数据库时周期分析仍按「底层总结数据源」回退（卡内静态 TavernDB 汇总条目 → 逐楼小总结 → 纯增量原文）；剧情导演（阶段目标生成器，原 QRF）配置位于「记忆 → 剧情导演（阶段目标）」。两者共用共享后台执行器（子智能体或外部 OpenAI-compatible API），默认关闭，不应在未启用时对剧情注入或发请求。「状态与设置」页的其余设置按功能分为 5 个顶部横行子 TAB：状态总览（MVU 前端宿主、脚本异常、变量树、基础状态栏）/ 外观与阅读（外观与页面尺寸、作者注释、渲染与世界书）/ 文本处理（敏感词注音过滤、前置校准语料）/ 运行与存档（运行架构、多周目存档管理）/ 外部连接（卡片脚本外部模型 API 转发开关、双向 IM 通道）。
+- **RUBY 周期分析 / 剧情导演**：周期档案分析（兼容角色卡内嵌的 RUBY v3 配置）是结构化数据库的上层动态档案，配置位于「记忆 → 结构化数据库」栏内（与表库同屏；`SharedExecutorSettings` 提供的共享后台执行器选择 / 子智能体档位 / 外部副模型 API 表单位于上方数据库主卡片的 `executorSection` 插槽，周期分析卡片只保留一行当前执行器指引）；不开结构化数据库时周期分析仍按「底层总结数据源」回退（卡内静态 TavernDB 汇总条目 → 逐楼小总结 → 纯增量原文）；剧情导演（阶段目标生成器，原 QRF）配置位于「记忆 → 剧情导演（阶段目标）」。两者共用共享后台执行器（子智能体或外部 OpenAI-compatible API），默认关闭，不应在未启用时对剧情注入或发请求。「状态与设置」页的其余设置按功能分为 7 个顶部横行子 TAB：状态总览（MVU 前端宿主、脚本异常、变量树、基础状态栏）/ 外观与阅读（外观与页面尺寸、作者注释、渲染与世界书）/ 文本处理（敏感词注音过滤、前置校准语料）/ 运行与存档（运行架构、多周目存档管理）/ 扩展与插件（托管扩展与宿主 DOM 挂载）/ 外部连接（卡片脚本外部模型 API 转发开关、双向 IM 通道）/ 关于与更新（版本信息、渠道切换、插件内更新）。
 - **双向 IM**：`im-bridge-sidecar.ts` 与 `plugin/sidecars/im-bridge/sidecar.json` 管理 Telegram、飞书、Discord、Matrix 的收发；通道默认关闭。启用前绑定目标，凭据由用户配置并独立保存在插件数据目录，不能回填到公开样本或普通 bootstrap 载荷。
 - **IM 过程输出（`im-progress.ts` / `im-channels.ts` / `im-dispatcher.ts` / `transcript-reader.ts`）**：开关 `imBridge.processOutput`（默认开，UI「过程输出」）。生成期间向 IM 发送一条简短进度行：**优先镜像主窗口中导演自己写的俏皮进度便签**（`readLatestDirectorProgressNote` 从主会话 `transcript.jsonl` 读取本轮 `USER_INPUT` 之后的 `PLANNER_RESPONSE.content`，`normalizeDirectorProgressNote` 只接受不超过 160 字、以 emoji 开头或含「喵」的短句，拒绝楼层索引行 `✦ 第 #N 楼已落笔…`、OOC 回复与含 `[PLOT_READY]` / `story-*` / `jobId` 等内部字样的文本）——例如 `🎨 正在进行剧情规划喵～，请稍等一下下～`、`✍️ 剧情规划好啦，正在努力码字中喵～…`、`📝 故事写好啦，正在整理小本本档案喵～…`；没有便签时回退到固定文案：`🖋️ 正在构思剧情…`（开始占位）→ `🗺️ 剧情规划已完成 · 正在落笔…`（`commitPlotPlanSubagentResult` / `runExternalApiPlotPlan` 成功时）→ 若落笔后有后台整理（`evaluatePostCommitBackgroundWork` 有排队）则 `📚 后台整理中（记忆库 / 动态档案）…` → `📚 后台整理已完成（记忆库 N 组 · 档案 N 项）`（子智能体在最后一次 `story_update_state{analysisCommit}` 且 `remainingCount === 0` 时；外部 API 在 `enqueueStoryWork` 哨兵排空后；早到的完成信号记在 `imRuntime.progressBackgroundDoneAt`，由 settle 直接收尾）。便签更新由 `syncImProgressFromTranscript` 负责（sidecar 1.5s 泵循环与侧栏 `story_app_im_poll_inbox` 轮询各调一次；只在有可编辑进度行且便签变化时才编辑；`progress.noteText` 记录已展示的便签，切到「后台整理中」后旧便签不会回弹，只有更新的便签才会替换）。Discord / Telegram 原地编辑同一条消息（Discord 用 `-# ` 子文本行），无后台时正文送达即删除，有后台时保留「已完成」小字条；飞书 / Matrix 不能廉价编辑，只发完成节点的单条提示（规划节点同样优先用便签文字）。状态存于 `imRuntime.progress`，超过 5 分钟视为过期并清理；`onlyReplyToImTurns` 对本地回合生效时不发。
+
+### 2.6 插件内更新（检查 + 点击更新）
+
+- **检查**：`src/core/update-check.ts`（纯逻辑）+ `src/agy/update-service.ts`（网络，fetcher 可注入）+ `src/agy/update-store.ts`（`<dataDir>/update-check.json` 缓存，TTL 12 小时）。网络只在后端发起，侧栏只渲染快照；钩子不参与；全部 fail-open。
+- **系统代理**：`lib/proxy-detect.mjs` 只读系统设置（Windows 注册表 / macOS `scutil --proxy` / Linux `gsettings` + 环境变量），不扫描端口、不做连通性验证；`lib/proxy-fetch.mjs` 的 `createUpdateFetcher()` 提供 fetch 兼容层（HTTP CONNECT / SOCKS5），候选逐个尝试后回退直连。检查与下载共用它。
+- **任务检测**：`lib/activity-probe.mjs` 的 `probeActivity(dataDir, now)` 读 `plugin_data` 下的会话与运行时 JSON，只保留 `block`（回合已派发未落盘、回合进行中、暂存输入未消费、Stop 钩子回合未落盘、复用子智能体未落盘、分析器排队/在途、剧情规划待消费、待处理分支、IM 待投递队列）与一种 `warn`（状态文件读不到）。IM / 手机伴侣「在线但空闲」不参与判定。不要复用 `isDirectorBusy()`。后台外部模型任务（`enqueueStoryWork`）落盘后没有磁盘痕迹，由 `src/agy/update-activity.ts` 的进程内 `background-api` 计数在点击时补上。
+- **安装**：`lib/update-manager.mjs`（`startUpdate` / `updateStatus` / `runUpdateJob`）+ `scripts/update-worker.mjs`。状态机 `preparing → downloading → verifying → ready → installing → completed / failed / rolled-back`；状态、锁、日志与 job 目录都在 `plugin_data` 下。有拦截项时只下载不安装（`ready`），安装始终需要用户点击；替换前在 `beforePromote` 里再探测一次。
+- **worker 启动**：detached node（`spawn(process.execPath, …, { detached: true, windowsHide: true })` + `unref()`）。只有实测发现 worker 被宿主连带杀掉时才加 `explorer.exe` 交接。
+- **锁规则**：`update.lock` 只看 worker 进程是否存活 —— 存活就一律不碰（恢复与新任务都等它退出），只有 pid 已死才接管；超过 15 分钟只追加提示，不接管。worker 自带 10 分钟看门狗（超时写 `failed`、释放锁、非零退出）；看门狗管不到被同步代码卡死的 worker，此时需手动结束 `update-worker` 进程。stage 到 `jobs/<uuid>/bootstrap/` 的 10 个文件缺一即报错（任务探测缺失时不能静默放行）。状态查询同样不提前判在途 worker 超时（pid 存活时原样返回，超过 12 分钟才报 `failed`）。锁判定与「本进程自锁 90 秒宽限」在 `src/agy/update-lock.ts`：worker 始终没接管锁时，状态查询把该次尝试结算为 `failed` 并释放锁。
+- **中断恢复**：`lib/lifecycle.mjs` 写 `plugin_data/install-recovery.json`（`replacing` / `verifying` / `verified`），`recoverInterruptedInstall()` 在 worker 启动、MCP server 启动与状态查询时尝试回滚。标记里的 `backupComplete` 说明备份是否完整：原位覆盖的备份是拷贝，只有标记为完整才回滚；`replacing` 阶段备份不完整时安装目录还没被动过，只恢复配置登记并清标记，绝不用半份备份覆盖可用安装。
+- **检查器依赖资产命名（改发布流程前必读）**：检查器按 `tavern-in-agy-v{version}.bundle.gz` 与同名 `.sha256` 查找资产，优先使用 GitHub API 返回的 `digest`；仓库地址来自随包分发的 `project.json` 的 `githubUrl`（必须是 `https://github.com/{owner}/{repo}`）。改名、去掉 `.sha256` 或改 `project.json` 字段都会让「可安装」判定失效。
+- **硬约束**：更新模块禁止 `console.log`（stdio 协议）；后端 TS 不能静态 import `lib/*.mjs`，只能经 `src/agy/update-runtime.ts` 按绝对路径动态 `import()`；新增的 `lib/*.mjs` 与 `scripts/update-worker.mjs` 必须同时列进 `lib/package.mjs` 的 `PACKAGE_ITEMS` 与 `scripts/build-release.mjs` 的 `INSTALLER_COPY_FILES`。
 
 ---
 

@@ -1,11 +1,33 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import { isDirectMain } from './is-direct-main.js';
+import { normalizeUpdateChannel } from '../core/update-check.js';
+import { readDefaultReleasesUrl } from './update-service.js';
+import { createUpdateCheckStore, readCachedUpdateAsset, writePrivateJsonAtomic } from './update-store.js';
+import {
+  clearReadyState,
+  getMaintenancePaths,
+  probeActivity,
+  recoverInterruptedInstall,
+  resolvePluginRoot,
+  startUpdate,
+  updateStatus,
+  type ActivityItem,
+  type UpdateLockRecord,
+  type UpdateStatusPayload,
+} from './update-runtime.js';
+import { getInProcessActivityItems, runWithInProcessActivity } from './update-activity.js';
+import {
+  isAbandonedSelfLock,
+  isUpdateLockLongRunning,
+  isUpdateWorkerRunning,
+  SELF_LOCK_GRACE_MS,
+} from './update-lock.js';
 import type { z as ZodNS } from 'zod';
 import type * as AnalyzerRunnerModule from './analyzer-runner.js';
 import type * as TableDbRunnerModule from './table-db-runner.js';
@@ -385,6 +407,10 @@ const MAX_SCOPED_VARS_JSON_CHARS = 256_000;
 const storage = new TavernStorage();
 activeCrashLogDir = storage.rootDir;
 const storyLog = new StoryLogStore(storage.rootDir);
+const updateStore = createUpdateCheckStore(storage.rootDir, {
+  defaultReleaseUrl: () => readDefaultReleasesUrl(),
+});
+const currentUpdateChannel = () => normalizeUpdateChannel(storage.getConfig().updateChannel);
 
 function loadAppIconSvg(): string {
   const candidates = [
@@ -1362,6 +1388,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
     lorebookSettings: config.lorebookSettings ?? {},
     dataDir: storage.rootDir,
     versionInfo: readInstalledVersionInfo(),
+    updateInfo: updateStore.snapshot(RUNTIME_VERSION, currentUpdateChannel()),
   };
 }
 
@@ -1677,7 +1704,7 @@ server.registerTool(
   async (args, { signal }) => {
     await ensureHeavySubsystems();
     if (args.runPlotPlan) {
-      const plotRes = await runExternalApiPlotPlan(storage, { signal });
+      const plotRes = await runWithInProcessActivity('plot-plan', () => runExternalApiPlotPlan(storage, { signal }));
       return {
         content: [{ type: 'text', text: `${plotRes.summary} [PLOT_READY]` }],
         structuredContent: { plotPlan: plotRes },
@@ -4169,6 +4196,8 @@ registerAppAction(
       enabled: z.boolean().optional(),
       allowExternalApiProxy: z.boolean().optional(),
       allowHostDomHelperMount: z.boolean().optional(),
+      updateChannel: z.enum(['stable', 'beta']).optional(),
+      autoCheckUpdates: z.boolean().optional(),
       userName: z.string().optional(),
       userPersona: z.string().optional(),
       activeCardId: z.string().nullable().optional(),
@@ -4301,6 +4330,297 @@ registerAppAction(
     return {
       content: [{ type: 'text', text: 'config updated' }],
       structuredContent: buildBootstrapPayload(),
+    };
+  },
+);
+
+// --- In-plugin update actions (Phase 1 checks + Phase 2 install handoff) ---
+
+function readUpdateLock(dataDir: string): UpdateLockRecord | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dataDir, 'update.lock'), 'utf8')) as Record<string, unknown>;
+    const pid = Number(raw?.pid);
+    const startedAt = Number(raw?.startedAt);
+    const nonce = typeof raw?.nonce === 'string' ? raw.nonce : '';
+    if (!Number.isInteger(pid) || pid <= 0 || !nonce || !Number.isFinite(startedAt)) return null;
+    return { pid, nonce, startedAt };
+  } catch {
+    return null;
+  }
+}
+
+const UPDATE_IN_FLIGHT_STATUSES = new Set(['preparing', 'downloading', 'verifying', 'installing']);
+
+/**
+ * The worker we launched never took the lock over (unreadable plan, import failure, unsupported
+ * Node): fail the attempt and drop our own lock instead of leaving it pending for the whole
+ * server lifetime.
+ */
+function settleAbandonedUpdateAttempt(lock: UpdateLockRecord): void {
+  const statePath = path.join(storage.rootDir, 'update-state.json');
+  try {
+    const raw = fs.existsSync(statePath)
+      ? (JSON.parse(fs.readFileSync(statePath, 'utf8')) as Record<string, unknown>)
+      : null;
+    if (raw && typeof raw.status === 'string' && UPDATE_IN_FLIGHT_STATUSES.has(raw.status)) {
+      writePrivateJsonAtomic(statePath, {
+        status: 'failed',
+        ...(typeof raw.version === 'string' ? { version: raw.version } : {}),
+        ...(typeof raw.attemptId === 'string' ? { attemptId: raw.attemptId } : {}),
+        error: '更新进程未能启动（锁未被接管）',
+        at: Date.now(),
+      });
+    }
+  } catch {
+    // ignore state settle failure
+  }
+  try {
+    const current = readUpdateLock(storage.rootDir);
+    if (current?.nonce === lock.nonce) fs.unlinkSync(path.join(storage.rootDir, 'update.lock'));
+  } catch {
+    // ignore lock cleanup failure
+  }
+}
+
+async function collectUpdateActivity(): Promise<{ busy: boolean; items: ActivityItem[] }> {
+  const items: ActivityItem[] = [];
+  const push = (item: ActivityItem) => {
+    if (!items.some((existing) => existing.id === item.id)) items.push(item);
+  };
+  try {
+    const disk = await probeActivity(storage.rootDir, Date.now());
+    for (const item of disk.items) push(item);
+  } catch {
+    // fail-open: disk probe failures never block the update flow
+  }
+  try {
+    for (const item of getInProcessActivityItems()) push(item);
+  } catch {
+    // ignore in-process counter failures
+  }
+  return { busy: items.some((item) => item.level === 'block'), items };
+}
+
+registerAppAction(
+  'story_app_check_update',
+  {
+    title: 'Check for Plugin Updates',
+    description: 'Check GitHub Releases for a newer TavernInAGY build (cached unless force).',
+    inputSchema: { force: z.boolean().optional() },
+    _meta: APP_ONLY_META,
+  },
+  async ({ force }, { signal }) => {
+    const snapshot = await updateStore.autoCheck({
+      currentVersion: RUNTIME_VERSION,
+      channel: currentUpdateChannel(),
+      force: force === true,
+      autoEnabled: storage.getConfig().autoCheckUpdates !== false,
+      signal,
+    });
+    return {
+      content: [{ type: 'text', text: snapshot.status }],
+      structuredContent: snapshot as unknown as Record<string, unknown>,
+    };
+  },
+);
+
+registerAppAction(
+  'story_app_dismiss_update',
+  {
+    title: 'Dismiss Update Notice',
+    description: 'Hide the update banner for one version until a newer release appears.',
+    inputSchema: { version: z.string().max(64) },
+    _meta: APP_ONLY_META,
+  },
+  ({ version }) => ({
+    content: [],
+    structuredContent: updateStore.dismiss(version, RUNTIME_VERSION, currentUpdateChannel()) as unknown as Record<
+      string,
+      unknown
+    >,
+  }),
+);
+
+registerAppAction(
+  'story_app_check_activity',
+  {
+    title: 'Check In-Flight Update Blockers',
+    description: 'List background jobs and pending story work that would block installing a downloaded update.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const activity = await collectUpdateActivity();
+      return {
+        content: [{ type: 'text', text: activity.busy ? 'busy' : 'idle' }],
+        structuredContent: { busy: activity.busy, items: activity.items },
+      };
+    } catch {
+      return { content: [{ type: 'text', text: 'idle' }], structuredContent: { busy: false, items: [] } };
+    }
+  },
+);
+
+registerAppAction(
+  'story_app_install_update',
+  {
+    title: 'Download or Install Plugin Update',
+    description: 'Start the background update worker for a confirmed release (downloads only while tasks are in flight).',
+    inputSchema: {
+      version: z.string().max(64),
+      intent: z.enum(['update', 'install']).optional(),
+    },
+    _meta: APP_ONLY_META,
+  },
+  async ({ version, intent }) => {
+    const actionIntent: 'update' | 'install' = intent === 'install' ? 'install' : 'update';
+    let activity: { busy: boolean; items: ActivityItem[] } = { busy: false, items: [] };
+    try {
+      activity = await collectUpdateActivity();
+    } catch {
+      // fail-open: an unreadable disk probe must not block the update button
+    }
+    if (activity.busy && actionIntent === 'install') {
+      return {
+        content: [{ type: 'text', text: 'busy' }],
+        structuredContent: { status: 'busy', version, items: activity.items },
+      };
+    }
+    const mode: 'download' | 'install' = activity.busy ? 'download' : 'install';
+    let snapshot = updateStore.snapshot(RUNTIME_VERSION, currentUpdateChannel());
+    try {
+      snapshot = await updateStore.autoCheck({
+        currentVersion: RUNTIME_VERSION,
+        channel: currentUpdateChannel(),
+        force: true,
+        autoEnabled: storage.getConfig().autoCheckUpdates !== false,
+      });
+    } catch {
+      // fall back to the cached snapshot; the version check below rejects stale data
+    }
+    const requestedVersion = typeof version === 'string' ? version.trim() : '';
+    if (snapshot.status !== 'available' || snapshot.version !== requestedVersion || !snapshot.canInstall) {
+      await clearReadyState(storage.rootDir);
+      return {
+        content: [{ type: 'text', text: 'version-changed' }],
+        structuredContent: { status: 'version-changed', updateInfo: snapshot },
+      };
+    }
+    const asset = readCachedUpdateAsset(storage.rootDir, snapshot.channel, snapshot.version);
+    if (!asset) {
+      await clearReadyState(storage.rootDir);
+      return {
+        content: [{ type: 'text', text: 'version-changed' }],
+        structuredContent: { status: 'version-changed', updateInfo: snapshot },
+      };
+    }
+    const attemptId = randomUUID();
+    const warnItems = activity.items.filter((item) => item.level === 'warn');
+    try {
+      const paths = await getMaintenancePaths();
+      const started = await startUpdate({
+        dataDir: storage.rootDir,
+        home: paths.home,
+        version: snapshot.version,
+        asset: {
+          name: asset.name,
+          url: asset.url,
+          ...(asset.sha256 ? { sha256: asset.sha256 } : {}),
+          ...(asset.checksumUrl ? { checksumUrl: asset.checksumUrl } : {}),
+        },
+        mode,
+        attemptId,
+        pluginRoot: resolvePluginRoot(__dirname),
+        confirmedVersion: requestedVersion,
+        selfLockGraceMs: SELF_LOCK_GRACE_MS,
+        recoverBeforeStage: true,
+        execPath: process.execPath,
+      });
+      if (started.status === 'version-changed') {
+        await clearReadyState(storage.rootDir);
+        return {
+          content: [{ type: 'text', text: 'version-changed' }],
+          structuredContent: { status: 'version-changed', updateInfo: snapshot },
+        };
+      }
+      return {
+        content: [{ type: 'text', text: 'preparing' }],
+        structuredContent: {
+          status: 'preparing',
+          version: started.version || snapshot.version,
+          attemptId: started.attemptId || attemptId,
+          ...(warnItems.length > 0 ? { items: warnItems } : {}),
+        },
+      };
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      if (message.includes('更新正在进行')) {
+        const busyItems = [...activity.items];
+        if (isUpdateLockLongRunning(readUpdateLock(storage.rootDir))) {
+          busyItems.push({
+            id: 'process:update-worker-long',
+            level: 'warn',
+            label: '已有更新进程运行超过 15 分钟；若确认它已卡死，可结束 update-worker 进程后重试',
+            source: 'process',
+          });
+        }
+        return {
+          content: [{ type: 'text', text: 'busy' }],
+          structuredContent: { status: 'busy', version: snapshot.version, items: busyItems },
+        };
+      }
+      const safeMessage = message.slice(0, 240);
+      if (!isUpdateWorkerRunning(readUpdateLock(storage.rootDir))) {
+        try {
+          writePrivateJsonAtomic(path.join(storage.rootDir, 'update-state.json'), {
+            status: 'failed',
+            version: snapshot.version,
+            attemptId,
+            error: safeMessage,
+            at: Date.now(),
+          });
+        } catch {
+          // ignore state write failure
+        }
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text', text: `更新启动失败：${safeMessage}` }],
+        structuredContent: { status: 'failed', version: snapshot.version, attemptId, error: safeMessage },
+      };
+    }
+  },
+);
+
+registerAppAction(
+  'story_app_update_status',
+  {
+    title: 'Get Plugin Update Status',
+    description: 'Return background update worker progress and recover an interrupted install when no worker is running.',
+    inputSchema: {},
+    _meta: APP_ONLY_META,
+  },
+  async () => {
+    try {
+      const lock = readUpdateLock(storage.rootDir);
+      if (lock && isAbandonedSelfLock(lock)) {
+        settleAbandonedUpdateAttempt(lock);
+      } else if (!isUpdateWorkerRunning(lock)) {
+        await recoverInterruptedInstall();
+      }
+    } catch {
+      // fail-open: recovery is best-effort
+    }
+    let result: UpdateStatusPayload;
+    try {
+      result = await updateStatus(storage.rootDir, { currentVersion: RUNTIME_VERSION, now: Date.now() });
+    } catch {
+      result = { status: 'idle' };
+    }
+    return {
+      content: [{ type: 'text', text: result.status }],
+      structuredContent: result as unknown as Record<string, unknown>,
     };
   },
 );
@@ -5593,7 +5913,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ taskSpec, runAll }, { signal }) => {
-    const result = await runManualAnalyzerTasks(storage, { taskSpec, runAll, signal });
+    const result = await runWithInProcessActivity('analyzer', () => runManualAnalyzerTasks(storage, { taskSpec, runAll, signal }));
     return {
       content: [{ type: 'text', text: result.summary }],
       structuredContent: {
@@ -5815,7 +6135,7 @@ registerAppAction(
     _meta: APP_ONLY_META,
   },
   async ({ targetSheetKeys }, { signal }) => {
-    const result = await runManualTableDbUpdate(storage, { targetSheetKeys, signal });
+    const result = await runWithInProcessActivity('table-db', () => runManualTableDbUpdate(storage, { targetSheetKeys, signal }));
     return {
       content: [{ type: 'text', text: result.summary }],
       structuredContent: {
@@ -6796,6 +7116,26 @@ async function main() {
     : new StdioServerTransport();
   earlyStdioBridge?.markHandedOff();
   await server.connect(transport);
+
+  try {
+    const bootConfig = storage.getConfig();
+    void updateStore
+      .autoCheck({
+        currentVersion: RUNTIME_VERSION,
+        channel: normalizeUpdateChannel(bootConfig.updateChannel),
+        force: false,
+        autoEnabled: bootConfig.autoCheckUpdates !== false,
+      })
+      .catch(() => {});
+  } catch {
+    // fail-open: update checks must never affect MCP startup
+  }
+  try {
+    const bootLock = readUpdateLock(storage.rootDir);
+    if (!isUpdateWorkerRunning(bootLock)) void recoverInterruptedInstall().catch(() => {});
+  } catch {
+    // fail-open: interrupted-install recovery is best-effort
+  }
 
   let stopping = false;
   const stopBackgroundServices = () => {
