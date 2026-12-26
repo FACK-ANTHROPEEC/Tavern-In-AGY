@@ -42,6 +42,7 @@ const PAIR_ALPHABET = '0123456789';
 
 /** Actions blocked on the remote companion RPC endpoint to prevent remote config/secret/filesystem tampering. */
 export const BLOCKED_COMPANION_ACTIONS = new Set<string>([
+  'story_app_toggle_fullscreen',
   'story_app_update_companion_web',
   'story_app_rotate_companion_secret',
   'story_app_companion_poll_inbox',
