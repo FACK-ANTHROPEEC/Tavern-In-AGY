@@ -12,33 +12,47 @@ import type { LibraryActions } from './useScriptLibrary';
 function LorebookBudget({ value, callTool }: { value: number; callTool: LibraryActions['callTool'] }) {
   const [draft, setDraft] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
-  const amount = draft ?? String(value);
-  const floor = Number(amount);
-  const valid = amount !== '' && Number.isInteger(floor) && floor >= 0 && floor <= MAX_LOREBOOK_BUDGET_FLOOR;
   const id = useId();
 
+  async function save(input: HTMLInputElement) {
+    if (saving || draft === null) return;
+    const floor = input.valueAsNumber;
+    if (!input.validity.valid || !Number.isInteger(floor) || floor === value) {
+      setDraft(null);
+      return;
+    }
+    setSaving(true);
+    try {
+      await callTool('story_app_update_config', { lorebookBudgetFloor: floor });
+    } finally {
+      setDraft(null);
+      setSaving(false);
+    }
+  }
+
   return (
-    <form onSubmit={async event => {
-      event.preventDefault();
-      if (saving || !valid || floor === value) return;
-      setSaving(true);
-      try {
-        if (await callTool('story_app_update_config', { lorebookBudgetFloor: floor })) setDraft(null);
-      } finally {
-        setSaving(false);
-      }
-    }}>
-      <label htmlFor={id}>普通世界书预算下限（估算 token）</label>
-      <div className="row">
-        <input type="range" min={0} max={MAX_LOREBOOK_BUDGET_FLOOR} step={512}
-          aria-label="调整普通世界书预算下限" style={{ flex: 1, minWidth: 0 }}
-          value={valid ? floor : value} disabled={saving} onChange={e => setDraft(e.target.value)} />
-        <input id={id} type="number" className="input" min={0} max={MAX_LOREBOOK_BUDGET_FLOOR}
-          style={{ width: 88 }} value={amount} disabled={saving} onChange={e => setDraft(e.target.value)} />
-        <button type="submit" className="btn" disabled={saving || !valid || floor === value}>应用</button>
-      </div>
-      <div className="muted">0 沿用原书预算。内嵌与外挂世界书的关键词条共享预算，取各书预算和下限中的最大值。常驻词条和表格不受影响。</div>
-    </form>
+    <div className="row" title="0 沿用原书预算。内嵌与外挂世界书的关键词条共享预算，取各书预算和下限中的最大值。常驻词条和表格不受影响。">
+      <label className="muted" htmlFor={id}>普通世界书预算下限（估算 token）</label>
+      <input
+        id={id}
+        type="number"
+        className="input"
+        style={{ width: 80, flexShrink: 0 }}
+        min={0}
+        max={MAX_LOREBOOK_BUDGET_FLOOR}
+        step={1}
+        value={draft ?? value}
+        disabled={saving}
+        onChange={e => setDraft(e.target.value)}
+        onBlur={e => void save(e.currentTarget)}
+        onKeyDown={e => {
+          if (e.key === 'Enter' && !e.nativeEvent.isComposing) {
+            e.preventDefault();
+            e.currentTarget.blur();
+          }
+        }}
+      />
+    </div>
   );
 }
 
