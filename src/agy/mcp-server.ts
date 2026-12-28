@@ -1728,6 +1728,7 @@ server.registerTool(
     if (card?.embeddedLorebook) books.unshift(card.embeddedLorebook);
 
     const res = scanLorebooks(books, {
+      lorebookBudgetFloor: config.lorebookBudgetFloor,
       recentMessages: [query],
       currentTurn: 1,
       cooldownTurns: 0,

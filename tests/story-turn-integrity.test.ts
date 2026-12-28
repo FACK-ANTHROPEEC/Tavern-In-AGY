@@ -9,6 +9,8 @@ import { captureTableFloorSnapshot } from '../src/core/table-db-engine.js';
 import { loadActiveTableDbLorebook, loadOrCreateStoryTableDb } from '../src/agy/table-db-runner.js';
 import { TavernStorage } from '../src/core/storage.js';
 import { StoryLogStore } from '../src/core/story-log.js';
+import { assembleSessionStart } from '../src/core/prompt-assembler.js';
+import { buildTurnDelta } from '../src/agy/turn-delta.js';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { handleSessionStart } from '../src/agy/hook-session-start.js';
 import { handlePreToolUse } from '../src/agy/hook-pre-tool-use.js';
@@ -62,6 +64,40 @@ describe('turn and save integrity across the host hooks', () => {
     await server?.close();
     vi.unstubAllEnvs();
     fs.rmSync(dataDir, {recursive: true, force: true});
+  });
+
+  it('applies the saved lorebook floor to search, fresh writers and reused writers', async () => {
+    const book = {
+      token_budget: 512,
+      entries: [1, 2].map(uid => ({ uid, key: ['harbor'], content: 'water'.repeat(200), order: 10 - uid })),
+    };
+    await call('story_app_import_lorebook', { filename: 'port.json', jsonText: JSON.stringify(book) });
+    const hits = async () => (await call('story_search_lorebook', { query: 'harbor' })).hits.length;
+    const writerCounts = () => {
+      const config = storage.getConfig();
+      const session = storage.getSession('default');
+      session.lastIssuedCommitId = 'test';
+      session.lastUserInputForCommit = 'harbor';
+      storage.saveSession(session);
+      const fresh = assembleSessionStart({
+        config, session, card: storage.getCard('hero')!, preset: null,
+        lorebooks: storage.listLorebooks(), recentTurnTexts: ['harbor'],
+      });
+      const delta = buildTurnDelta({ storage, storyKey: 'hero' });
+      return [fresh.triggeredLorebookKeys.length, delta?.seenLorebookKeys.length];
+    };
+    expect(await hits()).toBe(1);
+    expect(writerCounts()).toEqual([1, 1]);
+    await call('story_app_update_config', { lorebookBudgetFloor: 10240 });
+    expect((await call('story_app_bootstrap')).config.lorebookBudgetFloor).toBe(10240);
+    expect(await hits()).toBe(2);
+    expect(writerCounts()).toEqual([2, 2]);
+    for (const lorebookBudgetFloor of [-1, 1.5, 65537]) {
+      expect((await tool('story_app_update_config', { lorebookBudgetFloor })).isError).toBe(true);
+    }
+    expect(storage.getConfig().lorebookBudgetFloor).toBe(10240);
+    await call('story_app_update_config', { lorebookBudgetFloor: 0 });
+    expect(await hits()).toBe(1);
   });
 
   it('keeps the selected UI theme across bootstrap and independent reading changes', async () => {

@@ -951,7 +951,7 @@ function assemblePlotPromptFromStorage(
   const { userInput, history, scanMessages } = buildStoryInput(
     turns, params.userInput, config, params.card, params.storyKey,
   );
-  const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex);
+  const matchedLore = buildPlannerMatchedLoreEntries(loreBooks, scanMessages, loreIndex, config.lorebookBudgetFloor);
   const loreMatchedText = formatPlannerMatchedLoreBlocks(matchedLore.entries, matchedLore.skipped);
 
   return {
@@ -1348,6 +1348,7 @@ const PROMOTED_LORE_MAX_CHARS = 12_000;
  * are skipped, so naming an entry that is already in play never injects it twice.
  */
 export function buildPromotedLorebook(params: {
+  lorebookBudgetFloor?: number;
   card: CharacterCard;
   lorebooks: Lorebook[];
   promoted: ReadonlyArray<{ bookId: string; uid: string; comment: string }>;
@@ -1359,6 +1360,7 @@ export function buildPromotedLorebook(params: {
   if (books.length === 0 || promoted.length === 0) return null;
 
   const scan = scanLorebooks(books, {
+    lorebookBudgetFloor: params.lorebookBudgetFloor,
     recentMessages: [...scanMessages],
     injectedText: params.injectedText,
     currentTurn: 1,

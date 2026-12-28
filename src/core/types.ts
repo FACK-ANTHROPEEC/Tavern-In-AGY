@@ -791,6 +791,7 @@ export type UserPersonaChange =
   | { type: 'activate' | 'delete'; id: string };
 
 export const READING_WIDTH_PERCENTAGES = ['60%', '70%', '80%', '90%', '100%'] as const;
+export const MAX_LOREBOOK_BUDGET_FLOOR = 65_536;
 
 export interface TavernConfig {
   enabled: boolean;
@@ -805,6 +806,8 @@ export interface TavernConfig {
   activePresetId: string | null;
   activeLorebookIds: string[];
   cooldownTurns: number;
+  /** Minimum shared keyword budget for ordinary books. Zero keeps the books' own budgets. */
+  lorebookBudgetFloor?: number;
   stateRefreshInterval: number;
   postHistoryRefreshInterval: number;
   enablePostHistoryInjection: boolean;
@@ -1325,6 +1328,7 @@ export function createDefaultConfig(): TavernConfig {
     activePresetId: null,
     activeLorebookIds: [],
     cooldownTurns: 3,
+    lorebookBudgetFloor: 0,
     stateRefreshInterval: 3,
     postHistoryRefreshInterval: 0,
     enablePostHistoryInjection: true,

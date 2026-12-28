@@ -137,6 +137,7 @@ export function buildTurnDelta(params: BuildTurnDeltaParams): TurnDelta | null {
   if (promoted.text) parts.push(`[Promoted Lore]\n${promoted.text}`);
 
   const scan = scanLorebooks(books, {
+    lorebookBudgetFloor: config.lorebookBudgetFloor,
     recentMessages: scanMessages,
     injectedText: extension.scanText,
     currentTurn: (shared.turnCount ?? 0) + 1,
@@ -426,6 +427,7 @@ function buildPromotedLoreText(
   injectedText?: string,
 ): { text: string; keys: string[] } {
   const scan = scanLorebooks(books, {
+    lorebookBudgetFloor: config.lorebookBudgetFloor,
     recentMessages: scanMessages,
     injectedText,
     currentTurn: 1,

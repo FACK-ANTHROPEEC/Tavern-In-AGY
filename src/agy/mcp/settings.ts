@@ -10,7 +10,7 @@ import {
 } from '../../core/rewrite-engine.js';
 import { clearPlotHandoff, clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import {
-  READING_WIDTH_PERCENTAGES,
+  MAX_LOREBOOK_BUDGET_FLOOR, READING_WIDTH_PERCENTAGES,
   createDefaultState,
   resolveDirectorWriterModel,
   type TavernConfig,
@@ -55,6 +55,7 @@ export function registerSettingsActions(deps: Dependencies, consumeUploadPayload
         activePresetId: z.string().nullable().optional(),
         activeLorebookIds: z.array(z.string()).optional(),
         cooldownTurns: z.number().optional(),
+        lorebookBudgetFloor: z.number().int().min(0).max(MAX_LOREBOOK_BUDGET_FLOOR).optional(),
         postHistoryRefreshInterval: z.number().optional(),
         enablePostHistoryInjection: z.boolean().optional(),
         statelessPerTurn: z.boolean().optional(),

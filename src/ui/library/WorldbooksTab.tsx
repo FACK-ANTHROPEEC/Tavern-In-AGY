@@ -1,4 +1,5 @@
 import React, { useId, useState } from 'react';
+import { MAX_LOREBOOK_BUDGET_FLOOR } from '../../core/types';
 import type { BootstrapData, CardSummary, LorebookSummary } from '../app-model';
 import { ExternalWorldbookEditor } from '../ExternalWorldbookEditor';
 import { EmbeddedWorldbookEntryEditor } from '../WorldbookEntryEditor';
@@ -7,6 +8,39 @@ import {
   WORLD_INFO_SORT_OPTIONS, type NativeWorldInfo, type WorldInfoSortOrder, type WorldbookTarget,
 } from '../world-info';
 import type { LibraryActions } from './useScriptLibrary';
+
+function LorebookBudget({ value, callTool }: { value: number; callTool: LibraryActions['callTool'] }) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const amount = draft ?? String(value);
+  const floor = Number(amount);
+  const valid = amount !== '' && Number.isInteger(floor) && floor >= 0 && floor <= MAX_LOREBOOK_BUDGET_FLOOR;
+  const id = useId();
+
+  return (
+    <form onSubmit={async event => {
+      event.preventDefault();
+      if (saving || !valid || floor === value) return;
+      setSaving(true);
+      try {
+        if (await callTool('story_app_update_config', { lorebookBudgetFloor: floor })) setDraft(null);
+      } finally {
+        setSaving(false);
+      }
+    }}>
+      <label htmlFor={id}>普通世界书预算下限（估算 token）</label>
+      <div className="row">
+        <input type="range" min={0} max={MAX_LOREBOOK_BUDGET_FLOOR} step={512}
+          aria-label="调整普通世界书预算下限" style={{ flex: 1, minWidth: 0 }}
+          value={valid ? floor : value} disabled={saving} onChange={e => setDraft(e.target.value)} />
+        <input id={id} type="number" className="input" min={0} max={MAX_LOREBOOK_BUDGET_FLOOR}
+          style={{ width: 88 }} value={amount} disabled={saving} onChange={e => setDraft(e.target.value)} />
+        <button type="submit" className="btn" disabled={saving || !valid || floor === value}>应用</button>
+      </div>
+      <div className="muted">0 沿用原书预算。内嵌与外挂世界书的关键词条共享预算，取各书预算和下限中的最大值。常驻词条和表格不受影响。</div>
+    </form>
+  );
+}
 
 export function useWorldbookBrowser() {
   const [showEmbeddedLore, setShowEmbeddedLore] = useState<boolean>(true);
@@ -150,6 +184,7 @@ export function WorldbooksTab({
           </span>
         )}
       </div>
+      <LorebookBudget value={data.config.lorebookBudgetFloor ?? 0} callTool={callTool} />
       <div className="row">
         <span className="muted">AGY 冷却去重窗口（轮）</span>
         <input

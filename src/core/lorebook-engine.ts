@@ -212,6 +212,7 @@ export interface LorebookScanOptions {
   currentTurn: number;
   cooldownTurns: number;
   injectedLorebookTurns: Record<string, number>;
+  lorebookBudgetFloor?: number;
   tokenBudgetOverride?: number;
 }
 
@@ -317,9 +318,10 @@ export function scanLorebooks(
   // so high-order DB rows (10000+) never inflate card budgets or starve card green-light entries.
   const standardBooks = lorebooks.filter((b) => !b.id.startsWith('table-db-'));
   const tableDbBooks = lorebooks.filter((b) => b.id.startsWith('table-db-'));
-  const standardBudget =
-    options.tokenBudgetOverride ??
-    Math.max(512, ...(standardBooks.length > 0 ? standardBooks : lorebooks).map((b) => b.tokenBudget || 2048));
+  const standardBudget = options.tokenBudgetOverride ?? Math.max(
+    512, options.lorebookBudgetFloor ?? 0,
+    ...standardBooks.map((b) => b.tokenBudget || 2048),
+  );
   const tableDbBudget =
     options.tokenBudgetOverride ??
     Math.max(2048, ...tableDbBooks.map((b) => b.tokenBudget || 16384));

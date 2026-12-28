@@ -351,6 +351,7 @@ export function handleSessionStart(
   const promotedLorebook =
     pendingPlotPlan?.promotedLore && pendingPlotPlan.promotedLore.length > 0
       ? buildPromotedLorebook({
+          lorebookBudgetFloor: config.lorebookBudgetFloor,
           card: effectiveCard,
           lorebooks: mergedBooks.lorebooks,
           promoted: pendingPlotPlan.promotedLore,

@@ -4,6 +4,29 @@ import { assembleSessionStart } from '../src/core/prompt-assembler.js';
 import type { CharacterCard, Preset, SessionRuntime, TavernConfig } from '../src/core/types.js';
 
 describe('lorebook-engine', () => {
+  it('raises the shared keyword budget without capping larger books or changing table and constant entries', () => {
+    const entry = (uid: number) => ({ uid, key: ['gate'], order: 10 - uid, content: 'x'.repeat(1000) });
+    const book = (id: string, entries: object[], token_budget = 512) =>
+      parseLorebookJson({ token_budget, entries }, id, id);
+    const embedded = book('embedded', [entry(1), { ...entry(0), constant: true, position: 0 }]);
+    const external = book('external', [entry(2), entry(3)]);
+    const table = book('table-db-test', Array.from({ length: 6 }, (_, i) => entry(i)), 2048);
+    const options = { recentMessages: ['gate'], currentTurn: 2, cooldownTurns: 0, injectedLorebookTurns: {} };
+    const scan = (floor?: number, override?: number, budget = 512) =>
+      scanLorebooks([embedded, { ...external, tokenBudget: budget }, table], {
+        ...options, lorebookBudgetFloor: floor, tokenBudgetOverride: override,
+      });
+    const ordinary = (result: ReturnType<typeof scan>) =>
+      result.triggered.filter(item => item.bookId !== table.id).map(item => item.entryKey);
+    expect(ordinary(scan())).toEqual(['embedded:1']);
+    expect(scan(0)).toEqual(scan());
+    expect(ordinary(scan(800))).toEqual(['embedded:1', 'external:2']);
+    expect(ordinary(scan(800, undefined, 1200))).toHaveLength(3);
+    expect(ordinary(scan(10240, 512))).toHaveLength(1);
+    expect(scan(10240).triggered.filter(item => item.bookId === table.id)).toHaveLength(5);
+    expect(scan(10240).constantBefore).toEqual(scan().constantBefore);
+  });
+
   const rawBook = {
     name: 'Test World',
     scan_depth: 3,

@@ -224,6 +224,7 @@ export function buildPlannerMatchedLoreEntries(
   books: ReadonlyArray<Lorebook | null | undefined>,
   scanMessages: ReadonlyArray<string>,
   index: PlannerLoreIndex,
+  lorebookBudgetFloor?: number,
 ): { entries: PlannerMatchedLoreEntry[]; skipped: number } {
   const usable = books.filter((b): b is Lorebook => Boolean(b));
   if (usable.length === 0 || index.total === 0) return { entries: [], skipped: 0 };
@@ -234,6 +235,7 @@ export function buildPlannerMatchedLoreEntries(
   }
 
   const scan = scanLorebooks(usable, {
+    lorebookBudgetFloor,
     recentMessages: [...scanMessages],
     currentTurn: 1,
     cooldownTurns: 0,

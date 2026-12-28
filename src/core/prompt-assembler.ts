@@ -248,6 +248,7 @@ export function assembleSessionStart(params: {
 
   const extension = layoutExtensionPrompts(scriptInjectedPrompts);
   const scan = scanLorebooks(allBooks, {
+    lorebookBudgetFloor: config.lorebookBudgetFloor,
     recentMessages: recentTurnTexts ?? [],
     injectedText: extension.scanText,
     currentTurn: Math.max(1, session.turnCount + 1),
@@ -582,6 +583,7 @@ export function assemblePreInvocation(params: {
   parts.push(...extension.before);
   // L2: Dynamic World Info with cooldown deduplication
   const scan = scanLorebooks(allBooks, {
+    lorebookBudgetFloor: config.lorebookBudgetFloor,
     recentMessages,
     injectedText: extension.scanText,
     currentTurn: nextTurn,
