@@ -86,4 +86,46 @@ export function registerPanelActions(deps: Dependencies) {
       };
     },
   );
+
+  registerAppAction(
+    'story_app_record_diagnostic',
+    {
+      title: 'Record structured runtime diagnostic log',
+      description: 'Append a bounded JSONL diagnostic entry to <dataDir>/logs/runtime-diag.jsonl for troubleshooting.',
+      inputSchema: {
+        category: z.string().max(64),
+        message: z.string().max(2000),
+        detail: z.record(z.unknown()).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ category, message, detail }) => {
+      const { appendRuntimeDiagnostic } = await import('../runtime-diagnostics.js');
+      const result = appendRuntimeDiagnostic(storage.rootDir, { category, message, detail });
+      return {
+        content: [{ type: 'text', text: result.ok ? 'recorded' : 'failed' }],
+        structuredContent: result,
+      };
+    },
+  );
+
+  registerAppAction(
+    'story_app_read_diagnostics',
+    {
+      title: 'Read recent runtime diagnostic logs',
+      description: 'Return recent bounded diagnostic entries from <dataDir>/logs/runtime-diag.jsonl.',
+      inputSchema: {
+        limit: z.number().int().min(1).max(200).optional(),
+      },
+      _meta: APP_ONLY_META,
+    },
+    async ({ limit }) => {
+      const { diagnosticLogPath, readRuntimeDiagnostics } = await import('../runtime-diagnostics.js');
+      const entries = readRuntimeDiagnostics(storage.rootDir, limit ?? 50);
+      return {
+        content: [{ type: 'text', text: `loaded ${entries.length} diagnostic entries` }],
+        structuredContent: { logFile: diagnosticLogPath(storage.rootDir), entries },
+      };
+    },
+  );
 }

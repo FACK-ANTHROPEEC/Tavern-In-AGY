@@ -1320,6 +1320,10 @@ export function AppView() {
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
             text, type, contextSize: base?.config.writerLeaseMaxContextTokens || 100_000, signal: controller.signal,
+            onDiagnostic: (entry) => {
+              const app = appRef.current;
+              if (app) void callAppTool(app, 'story_app_record_diagnostic', entry).catch(() => {});
+            },
           });
         });
       }

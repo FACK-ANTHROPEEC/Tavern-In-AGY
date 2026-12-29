@@ -49,10 +49,11 @@ interface Preparation {
   text: string;
   contextSize: number;
   signal: AbortSignal;
+  onDiagnostic?: (entry: { category: string; message: string; detail?: Record<string, unknown> }) => void;
 }
 
 export async function prepareExtensionGeneration({
-  source, helper, runtime, resolvePrompts, rows, type, text, contextSize, signal,
+  source, helper, runtime, resolvePrompts, rows, type, text, contextSize, signal, onDiagnostic,
 }: Preparation): Promise<ScriptInjectedPrompt[]> {
   const emit = async (target: Pick<Source, 'emit'> | undefined, event: string, ...args: unknown[]) => {
     signal.throwIfAborted();
@@ -79,7 +80,14 @@ export async function prepareExtensionGeneration({
   const result = await runtime.runGenerationInterceptors(rows, contextSize, type, signal);
   signal.throwIfAborted();
   if (result.aborted) throw new Error('扩展已中止本轮生成');
-  if (result.unsupported) throw new Error(result.unsupported);
+  if (result.unsupported) {
+    onDiagnostic?.({
+      category: 'extension-generation',
+      message: result.unsupported,
+      detail: { phase: 'interceptor', type, hasHelper: Boolean(helper), diff: result.diagnostic },
+    });
+    throw new Error(result.unsupported);
+  }
   const local = await helper?.prompts() ?? [];
   signal.throwIfAborted();
   const native = await resolvePrompts(signal);
@@ -97,7 +105,19 @@ export async function prepareExtensionGeneration({
   if (!Array.isArray(request.messages)) throw new Error('扩展返回的消息列表无效');
   const changes = diffInterceptorChat(original, request.messages, 'completion',
     result.prompts.length ? rows.filter(row => !row.is_system) : undefined);
-  if (changes.unsupported) throw new Error(changes.unsupported);
+  if (changes.unsupported) {
+    const listenerCounts = Object.fromEntries(
+      [events.GENERATION_STARTED, events.GENERATION_AFTER_COMMANDS, events.MESSAGE_SENT,
+        events.USER_MESSAGE_RENDERED, events.CHAT_COMPLETION_PROMPT_READY, events.CHAT_COMPLETION_SETTINGS_READY]
+        .map(ev => [ev, source.events[ev]?.length ?? 0]),
+    );
+    onDiagnostic?.({
+      category: 'extension-generation',
+      message: changes.unsupported,
+      detail: { phase: 'completion', type, hasHelper: Boolean(helper), listenerCounts, diff: changes.diagnostic },
+    });
+    throw new Error(changes.unsupported);
+  }
   return [...local, ...native, ...changes.prompts];
 }
 

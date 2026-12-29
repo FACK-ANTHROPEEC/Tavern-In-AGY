@@ -7,6 +7,7 @@ type Abort = (immediately?: boolean) => void;
 interface ChatDiff {
   prompts: ScriptInjectedPrompt[];
   unsupported?: string;
+  diagnostic?: Record<string, unknown>;
 }
 
 export function interceptorMessage(row: Row): { role: Role; content: string } | undefined {
@@ -65,7 +66,44 @@ export function diffInterceptorChat(
   const originals = initial && alignChat(initial as Message[], old);
   const preserved = alignChat(old, next);
   if (!preserved || (initial && !originals)) {
-    return { prompts: [], unsupported: '扩展尝试替换、删除、调序已有消息或更改角色，AGY 仅支持插入消息或向原文末尾追加内容。' };
+    const rowsDiag = Array.from({ length: Math.max(old.length, next.length) }, (_, i) => {
+      const o = old[i];
+      const n = next[i];
+      if (!o || !n) {
+        return { index: i, oldRole: o?.role ?? null, newRole: n?.role ?? null, oldLen: o?.content.length ?? null, newLen: n?.content.length ?? null };
+      }
+      const matched = o.role === n.role && n.content.startsWith(o.content);
+      let diffAt = 0;
+      const minLen = Math.min(o.content.length, n.content.length);
+      while (diffAt < minLen && o.content.charCodeAt(diffAt) === n.content.charCodeAt(diffAt)) diffAt++;
+      return {
+        index: i,
+        role: o.role === n.role ? o.role : `${o.role}->${n.role}`,
+        matched,
+        oldLen: o.content.length,
+        newLen: n.content.length,
+        diffAt,
+        oldHead: o.content.slice(0, 48),
+        newHead: n.content.slice(0, 48),
+        oldTail: o.content.slice(-48),
+        newTail: n.content.slice(-48),
+        oldAroundDiff: o.content.slice(Math.max(0, diffAt - 20), diffAt + 40),
+        newAroundDiff: n.content.slice(Math.max(0, diffAt - 20), diffAt + 40),
+      };
+    });
+    return {
+      prompts: [],
+      unsupported: '扩展尝试替换、删除、调序已有消息或更改角色，AGY 仅支持插入消息或向原文末尾追加内容。',
+      diagnostic: {
+        idPrefix,
+        beforeLen: old.length,
+        afterLen: next.length,
+        hasInitial: Boolean(initial),
+        originalsMatched: Boolean(originals),
+        preservedMatched: Boolean(preserved),
+        rows: rowsDiag,
+      },
+    };
   }
   const prompts: ScriptInjectedPrompt[] = [];
   let depth = initial?.length ?? old.length;
