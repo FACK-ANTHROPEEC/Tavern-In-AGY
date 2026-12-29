@@ -549,6 +549,12 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         if (prop === 'localStorage' && fallbackHostStorage && canOverrideProxyGet(target, prop)) {
           return fallbackHostStorage;
         }
+        // Keep helper scripts' eventSource subscriptions scoped to this helper iframe
+        // so card/preset scripts cannot leak listeners onto the host eventSource or trigger
+        // managed-extension strict diff validation (other host methods still proxy via SillyTavern).
+        if (prop === 'SillyTavern' && IS_HELPER_RUNTIME && window.SillyTavern && canOverrideProxyGet(target, prop)) {
+          return window.SillyTavern;
+        }
         const val = Reflect.get(target, prop, target);
         if (typeof val === 'function') {
           // 助手会用严格相等判断自己的拦截器是否安装成功。再包一层会让它重复安装，

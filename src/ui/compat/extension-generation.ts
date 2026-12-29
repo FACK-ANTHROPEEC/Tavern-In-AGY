@@ -1,7 +1,7 @@
 import type { ScriptInjectedPrompt } from '../../core/types';
 import { ST_EVENT_TYPES as events, type createContextEventSource } from '../st-context';
 import type { ManagedExtensionRuntime } from './extension-lifecycle';
-import { diffInterceptorChat, interceptorMessage } from './extension-interceptors';
+import { diffHelperCompletionChat, diffInterceptorChat, interceptorMessage } from './extension-interceptors';
 
 type Row = Record<string, unknown>;
 type Source = Pick<ReturnType<typeof createContextEventSource>, 'emit' | 'events' | 'emitGeneration'>;
@@ -87,18 +87,27 @@ export async function prepareExtensionGeneration({
 
   // These events see the visible chat, not AGY's private instructions or cached history.
   // Compare against the intercepted chat so a copied request cannot inject additions twice.
+  // Give helper scripts their own message copy so in-place rewrites/stripping by card/preset
+  // helpers never contaminate strict diff validation on managed host extensions.
   const original = result.chat.map(row => interceptorMessage(row)!);
+  const helperRows = helper ? structuredClone(original) : undefined;
+  const helperRefs = helperRows ? new Map<object, number>(helperRows.map((row, index) => [row, index])) : undefined;
+  const helperPayload = helperRows ? { chat: helperRows, dryRun: false } : undefined;
   const payload = { chat: structuredClone(original), dryRun: false };
-  await emit(helper, events.CHAT_COMPLETION_PROMPT_READY, payload);
+  if (helperPayload) await emit(helper, events.CHAT_COMPLETION_PROMPT_READY, helperPayload);
   await emit(source, events.CHAT_COMPLETION_PROMPT_READY, payload);
+  const helperRequest = helperPayload ? { type, messages: helperPayload.chat } : undefined;
   const request = { type, messages: payload.chat };
-  await emit(helper, events.CHAT_COMPLETION_SETTINGS_READY, request);
+  if (helperRequest) await emit(helper, events.CHAT_COMPLETION_SETTINGS_READY, helperRequest);
   await emit(source, events.CHAT_COMPLETION_SETTINGS_READY, request, { customProviderId: undefined });
   if (!Array.isArray(request.messages)) throw new Error('扩展返回的消息列表无效');
-  const changes = diffInterceptorChat(original, request.messages, 'completion',
-    result.prompts.length ? rows.filter(row => !row.is_system) : undefined);
+  const baseRows = result.prompts.length ? rows.filter(row => !row.is_system) : undefined;
+  const helperPrompts = helperRequest && helperRefs
+    ? diffHelperCompletionChat(original, helperRequest.messages, helperRefs, 'helper-completion', baseRows)
+    : [];
+  const changes = diffInterceptorChat(original, request.messages, 'completion', baseRows);
   if (changes.unsupported) throw new Error(changes.unsupported);
-  return [...local, ...native, ...changes.prompts];
+  return [...local, ...native, ...helperPrompts, ...changes.prompts];
 }
 
 export async function finishExtensionGeneration(

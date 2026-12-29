@@ -70,3 +70,49 @@ it.each(['replace', 'delete', 'reorder'])('rejects unsupported %s in completion 
   await expect(prepare('normal')).rejects.toThrow(/AGY/);
   expect(rows.map(row => row.mes)).toEqual(['greeting', 'current']);
 });
+
+it('isolates in-place helper message rewrites from strict managed extension validation', async () => {
+  const source = createContextEventSource();
+  const registry = createExtensionPromptRegistry();
+  const controller = new AbortController();
+  const rows = [
+    { mes: 'Opening scene.', is_user: false },
+    { mes: 'current', is_user: true },
+  ];
+  const helperListeners = new Map<string, Array<(...args: any[]) => unknown>>();
+  const helper = {
+    begin: () => 1,
+    emit: async (event: string, ...args: unknown[]) => {
+      for (const fn of helperListeners.get(event) ?? []) await fn(...args);
+    },
+    prompts: async () => [],
+    cancel: () => {},
+  };
+  helperListeners.set(e.CHAT_COMPLETION_PROMPT_READY, [
+    (payload: any) => { payload.chat.unshift({ role: 'system', content: 'helper-insert' }); },
+  ]);
+  helperListeners.set(e.CHAT_COMPLETION_SETTINGS_READY, [
+    (request: any) => {
+      request.messages[1].content = '<prefix>current</prefix>\n\nOpening scene.';
+      request.messages[2].content = 'completely rewritten user turn';
+    },
+  ]);
+
+  let sourceSawOriginalUser = false;
+  source.on(e.CHAT_COMPLETION_SETTINGS_READY, (request: any) => {
+    sourceSawOriginalUser = request.messages.at(-1)?.content === 'current';
+    request.messages.push({ role: 'system', content: 'source-insert' });
+  });
+
+  const prompts = await waitForPreparation(controller, () =>
+    prepareExtensionGeneration({
+      source, helper, runtime: new ManagedExtensionRuntime(), rows, type: 'normal', text: 'current',
+      signal: controller.signal, contextSize: 2048, resolvePrompts: registry.resolve,
+    }));
+
+  expect(sourceSawOriginalUser).toBe(true);
+  expect(prompts.map(p => ({ content: p.content, depth: p.depth, native: Boolean(p.native) }))).toEqual([
+    { content: 'helper-insert', depth: 2, native: false },
+    { content: 'source-insert', depth: 0, native: true },
+  ]);
+});

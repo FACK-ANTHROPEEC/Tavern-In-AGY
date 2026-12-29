@@ -89,6 +89,64 @@ export function diffInterceptorChat(
   return { prompts };
 }
 
+// Card/preset helper scripts may strip placeholders or rewrite messages in place during
+// CHAT_COMPLETION_* events without blocking sends (matching standalone prepareGeneration).
+// Extract insertions and trailing suffixes while ignoring non-additive in-place rewrites.
+export function diffHelperCompletionChat(
+  before: readonly Row[], after: unknown, refs: ReadonlyMap<object, number>,
+  idPrefix = 'helper-completion', beforeInterception?: readonly Row[],
+): ScriptInjectedPrompt[] {
+  if (!Array.isArray(after)) return [];
+  const initial = beforeInterception?.map(interceptorMessage);
+  const old = before.map(interceptorMessage) as Message[];
+  const originals = initial && !initial.includes(undefined) ? alignChat(initial as Message[], old) : undefined;
+  const claimed = new Set<number>();
+  const matched = new Map<number, number>();
+  for (const [at, raw] of after.entries()) {
+    if (!raw || typeof raw !== 'object') continue;
+    const prior = refs.get(raw);
+    if (prior !== undefined && !claimed.has(prior)) {
+      claimed.add(prior);
+      matched.set(at, prior);
+    }
+  }
+  let cursor = 0;
+  for (const [at, raw] of after.entries()) {
+    if (matched.has(at) || !raw || typeof raw !== 'object') continue;
+    const msg = interceptorMessage(raw as Row);
+    if (!msg) continue;
+    for (let i = cursor; i < old.length; i++) {
+      if (claimed.has(i)) continue;
+      if (msg.role === old[i]!.role && msg.content.startsWith(old[i]!.content)) {
+        claimed.add(i);
+        matched.set(at, i);
+        cursor = i + 1;
+        break;
+      }
+    }
+  }
+  const prompts: ScriptInjectedPrompt[] = [];
+  let depth = initial?.length ?? old.length;
+  for (const [at, raw] of after.entries()) {
+    if (!raw || typeof raw !== 'object') continue;
+    const msg = interceptorMessage(raw as Row);
+    if (!msg) continue;
+    const prior = matched.get(at);
+    const base = prior === undefined ? undefined : originals ? originals.get(prior) : prior;
+    if (base !== undefined) depth = Math.max(0, depth - 1);
+    const addition = prior === undefined
+      ? msg.content
+      : msg.content.startsWith(old[prior]!.content)
+        ? msg.content.slice(old[prior]!.content.length)
+        : '';
+    const content = addition.trim();
+    if (content) {
+      prompts.push({ id: idPrefix + '-' + at, content, role: msg.role, depth, position: 'in_chat' });
+    }
+  }
+  return prompts;
+}
+
 // 在激活作用域内创建包装器，回调内经宿主注册的资源也随这个扩展一起卸载。
 // 酒馆按清单中的全局函数名动态查找，允许扩展在 APP_READY 才注册。
 export function captureGenerationInterceptor(manifest: ManagedExtensionInfo) {
