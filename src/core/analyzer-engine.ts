@@ -84,15 +84,36 @@ export function createEmptyChatAnalysisLorebook(
 }
 
 /**
+ * Resolves the active greeting index for a card + storyKey.
+ * - Honors an explicitly saved index (including 0) clamped to valid bounds.
+ * - When no index has been saved yet and `firstMessage` is blank, automatically
+ *   falls back to the first non-empty `alternateGreetings` entry so cards that leave
+ *   `first_mes` empty do not open on a blank #0 greeting or skip opening MVU init.
+ */
+export function resolveActiveGreetingIndex(
+  card: Pick<CharacterCard, 'firstMessage' | 'alternateGreetings'>,
+  savedIndex?: number,
+): number {
+  const all = [card.firstMessage, ...(card.alternateGreetings ?? [])];
+  if (all.length === 0) return 0;
+  if (typeof savedIndex === 'number' && Number.isFinite(savedIndex)) {
+    return Math.max(0, Math.min(all.length - 1, Math.floor(savedIndex)));
+  }
+  if (String(card.firstMessage ?? '').trim().length > 0) return 0;
+  const firstNonEmpty = all.findIndex((text) => String(text ?? '').trim().length > 0);
+  return firstNonEmpty >= 0 ? firstNonEmpty : 0;
+}
+
+/**
  * Resolves the active opening greeting text for a card + storyKey.
  */
 export function resolveActiveOpeningGreeting(
-  card: CharacterCard,
-  greetingIndex = 0,
+  card: Pick<CharacterCard, 'firstMessage' | 'alternateGreetings'>,
+  greetingIndex?: number,
 ): string {
   const all = [card.firstMessage, ...(card.alternateGreetings ?? [])];
   if (all.length === 0) return '';
-  const clamped = Math.max(0, Math.min(all.length - 1, Math.floor(greetingIndex || 0)));
+  const clamped = resolveActiveGreetingIndex(card, greetingIndex);
   return String(all[clamped] ?? card.firstMessage ?? '').trim();
 }
 

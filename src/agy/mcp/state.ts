@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { z } from 'zod';
+import { resolveActiveGreetingIndex } from '../../core/analyzer-engine.js';
 import { countStoryFloors, splitTurnsByRecentFloors } from '../../core/memory-engine.js';
 import { readableMvuData } from '../../core/mvu-data.js';
 import { resolveStoryKey } from '../../core/story-log.js';
@@ -108,7 +109,7 @@ export function registerVariableActions(deps: Dependencies) {
         const previousRevision = receiptOnly && messageVariables && expected.turnId
           ? storyLog.getFileRevision(storyKey)?.revision : undefined;
         const card = config.activeCardId ? storage.getCard(config.activeCardId) : undefined;
-        const greetingIndex = Math.max(0, Math.min(card?.alternateGreetings?.length ?? 0, config.activeGreetingIndices?.[storyKey] ?? 0));
+        const greetingIndex = card ? resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]) : 0;
         if (cardId !== expected.cardId || chatSlot !== expected.chatSlot || greetingIndex !== expected.greetingIndex ||
             !storyLog.checkLatestSnapshot(storyKey, expected.turnId, messageVariables ? statData : undefined)) {
           return { isError: true, content: [{ type: 'text', text: '楼层或存档已切换，已取消过期的变量写入' }] };

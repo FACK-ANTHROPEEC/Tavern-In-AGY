@@ -8,6 +8,7 @@ import path from 'node:path';
 import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDirectMain } from './is-direct-main.js';
+import { resolveActiveGreetingIndex, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
 import { normalizeUpdateChannel } from '../core/update-check.js';
 import { readDefaultReleasesUrl } from './update-service.js';
 import { createUpdateCheckStore } from './update-store.js';
@@ -513,8 +514,7 @@ async function ensureEjsReadyForActiveOpening(): Promise<void> {
   if (!card) return;
   const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
   const storyKey = getActiveStoryKey(config);
-  const rawIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-  const idx = Math.max(0, Math.min(allGreetings.length - 1, rawIdx));
+  const idx = resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]);
   const activeOpening = allGreetings[idx] ?? '';
   if (!activeOpening.includes('<%')) return;
   const mod = await ensureEjsEngineLoaded();
@@ -864,7 +864,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
     if (config.activeCardId && !lastTurnWithStat.statDataReplaced) {
       const card = storage.getCard(config.activeCardId);
       if (card) {
-        const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+        const greetingIdx = resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]);
         const activeLorebooks = (config.activeLorebookIds ?? [])
           .map((id) => storage.getLorebook(id))
           .filter((b): b is Lorebook => b !== null);
@@ -876,7 +876,7 @@ function syncSessionToStoryKey(config: TavernConfig, storyKey: string): void {
     }
   } else if (config.activeCardId) {
     const card = storage.getCard(config.activeCardId);
-    const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+    const greetingIdx = card ? resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]) : 0;
     const activeLorebooks = (config.activeLorebookIds ?? [])
       .map((id) => storage.getLorebook(id))
       .filter((b): b is Lorebook => b !== null);
@@ -1031,8 +1031,7 @@ function buildBootstrapPayload(opts?: { omitAvatars?: boolean; slimForPanelOpen?
         ? c.avatarDataUrl
         : undefined;
       const allGreetings = [c.firstMessage, ...(c.alternateGreetings ?? [])];
-      const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-      const activeGreetingIndex = Math.max(0, Math.min(allGreetings.length - 1, rawGreetingIdx));
+      const activeGreetingIndex = resolveActiveGreetingIndex(c, config.activeGreetingIndices?.[storyKey]);
       const activeOpening = allGreetings[activeGreetingIndex] ?? '';
       let renderedOpening: string | undefined;
       if (
@@ -1574,9 +1573,42 @@ server.registerTool(
     const card = config.activeCardId ? storage.getCard(config.activeCardId) : null;
     const preset = config.activePresetId ? storage.getPreset(config.activePresetId) : null;
     const session = storage.getSession(DEFAULT_SESSION_ID);
+    const storyKey = getActiveStoryKey(config);
+    const activeGreetingIndex = card
+      ? resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey])
+      : 0;
+    const activeGreeting = card
+      ? resolveActiveOpeningGreeting(card, activeGreetingIndex).slice(0, 4000)
+      : '';
+    // Surface enabled constant embedded lorebook entries when cards store their core
+    // world/character settings in character_book instead of description/scenario.
+    const constantLorebookEntries: Array<{ comment: string; content: string }> = [];
+    if (card?.embeddedLorebook?.entries?.length) {
+      let budget = 12_000;
+      for (const entry of card.embeddedLorebook.entries) {
+        if (!entry.enabled || !entry.constant) continue;
+        const content = String(entry.content ?? '').trim();
+        if (!content || budget <= 0) continue;
+        const clipped = content.length > budget ? content.slice(0, budget) : content;
+        constantLorebookEntries.push({
+          comment: String(entry.comment ?? '').trim(),
+          content: clipped,
+        });
+        budget -= clipped.length;
+      }
+    }
     const data = {
       enabled: config.enabled,
-      activeCard: card ? { id: card.id, name: card.name, scenario: card.scenario } : null,
+      activeCard: card
+        ? {
+          id: card.id,
+          name: card.name,
+          scenario: card.scenario,
+          activeGreetingIndex,
+          ...(activeGreeting ? { activeGreeting } : {}),
+          ...(constantLorebookEntries.length > 0 ? { constantLorebookEntries } : {}),
+        }
+        : null,
       activePreset: preset ? { id: preset.id, name: preset.name } : null,
       state: session.state,
       statData: readableMvuData(session.statData ?? {}),

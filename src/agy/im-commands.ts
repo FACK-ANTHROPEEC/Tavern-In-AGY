@@ -5,6 +5,7 @@ import {
   resolveDiscordDisplayStyle,
   type DiscordEmbed,
 } from '../core/discord-formatter.js';
+import { resolveActiveGreetingIndex } from '../core/analyzer-engine.js';
 import { extractTurnOptions } from '../core/im-formatter.js';
 import { readableMvuData } from '../core/mvu-data.js';
 import { buildMvuStatusSections, formatMvuSectionsAsMarkdown } from '../core/mvu-status-formatter.js';
@@ -47,7 +48,7 @@ function syncSessionAfterStoryChange(storage: TavernStorage, storyLog: StoryLogS
   } else if (config.activeCardId) {
     const card = storage.getCard(config.activeCardId);
     if (card) {
-      const greetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
+      const greetingIdx = resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]);
       const activeLorebooks = (config.activeLorebookIds ?? [])
         .map((id) => storage.getLorebook(id))
         .filter((b): b is Lorebook => b !== null);

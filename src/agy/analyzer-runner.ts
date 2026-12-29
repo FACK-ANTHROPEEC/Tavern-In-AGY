@@ -337,7 +337,7 @@ export async function runExternalApiAnalyzerBatch(
     const turns = storyLog.readTurns(params.storyKey);
     const openingGreeting = resolveActiveOpeningGreeting(
       params.card,
-      config.activeGreetingIndices?.[params.storyKey] ?? 0,
+      config.activeGreetingIndices?.[params.storyKey],
     );
     const userName = config.userName || 'User';
     const externalLorebooks = getActiveExternalLorebooks(storage);
@@ -577,7 +577,7 @@ export function evaluateAnalyzerAfterTurnCommit(
   const preset = resolveActiveAnalyzerPreset(cardConfig, analyzerCfg.activePresetByCard?.[card.id]);
   const openingGreeting = resolveActiveOpeningGreeting(
     card,
-    config.activeGreetingIndices?.[storyKey] ?? 0,
+    config.activeGreetingIndices?.[storyKey],
   );
   const currentOrdinal = countStoryOrdinals(turns, openingGreeting);
   if (currentOrdinal <= 0) return { queuedCount: 0, mode: analyzerCfg.executor };
@@ -941,7 +941,7 @@ export function popAndBuildNextSubagentJob(
     const turns = storyLog.readTurns(job.storyKey);
     const openingGreeting = resolveActiveOpeningGreeting(
       card,
-      config.activeGreetingIndices?.[job.storyKey] ?? 0,
+      config.activeGreetingIndices?.[job.storyKey],
     );
     const state = loadOrCreateState(storage, job.storyKey, card.id);
     const chatLorebook = storage.getChatAnalysisLorebook(job.storyKey);
@@ -1290,7 +1290,7 @@ export async function runManualAnalyzerTasks(
   const turns = storyLog.readTurns(storyKey);
   const openingGreeting = resolveActiveOpeningGreeting(
     card,
-    config.activeGreetingIndices?.[storyKey] ?? 0,
+    config.activeGreetingIndices?.[storyKey],
   );
   const currentOrdinal = countStoryOrdinals(turns, openingGreeting);
   const now = Date.now();
@@ -1366,7 +1366,7 @@ export function syncAnalyzerOnHistoryMutation(
   const cardConfig = extractCardAnalyzerConfig(card);
   const openingGreeting = resolveActiveOpeningGreeting(
     card,
-    config.activeGreetingIndices?.[storyKey] ?? 0,
+    config.activeGreetingIndices?.[storyKey],
   );
   const newOrd = countStoryOrdinals(newTurns, openingGreeting);
   const analyzerCfg = resolvePeriodicAnalyzerConfig(config.periodicAnalyzer);
@@ -1521,7 +1521,7 @@ export function buildAnalyzerStatusSnapshot(
   const turns = storyLog.readTurns(storyKey);
   const openingGreeting = resolveActiveOpeningGreeting(
     card,
-    config.activeGreetingIndices?.[storyKey] ?? 0,
+    config.activeGreetingIndices?.[storyKey],
   );
   const currentOrdinal = countStoryOrdinals(turns, openingGreeting);
   const cycleLength = computeCycleLength(preset.startupTask, preset.tasks);

@@ -35,6 +35,7 @@ import {
 } from './regex-engine.js';
 import { buildBopomofoFilterHint, filterSensitiveWordsToBopomofo } from './bopomofo-filter.js';
 import { buildPromptPaddingBlock } from './prompt-padding.js';
+import { resolveActiveGreetingIndex } from './analyzer-engine.js';
 import { resolveStoryKey } from './story-log.js';
 
 export const CURRENT_USER_INPUT_NOTICE =
@@ -193,13 +194,13 @@ export function assembleSessionStart(params: {
   const allBooks = card.embeddedLorebook ? [card.embeddedLorebook, ...lorebooks] : lorebooks;
   const userName = config.userName || 'User';
 
-  // Resolve active opening greeting (0 = firstMessage, 1..N = alternateGreetings)
+  // Resolve active opening greeting (0 = firstMessage, 1..N = alternateGreetings;
+  // falls back to first non-empty alternate when first_mes is blank and no index is saved)
   const activeSlot = config.activeChatSlots?.[card.id] || 'default';
   const storyKey = resolveStoryKey(card.id, activeSlot);
   const allGreetings = [card.firstMessage, ...(card.alternateGreetings ?? [])];
-  const rawGreetingIdx = config.activeGreetingIndices?.[storyKey] ?? 0;
-  const greetingIdx = Math.max(0, Math.min(Math.max(0, allGreetings.length - 1), rawGreetingIdx));
-  const selectedGreeting = allGreetings[greetingIdx] || card.firstMessage;
+  const greetingIdx = resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[storyKey]);
+  const selectedGreeting = allGreetings[greetingIdx] ?? card.firstMessage ?? '';
 
   // Initialize MVU stat_data from lorebook [initvar] + selected opening <initvar> / <update> when empty
   let statData: Record<string, unknown> = { ...(session.statData ?? {}) };

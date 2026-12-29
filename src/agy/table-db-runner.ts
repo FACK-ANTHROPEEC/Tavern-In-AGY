@@ -157,7 +157,7 @@ export function syncTableDbAfterRollback(
   const existing = storage.getStoryTableDatabase(storyKey);
   if (!existing) return;
   const openingGreeting = card
-    ? resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey] ?? 0)
+    ? resolveActiveOpeningGreeting(card, config.activeGreetingIndices?.[storyKey])
     : '';
   let maxValidOrdinal = countStoryOrdinals(remainingTurns, openingGreeting);
   if (swipe?.tables) {
@@ -470,7 +470,7 @@ export async function runExternalApiTableDbGroups(
   const turns = storyLog.readTurns(params.storyKey);
   const openingGreeting = resolveActiveOpeningGreeting(
     params.card,
-    config.activeGreetingIndices?.[params.storyKey] ?? 0,
+    config.activeGreetingIndices?.[params.storyKey],
   );
   const userName = config.userName || 'User';
 
@@ -638,7 +638,7 @@ export function buildTableDbSubagentJobPrompt(
   const turns = storyLog.readTurns(job.storyKey);
   const openingGreeting = resolveActiveOpeningGreeting(
     card,
-    config.activeGreetingIndices?.[job.storyKey] ?? 0,
+    config.activeGreetingIndices?.[job.storyKey],
   );
   const prompt = buildTableUpdatePrompt({
     state,
@@ -771,7 +771,7 @@ export function planTableDbJobsForCommit(
 
   const openingGreeting = resolveActiveOpeningGreeting(
     params.card,
-    config.activeGreetingIndices?.[params.storyKey] ?? 0,
+    config.activeGreetingIndices?.[params.storyKey],
   );
   const totalOrdinals = countStoryOrdinals(params.turns, openingGreeting);
   if (totalOrdinals <= 0) {

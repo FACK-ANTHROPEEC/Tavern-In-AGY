@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { z } from 'zod';
+import { resolveActiveGreetingIndex } from '../../core/analyzer-engine.js';
 import { serializeSillyTavernChat } from '../../core/st-chat-exporter.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
 import { APP_ONLY_META } from './registry.js';
@@ -23,7 +24,7 @@ export function registerMediaActions(deps: Dependencies) {
     const jsonl = serializeSillyTavernChat({
       characterName: card.name, userName: config.userName || 'User', legacyUserName: config.legacyUserName,
       greetings: [card.firstMessage, ...(card.alternateGreetings ?? [])],
-      greetingIndex: config.activeGreetingIndices?.[key] ?? 0, turns,
+      greetingIndex: resolveActiveGreetingIndex(card, config.activeGreetingIndices?.[key]), turns,
       choices: deps.storyLog.exportReplyChoices(key, turns),
       slotName: config.chatSlotNames?.[key],
       variables: storage.getSession(DEFAULT_SESSION_ID).scopedVariables?.chatByStoryKey?.[key],
