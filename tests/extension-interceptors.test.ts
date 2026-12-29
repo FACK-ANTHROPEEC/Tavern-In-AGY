@@ -76,8 +76,10 @@ describe('SillyTavern generate_interceptor', () => {
     const error = vi.spyOn(console, 'error').mockImplementation(() => {});
     await runtime.reconcile([ext('c', { loadingOrder: 10 }), ext('b'), ext('a', { dependencies: ['c'] })], true, host);
     const rows = [{ mes: 'hidden', is_system: true }, { mes: 'hello', is_user: true, variables: [{ n: 1 }], fn() {} }];
-    const result = await runtime.runGenerationInterceptors(rows, 8192, 'swipe');
+    const onError = vi.fn();
+    const result = await runtime.runGenerationInterceptors(rows, 8192, 'swipe', undefined, onError);
     expect(error).toHaveBeenCalledOnce();
+    expect(onError).toHaveBeenCalledExactlyOnceWith('b', expect.any(Error));
     expect(result.aborted).toBe(false);
     expect(result.chat).toHaveLength(2);
     expect(result.prompts).toMatchObject([
@@ -188,6 +190,47 @@ describe('SillyTavern generate_interceptor', () => {
 describe('temporary generation chat diff', () => {
   const a = { role: 'user', content: 'A' };
   const b = { role: 'assistant', content: 'B' };
+  it('places wrappers on both sides of a saved row while counting only real floors for depth', () => {
+    const system = { role: 'system', content: 'inserted' };
+    const first = { ...a, content: 'one A two' };
+    const after = [{ ...system, content: 'before inserted after' }, { ...a, content: 'three one A two four' }, b];
+    const result = diffInterceptorChat([system, first, b], after, 'completion', [a, b]);
+    expect(result.prompts).toMatchObject([
+      { content: 'before', depth: 2, should_scan: false },
+      { content: 'inserted', depth: 2, should_scan: true },
+      { content: 'after', depth: 2, should_scan: false },
+      { content: 'three', depth: 2, should_scan: false },
+      { content: 'one', depth: 2, should_scan: true },
+      { content: 'two', depth: 1, should_scan: true },
+      { content: 'four', depth: 1, should_scan: false },
+    ]);
+    expect(new Set(result.prompts.map(p => p.id)).size).toBe(7);
+    expect(diffInterceptorChat([a], [first]).prompts).toMatchObject([
+      { content: 'one', depth: 1, should_scan: true }, { content: 'two', depth: 0, should_scan: true },
+    ]);
+  });
+  it('still rejects a change in the middle of a preserved row', () => {
+    const result = diffInterceptorChat([{ role: 'user', content: 'word' }], [{ role: 'user', content: 'wo!rd' }]);
+    expect(result.unsupported).toMatch(/AGY/);
+    expect(result.prompts).toEqual([]);
+  });
+  it('anchors repeated rows and wrapped messages even if a shorter insertion resembles a cleaned copy', () => {
+    const user = (content: string) => ({ role: 'user', content });
+    const side = [user('part'), user('prefix part one'), user('part one')];
+    const original = [user('part one'), user('part one')];
+    const changes = diffInterceptorChat(original, original, 'completion', undefined,
+      { messages: side, originals: new Map() });
+    expect(changes.prompts).toMatchObject([
+      { content: 'part', depth: 2 }, { content: 'prefix', depth: 2 },
+    ]);
+  });
+  it('anchors in-place cleanup when an identical copy was inserted on the other side of the row', () => {
+    const original = [{ role: 'assistant', content: 'original' }];
+    const row = { role: 'assistant', content: 'orig' };
+    const changes = diffInterceptorChat(original, original, 'completion', undefined,
+      { messages: [row, ...original], originals: new Map([[row, 0]]) });
+    expect(changes.prompts).toMatchObject([{ content: 'original', depth: 0 }]);
+  });
   it('distinguishes insertions with a shared prefix from suffixes, including repeated messages and text parts', () => {
     const extra = { role: 'user', content: 'A inserted' };
     const suffix = { role: 'assistant', content: [{ type: 'text', text: 'B' }, { type: 'text', text: ' added' }] };

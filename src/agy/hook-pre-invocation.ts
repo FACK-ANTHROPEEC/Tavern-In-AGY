@@ -1,3 +1,4 @@
+import { runHookProcess } from './hook-process.js';
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature } from '../core/user-personas.js';
 import { beginTurnHandoff, clearPlotHandoff, clearStagedSubmission, clearTurnHandoff, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
@@ -69,14 +70,6 @@ export interface PreInvocationInput {
   lastUserInput?: string;
   transcriptPath?: string;
   invocationNum?: number;
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 const SIDE_PANE_PLACEHOLDER_RE = /^第\s*#\d+\s*楼\s*·\s*开始演绎(?: \[([0-9a-f-]{36})\])?$/;
@@ -1074,18 +1067,10 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   }
 }
 
-async function main(): Promise<void> {
-  const raw = (await readStdin()).trim();
-  const payload: PreInvocationInput = raw ? JSON.parse(raw) : {};
-  const storage = new TavernStorage();
-  publishRuntimeDataDirPointer(storage.rootDir);
-  await warmupEjsIfNeeded(storage);
-  const result = handlePreInvocation(payload, storage);
-  process.stdout.write(JSON.stringify(result));
-}
-
 if (isDirectMain(import.meta.url)) {
-  main().catch(() => {
-    process.stdout.write(JSON.stringify({}));
+  void runHookProcess<PreInvocationInput>('PreInvocation', async (payload, storage) => {
+    publishRuntimeDataDirPointer(storage.rootDir);
+    await warmupEjsIfNeeded(storage);
+    return handlePreInvocation(payload, storage);
   });
 }

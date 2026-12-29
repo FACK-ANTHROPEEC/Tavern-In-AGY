@@ -1,3 +1,5 @@
+import { runHookProcess } from './hook-process.js';
+import { recordDiagnostic } from './runtime-diagnostics.js';
 import { isDirectMain } from './is-direct-main.js';
 import { commitStoryTurn } from './commit-turn.js';
 import { extractWaveOptions, readLatestAssistantReplyFromTranscript } from './transcript-reader.js';
@@ -17,14 +19,6 @@ export interface StopHookInput {
 export interface StopHookOutput {
   decision?: 'continue';
   reason?: string;
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 export async function handleStopHook(
@@ -64,6 +58,9 @@ export async function handleStopHook(
   }
 
   if (payload.terminationReason === 'USER_CANCELED' || payload.terminationReason === 'ERROR') {
+    if (payload.terminationReason === 'ERROR') {
+      recordDiagnostic(storage.rootDir, { source: 'hook', event: 'Stop', level: 'error', reason: 'writer_failed' });
+    }
     return {};
   }
 
@@ -99,16 +96,6 @@ export async function handleStopHook(
   };
 }
 
-async function main(): Promise<void> {
-  const raw = (await readStdin()).trim();
-  const payload: StopHookInput = raw ? (JSON.parse(raw) as StopHookInput) : {};
-  const result = await handleStopHook(payload);
-  process.stdout.write(JSON.stringify(result));
-}
-
 if (isDirectMain(import.meta.url)) {
-  main().catch(() => {
-    // Fail open cleanly so the agent loop never crashes on a Stop hook error
-    process.stdout.write(JSON.stringify({}));
-  });
+  void runHookProcess('Stop', handleStopHook);
 }

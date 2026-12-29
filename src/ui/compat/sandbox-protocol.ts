@@ -1,6 +1,16 @@
+import { ST_EVENT_TYPES } from '../st-context';
 import { extractInitVarFromLorebooks, mergeInitVarDefaults } from '../../core/mvu-engine';
 
 // 这里定义宿主与卡片 iframe 的消息格式及输入转换。新增命令时同时核对宿主回执与 sandbox-shim 内的发送端。
+
+// 只接受固定阶段名，避免卡片把自由文本写入诊断。
+const preparationStages = new Set<string>([
+  ST_EVENT_TYPES.GENERATION_STARTED, ST_EVENT_TYPES.CHAT_COMPLETION_PROMPT_READY,
+  ST_EVENT_TYPES.CHAT_COMPLETION_SETTINGS_READY,
+]);
+export function isPreparationStage(value: unknown): value is string {
+  return typeof value === 'string' && preparationStages.has(value);
+}
 
 export interface SandboxWorldbookEntry {
   uid: string | number;

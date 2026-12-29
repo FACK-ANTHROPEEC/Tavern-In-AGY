@@ -1,3 +1,4 @@
+import { runHookProcess } from './hook-process.js';
 import { isDirectMain } from './is-direct-main.js';
 import { TavernStorage } from '../core/storage.js';
 import { resolveStoryKey } from '../core/story-log.js';
@@ -77,14 +78,6 @@ export function handlePreToolUse(payload: PreToolUseInput, storage = new TavernS
   };
 }
 
-async function main(): Promise<void> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  const raw = Buffer.concat(chunks).toString('utf8');
-  process.stdout.write(JSON.stringify(handlePreToolUse(raw ? JSON.parse(raw) : {})));
-}
-
 if (isDirectMain(import.meta.url)) {
-  // The MCP server still rejects missing/stale turn IDs if an old host or a failing hook doesn't add one.
-  main().catch(() => process.stdout.write(JSON.stringify(ALLOW)));
+  void runHookProcess('PreToolUse', handlePreToolUse);
 }

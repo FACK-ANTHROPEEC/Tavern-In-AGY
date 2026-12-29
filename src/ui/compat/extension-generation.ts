@@ -49,15 +49,26 @@ interface Preparation {
   text: string;
   contextSize: number;
   signal: AbortSignal;
+  onDiagnostic?: (stage: string, details?: {
+    count?: number; beforeCount?: number; reason?: string; source?: string; name?: string; error?: unknown;
+  }) => void;
 }
 
 export async function prepareExtensionGeneration({
-  source, helper, runtime, resolvePrompts, rows, type, text, contextSize, signal,
+  source, helper, runtime, resolvePrompts, rows, type, text, contextSize, signal, onDiagnostic,
 }: Preparation): Promise<ScriptInjectedPrompt[]> {
   const emit = async (target: Pick<Source, 'emit'> | undefined, event: string, ...args: unknown[]) => {
     signal.throwIfAborted();
-    if (target === source) await source.emitGeneration(signal, event, ...args);
-    else await target?.emit(event, ...args);
+    if (!target) return;
+    const origin = target === source ? 'extension' : 'helper';
+    onDiagnostic?.(event, { source: origin });
+    try {
+      if (target === source) await source.emitGeneration(signal, event, ...args);
+      else await target.emit(event, ...args);
+    } catch (error) {
+      onDiagnostic?.(event, { source: origin, reason: signal.aborted ? 'aborted' : 'listener_error', error });
+      throw error;
+    }
     signal.throwIfAborted();
   };
   const options = { automatic_trigger: false, quiet_prompt: false, quietToLoud: false, signal,
@@ -76,27 +87,49 @@ export async function prepareExtensionGeneration({
     await emit(source, events.USER_MESSAGE_RENDERED, rows.length - 1);
   }
 
-  const result = await runtime.runGenerationInterceptors(rows, contextSize, type, signal);
+  onDiagnostic?.('runGenerationInterceptors', { source: 'interceptor', count: rows.length });
+  const result = await runtime.runGenerationInterceptors(rows, contextSize, type, signal, (name, error) => {
+    onDiagnostic?.('runGenerationInterceptors', { source: 'interceptor', name, error, reason: 'interceptor_error' });
+  });
   signal.throwIfAborted();
-  if (result.aborted) throw new Error('扩展已中止本轮生成');
-  if (result.unsupported) throw new Error(result.unsupported);
+  if (result.aborted) {
+    onDiagnostic?.('runGenerationInterceptors', { source: 'interceptor', reason: 'aborted' });
+    throw new Error('扩展已中止本轮生成');
+  }
+  if (result.unsupported) {
+    onDiagnostic?.('diffInterceptorChat', {
+      source: 'interceptor', beforeCount: rows.filter(r => !r.is_system).length, count: result.chat.length,
+      reason: result.unsupportedReason ?? 'unsupported',
+    });
+    throw new Error(result.unsupported);
+  }
   const local = await helper?.prompts() ?? [];
   signal.throwIfAborted();
   const native = await resolvePrompts(signal);
   signal.throwIfAborted();
 
-  // These events see the visible chat, not AGY's private instructions or cached history.
-  // Compare against the intercepted chat so a copied request cannot inject additions twice.
+  // 两边都能看到拦截器的改动。保留各自从 PROMPT_READY 到 SETTINGS_READY 的临时改动，
+  // 但不能让助手对副本的删减污染扩展看到的历史，或反过来放松扩展的严格校验。
   const original = result.chat.map(row => interceptorMessage(row)!);
   const payload = { chat: structuredClone(original), dryRun: false };
-  await emit(helper, events.CHAT_COMPLETION_PROMPT_READY, payload);
+  const helperPayload = helper && { chat: structuredClone(original), dryRun: false };
+  const originals = helperPayload && new Map<Row, number>(helperPayload.chat.map((row, i) => [row, i]));
+  if (helperPayload) await emit(helper, events.CHAT_COMPLETION_PROMPT_READY, helperPayload);
   await emit(source, events.CHAT_COMPLETION_PROMPT_READY, payload);
   const request = { type, messages: payload.chat };
-  await emit(helper, events.CHAT_COMPLETION_SETTINGS_READY, request);
+  const helperRequest = helperPayload && { type, messages: helperPayload.chat };
+  if (helperRequest) await emit(helper, events.CHAT_COMPLETION_SETTINGS_READY, helperRequest);
   await emit(source, events.CHAT_COMPLETION_SETTINGS_READY, request, { customProviderId: undefined });
-  if (!Array.isArray(request.messages)) throw new Error('扩展返回的消息列表无效');
+  if (!Array.isArray(request.messages)) {
+    onDiagnostic?.('diffInterceptorChat', { source: 'extension', beforeCount: original.length, reason: 'invalid_messages' });
+    throw new Error('扩展返回的消息列表无效');
+  }
   const changes = diffInterceptorChat(original, request.messages, 'completion',
-    result.prompts.length ? rows.filter(row => !row.is_system) : undefined);
+    result.prompts.length ? rows.filter(row => !row.is_system) : undefined,
+    helperRequest && originals ? { messages: helperRequest.messages, originals } : undefined);
+  onDiagnostic?.('diffInterceptorChat', {
+    source: 'extension', beforeCount: original.length, count: request.messages.length, reason: changes.unsupportedReason,
+  });
   if (changes.unsupported) throw new Error(changes.unsupported);
   return [...local, ...native, ...changes.prompts];
 }

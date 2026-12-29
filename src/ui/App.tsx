@@ -20,6 +20,8 @@ import { useHelperControl } from './useHelperControl';
 import { useSettingsDrafts } from './settings/useSettingsDrafts';
 import { MemoryPanel, type MemoryTab } from './settings/MemoryPanel';
 import { SettingsTabs, type SettingsTab } from './settings/SettingsTabs';
+import { RuntimeDiagnostics } from './settings/RuntimeDiagnostics';
+import { recordDiagnostic, recordGenerationStage, recordScriptFailure, updateDiagnosticInventory } from './runtime-diagnostics';
 import { SettingsOverview } from './settings/SettingsOverview';
 import { TextSettings } from './settings/TextSettings';
 import { ConnectionSettings } from './settings/ConnectionSettings';
@@ -453,6 +455,10 @@ export function AppView() {
       const value = result?.structuredContent as SandboxProxyResult | undefined;
       if (!result?.isError && value && Number.isInteger(value.status)) response = value;
     } finally {
+      if (!response || response.status >= 400) {
+        recordDiagnostic({ source: 'proxy', event: 'request.failed', level: signal?.aborted ? 'warn' : 'error',
+          action: mode, status: response?.status, reason: signal?.aborted ? 'aborted' : response ? 'http' : 'unavailable' });
+      }
       if (sequence === generationSequence.current) {
         const body = response?.body as { choices?: Array<{ message?: { content?: unknown }; text?: string }> } | null;
         const choice = body?.choices?.[0];
@@ -1315,6 +1321,7 @@ export function AppView() {
         return true;
       }
       preparingRef.current = controller;
+      recordDiagnostic({ source: 'ui', event: 'generation.prepare', action: type, count: text.length });
       setPreparing(true);
       submissionIdRef.current = null;
       const runtime = extensionSession.runtime;
@@ -1343,6 +1350,7 @@ export function AppView() {
           const rows = (pendingSwipeView.current ?? chatViewRef.current.view).rows;
           return prepareExtensionGeneration({
             source: eventSource, helper, runtime, resolvePrompts: extensionPrompts.resolve,
+            onDiagnostic: recordGenerationStage,
             rows: [...rows, { name: base?.config.userName || 'User', is_user: true, is_system: false, mes: text, message: text }],
             text, type, contextSize: base?.config.writerLeaseMaxContextTokens || 100_000, signal: controller.signal,
           });
@@ -1409,9 +1417,12 @@ export function AppView() {
           };
       const delivery = await app.sendMessage(payload);
       if (delivery.isError) throw new Error('宿主未接收消息');
+      recordDiagnostic({ source: 'ui', event: 'generation.sent', action: type, count: injectedPrompts.length });
       if (writerInput && inScope()) setStatusMsg(`已提交写手文本（${text.length} → ${writerInput.length} 字符），等待演绎…`);
       return true;
     } catch (err) {
+      recordDiagnostic({ source: 'ui', event: 'generation.failed', action: type,
+        level: controller.signal.aborted ? 'warn' : 'error', reason: controller.signal.aborted ? 'aborted' : 'exception', error: err });
       if (!controller.signal.aborted) controller.abort(err);
       if (inScope()) helperRuntime?.generationBridge()?.cancel();
       pendingUserTextRef.current = null;
@@ -1641,6 +1652,9 @@ export function AppView() {
     if (!data?.config.activePresetId) return null;
     return data.presets.find((p) => p.id === data.config.activePresetId) ?? null;
   }, [data]);
+  useEffect(() => {
+    updateDiagnosticInventory(data?.managedExtensions, data?.globalHelperScripts, activePreset?.helperScripts, activeCard?.helperScripts);
+  }, [data?.managedExtensions, data?.globalHelperScripts, activePreset?.helperScripts, activeCard?.helperScripts]);
   const libraryActions = { appRef, callTool, setStatusMsg, stageUploadText };
   const scriptLibrary = useScriptLibrary(libraryActions, activePreset);
   const { regexBusy } = scriptLibrary;
@@ -2672,6 +2686,7 @@ export function AppView() {
     extensionHelper, enabledHelperSig, failedFrontendSig, runtimeReady]);
 
   const handleScriptError = useCallback((scriptName: string, message: string, detail?: string) => {
+    recordScriptFailure(scriptName, detail);
     setScriptErrors((prev) => {
       const idx = prev.findIndex((e) => e.scriptName === scriptName && e.message === message);
       if (idx >= 0) {
@@ -3668,6 +3683,9 @@ export function AppView() {
                 stateSubTab={stateSubTab} setStateSubTab={setStateSubTab}
                 companionMode={companionMode} hostMountEnabled={hostMountEnabled} config={data.config}
               />
+              {stateSubTab === 'overview' && (
+                <RuntimeDiagnostics appRef={appRef} companionMode={companionMode} onExportFile={handleExportFile} />
+              )}
               {stateSubTab === 'overview' && (
                 <SettingsOverview
                   data={data} mvuSchemaCount={mvuSchemaCount} scriptErrors={scriptErrors}

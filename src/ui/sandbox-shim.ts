@@ -4800,6 +4800,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
         activeGenAbort = controller;
         (async function(){
           try {
+            // 混合路径在宿主记录事件。纯助手路径在实际调用前通知，监听器挂起时也能定位阶段。
+            const reportStage = stage => {
+              originalParent.postMessage({ widgetId: WID, type: 'tavern:prepareGenerationStage', preparationId: reqId, stage }, '*');
+            };
             const userChatIndex = beginGenerationUser(userText);
             const options = {
               automatic_trigger: false,
@@ -4809,6 +4813,7 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
             };
             await emitPairAndWait(tavern_events.MESSAGE_SENT, eventTypes.MESSAGE_SENT, userChatIndex);
             await emitPairAndWait(tavern_events.USER_MESSAGE_RENDERED, eventTypes.USER_MESSAGE_RENDERED, userChatIndex);
+            reportStage(eventTypes.GENERATION_STARTED);
             await emitPairAndWait(tavern_events.GENERATION_STARTED, eventTypes.GENERATION_STARTED, genType, options, false);
             await emitPairAndWait(tavern_events.GENERATION_AFTER_COMMANDS, eventTypes.GENERATION_AFTER_COMMANDS, genType, options, false);
             const prompts = await resolveActiveInjectedPrompts();
@@ -4819,8 +4824,10 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
               const originals = new Map(chat.map(message => [message, { ...message }]));
               const priorMessages = Array.from(originals.values());
               const payload = { chat, dryRun: false };
+              reportStage(eventTypes.CHAT_COMPLETION_PROMPT_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_PROMPT_READY, eventTypes.CHAT_COMPLETION_PROMPT_READY, payload);
               const request = { type: genType, messages: payload.chat };
+              reportStage(eventTypes.CHAT_COMPLETION_SETTINGS_READY);
               await emitPairAndWait(tavern_events.CHAT_COMPLETION_SETTINGS_READY, eventTypes.CHAT_COMPLETION_SETTINGS_READY, request);
               if (!controller?.signal.aborted) {
                 for (const [index, message] of request.messages.entries()) {

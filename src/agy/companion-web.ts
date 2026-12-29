@@ -992,6 +992,7 @@ export class CompanionWebManager {
           );
           if (
             action !== 'story_app_bootstrap' &&
+            action !== 'story_app_get_runtime_diagnostics' &&
             // 插槽会随 bootstrap 自动刷新，预览再广播变更会让伴侣版反复请求。
             action !== 'story_app_preview_context' &&
             action !== 'story_app_card_avatars' &&

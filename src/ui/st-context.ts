@@ -1,4 +1,5 @@
-import { captureExtensionCallback, hasExtensionCapture, trackExtensionEffect } from './compat/extension-effects';
+import { recordDiagnostic } from './runtime-diagnostics';
+import { captureExtensionCallback, capturedExtensionId, hasExtensionCapture, trackExtensionEffect } from './compat/extension-effects';
 
 // 这里只提供本地 ST 路由的占位值。iframe 和扩展模块会内联函数源码，不能捕获外部变量。
 export function getRequestHeaders(options?: { omitContentType?: boolean }): Record<string, string> {
@@ -110,7 +111,7 @@ type Listener = (...args: unknown[]) => unknown;
 export function createContextEventSource() {
   const events: Record<string, Listener[]> = Object.create(null);
   for (const ev of Object.values(ST_EVENT_TYPES)) events[ev] = [];
-  type Entry = { listener: Listener; invoke: (args: unknown[], signal?: AbortSignal) => unknown; once: boolean; release: () => void };
+  type Entry = { listener: Listener; owner?: string; invoke: (args: unknown[], signal?: AbortSignal) => unknown; once: boolean; release: () => void };
   const subscriptions = new Map<string, Map<Listener, Entry>>();
   // 仅启动事件有记忆。加载中追加的监听放到本轮末尾，加载完再订阅则只回放给新监听。
   const startup = new Map<string, { args: unknown[]; pending?: Entry[] }>();
@@ -130,7 +131,12 @@ export function createContextEventSource() {
     if (subscriptions.get(event)?.get(entry.listener) !== entry) return;
     if (entry.once) off(event, entry.listener);
     try { await entry.invoke(args, signal); }
-    catch (error) { console.error('[ST] 事件监听失败', event, error); }
+    catch (error) {
+      // 自定义事件名可能由脚本拼入聊天内容，只记录 ST 定义的事件。
+      const known = Object.values(ST_EVENT_TYPES).some(name => name === event);
+      recordDiagnostic({ source: 'extension', level: 'error', name: entry.owner, event: known ? event : 'custom_event', reason: 'listener_error', error });
+      console.error('[ST] 事件监听失败', event, error);
+    }
   }
 
   function add(event: string, listener: Listener, once: boolean, position: 'append' | 'first' | 'last') {
@@ -166,7 +172,7 @@ export function createContextEventSource() {
       return Promise.race([result, stopped]).finally(() => signal.removeEventListener('abort', abort));
     };
     const entry: Entry = {
-      listener, invoke: managed ? captureExtensionCallback(callListener, ready) : callListener, once, release: () => {},
+      listener, owner: managed ? capturedExtensionId() : undefined, invoke: managed ? captureExtensionCallback(callListener, ready) : callListener, once, release: () => {},
     };
     byListener.set(listener, entry);
     const stop = () => {

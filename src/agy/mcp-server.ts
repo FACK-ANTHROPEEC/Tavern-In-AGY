@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { isDirectMain } from './is-direct-main.js';
 import { resolveActiveGreetingIndex, resolveActiveOpeningGreeting } from '../core/analyzer-engine.js';
+import { recordDiagnostic } from './runtime-diagnostics.js';
 import { normalizeUpdateChannel } from '../core/update-check.js';
 import { readDefaultReleasesUrl } from './update-service.js';
 import { createUpdateCheckStore } from './update-store.js';
@@ -57,28 +58,9 @@ function isIgnorablePipeError(reason: unknown): boolean {
 
 function recordDaemonCrashShield(kind: string, reason: unknown): void {
   if (isIgnorablePipeError(reason)) return;
-  const ts = new Date().toISOString();
-  const detail =
-    reason instanceof Error
-      ? (reason.stack || `${reason.name}: ${reason.message}`)
-      : typeof reason === 'string'
-        ? reason
-        : (() => {
-            try {
-              return JSON.stringify(reason);
-            } catch {
-              return String(reason);
-            }
-          })();
-  const summary = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(detail).slice(0, 240);
+  recordDiagnostic(activeCrashLogDir, { source: 'mcp', event: kind, reason: 'exception', level: 'error', error: reason });
   try {
-    fs.mkdirSync(activeCrashLogDir, { recursive: true });
-    fs.appendFileSync(path.join(activeCrashLogDir, 'mcp-crash.log'), `[${ts}] [${kind}] ${detail}\n`, 'utf8');
-  } catch {
-    // never throw from crash log writer
-  }
-  try {
-    console.error(`[TavernInAGY] [${kind}] ${summary}`);
+    console.error(`[TavernInAGY] [${kind}] See runtime diagnostics.`);
   } catch {
     // ignore stderr write failures
   }
@@ -303,7 +285,6 @@ const [
   { summarizeRewriteDocument },
   { countStoryFloors },
   {
-    isChunkedRequestEnvelope,
     MCP_REQUEST_CHUNK_ACTION,
     MCP_RESPONSE_CHUNK_ACTION,
     McpRequestReassembler,
@@ -312,7 +293,7 @@ const [
   },
   { createDefaultState, resolvePeriodicAnalyzerConfig, resolveTableDatabaseConfig },
   { DEFAULT_SESSION_ID, getActiveStoryKey },
-  { APP_ONLY_META, createAppActionRegistry },
+  { APP_ONLY_META, createAppActionRegistry, createAppDispatcher },
   {
     getCachedHelperOrigins,
     getEntryDisplayIndex,
@@ -419,22 +400,7 @@ async function ensureHeavySubsystems(): Promise<HeavySubsystems> {
         getRuntimeVersion: () => RUNTIME_VERSION,
         loadAppHtml,
         loadIconSvg: loadAppIconSvg,
-        dispatchAppAction: async (action, params, signal) => {
-          await ensureHeavySubsystems();
-          const entry = appActions.get(action);
-          if (!entry) {
-            throw new Error(`Unknown app action: ${action}`);
-          }
-          let effectiveParams: unknown = params ?? {};
-          if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-            const reqEnv = isChunkedRequestEnvelope(params);
-            if (reqEnv) {
-              effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
-            }
-          }
-          const parsed = entry.getSchema().parse(effectiveParams ?? {});
-          return entry.handler(parsed, { signal });
-        },
+        dispatchAppAction,
         getStoryRevision: () => getActiveStoryRevision(storage.getConfig()).revision ?? '',
       });
       const loaded: HeavySubsystems = {
@@ -1830,6 +1796,7 @@ const { appActions, registerAppAction } = createAppActionRegistry();
 
 const appResponseChunker = new McpResponseChunker();
 const appRequestReassembler = new McpRequestReassembler();
+const dispatchAppAction = createAppDispatcher(appActions, storage.rootDir, appRequestReassembler, ensureHeavySubsystems);
 
 registerAppAction(
   MCP_REQUEST_CHUNK_ACTION,
@@ -1886,22 +1853,7 @@ server.registerTool(
     _meta: APP_ONLY_META,
   },
   async ({ action, params }, extra) => {
-    const entry = appActions.get(action);
-    if (!entry) {
-      throw new Error(`Unknown app action: ${action}`);
-    }
-    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-      await ensureHeavySubsystems();
-    }
-    let effectiveParams: unknown = params ?? {};
-    if (action !== MCP_REQUEST_CHUNK_ACTION && action !== MCP_RESPONSE_CHUNK_ACTION) {
-      const reqEnv = isChunkedRequestEnvelope(params);
-      if (reqEnv) {
-        effectiveParams = appRequestReassembler.consumeReassembled(reqEnv);
-      }
-    }
-    const parsed = entry.getSchema().parse(effectiveParams ?? {});
-    const result = await entry.handler(parsed, extra);
+    const result = await dispatchAppAction(action, params, extra.signal);
     if (action === MCP_REQUEST_CHUNK_ACTION || action === MCP_RESPONSE_CHUNK_ACTION) {
       return result;
     }

@@ -1,3 +1,4 @@
+import { recordDiagnostic } from './runtime-diagnostics';
 import type { App } from '@modelcontextprotocol/ext-apps';
 import {
   isChunkedResponseEnvelope,
@@ -40,6 +41,20 @@ export async function callAppTool(
   action: string,
   params?: Record<string, unknown>,
   options?: AppCallOptions,
+): Promise<AppToolResult> {
+  try {
+    const result = await sendAppTool(app, action, params, options);
+    if (result?.isError) recordDiagnostic({ source: 'ui', event: 'rpc.failed', level: 'error', action, reason: 'error_result' });
+    return result;
+  } catch (error) {
+    recordDiagnostic({ source: 'ui', event: 'rpc.failed', level: options?.signal?.aborted ? 'warn' : 'error',
+      action, reason: options?.signal?.aborted ? 'aborted' : 'transport', error });
+    throw error;
+  }
+}
+
+async function sendAppTool(
+  app: AppRpcClient, action: string, params?: Record<string, unknown>, options?: AppCallOptions,
 ): Promise<AppToolResult> {
   // 有的侧栏中转把显式 undefined 变成 null，导致可选参数校验失败。
   // 与 JSON 分片路径一致，省略未提供的字段，保留调用方明确传入的 null。

@@ -24,6 +24,11 @@ export function trackExtensionEffect(cleanup: Cleanup) {
   return () => { owner?.cleanups.delete(cleanup); };
 }
 
+// 监听器可能在脚本初始化很久后才执行，注册时保存归属。
+export function capturedExtensionId() {
+  return frames.at(-1)?.owner.id;
+}
+
 export function hasExtensionCapture() {
   return frames.length > 0;
 }

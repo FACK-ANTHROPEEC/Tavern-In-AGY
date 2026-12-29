@@ -1,4 +1,6 @@
 import React, { useCallback, useEffect, useImperativeHandle, useLayoutEffect, useMemo, useRef } from 'react';
+import { recordDiagnostic } from './runtime-diagnostics';
+import { isPreparationStage } from './compat/sandbox-protocol';
 import { normalizeScriptButtons } from '../core/helper-scripts';
 import type { ScriptInjectedPrompt, TavernHelperScriptButton } from '../core/types';
 import { replyToApiProxy, type SandboxApiProxy } from './sandbox-api-proxy';
@@ -162,12 +164,14 @@ export function MvuZodRuntimeHost({
       return new Promise<ScriptInjectedPrompt[]>((resolve) => {
         const timer = window.setTimeout(() => {
           pendingPreparesRef.current.delete(requestId);
+          recordDiagnostic({ source: 'helper', event: 'prepare.failed', level: 'warn', reason: 'timeout' });
           resolve([]);
         }, 195_000);
         pendingPreparesRef.current.set(requestId, { resolve, timer });
         try {
           target.postMessage({ type: 'tavern:prepareGeneration', requestId, userText, generationType }, '*');
-        } catch {
+        } catch (error) {
+          recordDiagnostic({ source: 'helper', event: 'prepare.failed', level: 'error', reason: 'transport', error });
           window.clearTimeout(timer);
           pendingPreparesRef.current.delete(requestId);
           resolve([]);
@@ -263,6 +267,10 @@ export function MvuZodRuntimeHost({
           encoding: msg.encoding === 'base64' ? 'base64' : 'utf8',
           mimeType: typeof msg.mimeType === 'string' ? msg.mimeType : undefined,
         });
+      } else if (msg.type === 'tavern:prepareGenerationStage') {
+        if (pendingPreparesRef.current.has(msg.preparationId) && isPreparationStage(msg.stage)) {
+          recordDiagnostic({ source: 'helper', event: msg.stage });
+        }
       } else if (msg.type === 'tavern:prepareGenerationResult' && typeof msg.requestId === 'string') {
         const pending = pendingPreparesRef.current.get(msg.requestId);
         if (pending) {

@@ -57,7 +57,7 @@
 
 - [x] **统一派发。** [发送入口](../src/ui/App.tsx) 调用[生成事件模块](../src/ui/compat/extension-generation.ts)，对照 [Generate](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/script.js#L4481) 先派发生成开始和命令结束，再派发普通发送的用户消息事件。重抽使用回退后的历史。助手独立运行时沿用原链路，混用时 [iframe](../src/ui/sandbox-shim.ts) 只派发本地事件。收到已提交正文后，宿主才通知扩展生成结束。
 - [x] **原生注入。** [提示词注册表](../src/ui/compat/extension-prompts.ts) 对照 [setExtensionPrompt](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/script.js#L9330) 支持按键覆盖、撤销、异步过滤和切档清理。经[提交动作](../src/agy/mcp/submissions.ts)进入[提示词组装](../src/core/prompt-assembler.ts)和[复用写手](../src/agy/turn-delta.ts)。`NONE` 配合 `scan` 时仅供世界书扫描。
-- [x] **拦截和取消。** 对照 [runGenerationInterceptors](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/extensions.js#L2044)，按清单顺序执行 [generate_interceptor](../src/ui/compat/extension-interceptors.ts)。插入文本消息和末尾追加仅影响本轮，替换、删除、调序或更改已有消息角色会提示原因并中止。携带注入时以提交 ID、角色卡、存档和上一条回复 ID 核验暂存。提交前取消、暂存失效或投递失败时保留同档输入，重抽失败时尝试恢复原候选。
+- [x] **拦截和取消。** 对照 [runGenerationInterceptors](https://github.com/SillyTavern/SillyTavern/blob/591f1ebe607ef8939317be695b4c6235b98ae4fc/public/scripts/extensions.js#L2044)，按清单顺序执行 [generate_interceptor](../src/ui/compat/extension-interceptors.ts)。混合生成时，助手和托管扩展各自操作独立的消息副本，助手精简原文只影响自身。插入文本消息和在完整原文前后追加仅影响本轮。托管扩展替换、删除、调序或更改已有消息角色时仍会提示原因并中止。携带注入时以提交 ID、角色卡、存档和上一条回复 ID 核验暂存。提交前取消、暂存失效或投递失败时保留同档输入，重抽失败时尝试恢复原候选。
 
 **回归入口**　[侧栏与 iframe](../tests/st-extension-generation.fixture.tsx)、[派发和中断](../tests/extension-generation.test.ts)、[注册表](../tests/extension-prompts.test.ts)、[拦截器](../tests/extension-interceptors.test.ts)、[写手输入与落盘](../tests/st-extension-writer.test.ts)。
 

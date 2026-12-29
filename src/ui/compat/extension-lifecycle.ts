@@ -1,3 +1,4 @@
+import { recordDiagnostic } from '../runtime-diagnostics';
 import { ST_COMPAT_VERSION, type ManagedExtensionInfo } from '../../core/types';
 import { ExtensionResources } from './extension-resources';
 import { stableStringify } from '../stable-json';
@@ -149,8 +150,9 @@ export class ManagedExtensionRuntime {
 
   runGenerationInterceptors(
     rows: readonly Record<string, unknown>[], contextSize: number, type: string, signal?: AbortSignal,
+    onError?: (id: string, error: unknown) => void,
   ) {
-    return runGenerationInterceptors(this.generationInterceptors(), rows, contextSize, type, signal);
+    return runGenerationInterceptors(this.generationInterceptors(), rows, contextSize, type, signal, onError);
   }
 
   reconcile(list: Extension[], enabled: boolean, host: ExtensionHost) {
@@ -174,7 +176,10 @@ export class ManagedExtensionRuntime {
         if (error) statuses.set(id, { state: 'reload', message: error });
         if (current !== this.generation) return;
       }
-      for (const [id, message] of blocked) statuses.set(id, { state: 'missing', message });
+      for (const [id, message] of blocked) {
+        recordDiagnostic({ source: 'extension', event: 'load.blocked', level: 'warn', name: id });
+        statuses.set(id, { state: 'missing', message });
+      }
       for (const id of this.needsReload) {
         if (installed.has(id) && !statuses.has(id)) {
           statuses.set(id, { state: 'reload', message: '请关闭并重新打开侧栏以完成切换。右上角「刷新」仅同步数据。' });
@@ -198,10 +203,12 @@ export class ManagedExtensionRuntime {
         if (statuses.get(id)?.state !== 'loading') continue;
         const missing = dependencies.get(id)!.filter(dep => !this.active.has(dep));
         if (missing.length) {
+          recordDiagnostic({ source: 'extension', event: 'load.blocked', level: 'warn', name: id, count: missing.length });
           statuses.set(id, { state: 'missing', message: `依赖未激活：${missing.join('、')}` });
         } else {
           let executing = false;
           try {
+            recordDiagnostic({ source: 'extension', event: 'loading', name: id });
             const bundle = await this.readBundle(host, id);
             if (current !== this.generation) return;
             if (bundle.info && (!bundle.info.enabled || extensionRevision(bundle.info) !== extensionRevision(ext))) {
@@ -214,11 +221,13 @@ export class ManagedExtensionRuntime {
               return;
             }
             this.active.set(id, instance);
+            recordDiagnostic({ source: 'extension', event: 'loaded', name: id });
             this.failed.delete(id);
             this.disabled.delete(id);
             statuses.set(id, { state: 'ready' });
           } catch (error) {
             if (current !== this.generation && (!executing || !this.desired.has(id))) return;
+            recordDiagnostic({ source: 'extension', event: 'load.failed', name: id, level: 'error', error });
             const message = describe(error);
             this.failed.set(id, { revision: extensionRevision(ext), message });
             statuses.set(id, { state: 'failed', message });
@@ -251,9 +260,11 @@ export class ManagedExtensionRuntime {
       else if (!deleted) this.disabled.add(id);
     } catch (error) {
       this.needsReload.add(id);
+      recordDiagnostic({ source: 'extension', event: 'unload.failed', name: id, level: 'error', error });
       return `卸载异常，请重开侧栏：${describe(error)}`;
     } finally {
       instance.dispose();
+      recordDiagnostic({ source: 'extension', event: 'unloaded', name: id });
     }
   }
 

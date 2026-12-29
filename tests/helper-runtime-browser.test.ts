@@ -15,6 +15,10 @@ it.skipIf(!chrome)('fits runtime settings and ignores old update checks after st
   await runBrowserFixture('tests/runtime-settings.fixture.tsx');
 }, 60_000);
 
+it.skipIf(!chrome)('reviews and exports a redacted diagnostic snapshot on desktop and Companion', async () => {
+  await runBrowserFixture('tests/runtime-diagnostics.fixture.tsx');
+}, 60_000);
+
 it.skipIf(!chrome)('dispatches generation once with and without an active helper and cancels stale sends', async () => {
   await runBrowserFixture('tests/st-extension-generation.fixture.tsx');
 }, 60_000);

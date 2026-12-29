@@ -1,3 +1,4 @@
+import { runHookProcess } from './hook-process.js';
 import { isDirectMain } from './is-direct-main.js';
 import { activePersonaSignature, readTurnPersona } from '../core/user-personas.js';
 import { clearStagedSubmission, formatTurnHandoff, formatWriterDispatch } from '../core/story-turn-handoff.js';
@@ -43,14 +44,6 @@ export interface SessionStartInput {
 
 export interface HookOutput {
   injectSteps?: Array<{ systemMessage: { systemMessage: string } }>;
-}
-
-async function readStdin(): Promise<string> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of process.stdin) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-  }
-  return Buffer.concat(chunks).toString('utf8');
 }
 
 export function handleSessionStart(
@@ -504,18 +497,9 @@ async function warmupEjsIfNeeded(storage: TavernStorage): Promise<void> {
   }
 }
 
-async function main(): Promise<void> {
-  const raw = (await readStdin()).trim();
-  const payload: SessionStartInput = raw ? JSON.parse(raw) : {};
-  const storage = new TavernStorage();
-  await warmupEjsIfNeeded(storage);
-  const result = handleSessionStart(payload, storage);
-  process.stdout.write(JSON.stringify(result));
-}
-
 if (isDirectMain(import.meta.url)) {
-  main().catch(() => {
-    // Never crash the agent loop on hook error; fail open cleanly
-    process.stdout.write(JSON.stringify({}));
+  void runHookProcess<SessionStartInput>('SessionStart', async (payload, storage) => {
+    await warmupEjsIfNeeded(storage);
+    return handleSessionStart(payload, storage);
   });
 }
