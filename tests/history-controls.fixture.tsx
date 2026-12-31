@@ -174,6 +174,32 @@ async function run() {
   await until(() => document.querySelector('.composer-status')?.textContent?.includes('Downloads/test.jsonl'));
   if (calls[2].action !== 'story_app_save_chat_history') throw Error('wrong desktop export');
 
+  // A missing option silently selects the first tier even when the trigger shows the pinned model.
+  for (const writerModel of ['Gemini Carbon (Low)', 'Gemini Hydrogen (Medium)']) {
+    flushSync(() => root.render(<ReaderToolbar {...{
+      data: { ...boot, config: { ...boot.config, writerModel } },
+      appRef: { current: host }, hasCard: true, companionMode: false, controls: {},
+    } as any} />));
+    const trigger = document.querySelector<HTMLButtonElement>('.reader-menu-trigger[aria-label="写手 · ' + writerModel + '"]')!;
+    trigger.click();
+    const select = document.querySelector<HTMLSelectElement>('.reader-menu-writer:popover-open select[aria-label="写手模型档位"]')!;
+    if (select.value !== writerModel || select.selectedOptions[0].text !== writerModel) {
+      throw Error('writer menu shows ' + select.selectedOptions[0].text + ' for ' + writerModel);
+    }
+    const text = document.createElement('span');
+    text.style.cssText = 'position:absolute; white-space:nowrap';
+    const style = getComputedStyle(select);
+    text.style.font = style.font;
+    text.textContent = writerModel;
+    select.after(text);
+    const labelWidth = text.getBoundingClientRect().width;
+    text.remove();
+    // Reserve space for the native dropdown arrow.
+    const available = select.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) - 16;
+    if (labelWidth > available) throw Error('clipped ' + writerModel + ': ' + labelWidth + ' > ' + available);
+    trigger.click();
+  }
+
   let downloaded = '';
   document.addEventListener('click', event => {
     if (event.target instanceof HTMLAnchorElement) {
