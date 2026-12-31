@@ -872,6 +872,15 @@ body {
   font-size: 12.5px;
 }
 
+/* Leave room for the thinking level at the end of a named model. */
+.reader-menu-writer {
+  width: min(320px, calc(100% - 24px));
+}
+
+.reader-menu-writer .reader-field .composer-tool-select {
+  flex: 1;
+}
+
 .reader-menu .btn,
 .composer-toolbar .reader-menu .composer-tool-btn {
   display: flex;
