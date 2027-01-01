@@ -545,7 +545,7 @@ export function MvuZodRuntimeHost({
       key={scriptsSignature}
       ref={handleIframeRef}
       title="MVU Zod Background Sandbox"
-      sandbox="allow-scripts allow-same-origin allow-downloads"
+      sandbox="allow-scripts allow-same-origin allow-downloads allow-modals"
       srcDoc={srcDoc}
       onLoad={() => {
         iframeLoadedRef.current = true;

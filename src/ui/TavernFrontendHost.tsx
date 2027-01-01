@@ -334,7 +334,7 @@ export function TavernFrontendHost({
           key={`${previewRevision}-${selectedTemplateIdx}`}
           ref={iframeRef}
           title="Tavern Card Frontend Sandbox"
-          sandbox="allow-scripts allow-same-origin allow-downloads"
+          sandbox="allow-scripts allow-same-origin allow-downloads allow-modals"
           onLoad={event => {
             if (previewFloor === 0 && event.currentTarget.contentDocument?.body?.hidden) {
               setSampleTemplate(selectedTemplateIdx);

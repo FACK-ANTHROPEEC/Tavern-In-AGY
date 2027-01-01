@@ -376,7 +376,7 @@ function InlineRegexWidget({
         ref={iframeRef}
         title={title || 'Preset / Card Widget'}
         className="inline-widget-frame"
-        sandbox="allow-scripts allow-same-origin allow-downloads"
+        sandbox="allow-scripts allow-same-origin allow-downloads allow-modals"
         srcDoc={srcDoc}
         style={{ height }}
       />
@@ -532,7 +532,7 @@ function SandboxedProseBlock({
         ref={iframeRef}
         title="Prose Beautifier"
         className="inline-widget-frame"
-        sandbox="allow-scripts allow-downloads"
+        sandbox="allow-scripts allow-downloads allow-modals"
         srcDoc={srcDoc}
         style={{ height }}
       />
