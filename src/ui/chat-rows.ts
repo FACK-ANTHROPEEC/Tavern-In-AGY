@@ -39,6 +39,7 @@ export interface ChatRow extends Record<string, unknown> {
   is_system: boolean;
   mes: string;
   message: string;
+  send_date?: string;
   swipe_id?: number;
   swipes?: string[];
 }
@@ -59,24 +60,26 @@ export function buildChatRows(input: ChatRowBuildInput): ChatRowView {
     opening, characterName: character, userName: user, activeGreetingIndex: openingSwipe,
     greetings, turns, statData, savedSnapshots, recentSnapshots,
   } = input;
-  const row = (name: string, text: string, is_user: boolean) => ({ name, is_user, is_system: false, mes: text, message: text });
+  const row = (name: string, text: string, is_user: boolean, send_date?: string) => ({
+    name, is_user, is_system: false, mes: text, message: text, ...(send_date ? { send_date } : {}),
+  });
   const rows: ChatRow[] = [];
   const targets: Array<ChatRowTarget | null> = [];
   if (opening !== undefined) {
     rows.push({
-      ...row(character, opening, false), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
+      ...row(character, opening, false, `greeting:${openingSwipe}`), tavernTurnIndex: 0, swipe_id: openingSwipe, swipes: greetings,
       variables: greetings.map((_, i) => i === openingSwipe && turns.length === 0 ? { stat_data: statData ?? {} } : {}),
     });
     targets.push({ kind: 'greeting', greetingIndex: openingSwipe });
   }
   turns.forEach((turn, i) => {
     if (turn.userMessage) {
-      rows.push({ ...row(turn.userName || user, turn.userMessage, true), variables: [{}] });
+      rows.push({ ...row(turn.userName || user, turn.userMessage, true, `user:${turn.turnId}`), variables: [{}] });
       targets.push({ kind: 'user', turnId: turn.turnId, index: turn.index });
     }
     if (turn.userOnly) return;
     rows.push({
-      ...row(character, turn.narrative, false), tavernTurnIndex: turn.index, swipe_id: 0, swipes: [turn.narrative],
+      ...row(character, turn.narrative, false, `assistant:${turn.turnId}`), tavernTurnIndex: turn.index, swipe_id: 0, swipes: [turn.narrative],
       get variables() {
         const stat = i === turns.length - 1 ? statData : savedSnapshots.has(turn.turnId)
           ? savedSnapshots.get(turn.turnId) : recentSnapshots.get(turn.turnId);

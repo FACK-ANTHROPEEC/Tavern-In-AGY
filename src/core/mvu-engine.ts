@@ -550,6 +550,82 @@ export function splitMvuNarrative(
   return { cleanedText: removeSpans(text, blocks).replace(/\n{3,}/g, '\n\n').trim(), displayText: text };
 }
 
+/**
+ * Splices an edited clean `narrative` (from `chat[i].mes`, which omits hidden MVU blocks)
+ * back into `displayNarrative` without losing or shifting the original update block(s).
+ * Returns `undefined` if the edit introduces MVU markup or cannot be aligned unambiguously.
+ */
+export function mergeNarrativeIntoDisplayNarrative(
+  previousNarrative: string,
+  nextNarrative: string,
+  displayNarrative: string,
+): string | undefined {
+  if (!displayNarrative || splitMvuNarrative(nextNarrative).displayText !== undefined) {
+    return undefined;
+  }
+  const blocks = findMvuBlocks(displayNarrative);
+  if (blocks.length === 0) return undefined;
+  const cleanedFromDisplay = removeSpans(displayNarrative, blocks).replace(/\n{3,}/g, '\n\n').trim();
+  const prevTrimmed = previousNarrative.trim();
+  const nextTrimmed = nextNarrative.trim();
+  if (cleanedFromDisplay !== prevTrimmed) return undefined;
+
+  const firstStart = blocks[0].start;
+  const lastEnd = blocks[blocks.length - 1].end;
+  const before = displayNarrative.slice(0, firstStart);
+  const middle = displayNarrative.slice(firstStart, lastEnd);
+  const after = displayNarrative.slice(lastEnd);
+
+  const relativeBlocks = blocks.map(({ start, end }) => ({ start: start - firstStart, end: end - firstStart }));
+  const middleHasProse = removeSpans(middle, relativeBlocks).trim().length > 0;
+
+  if (!middleHasProse) {
+    // All hidden blocks sit contiguously at the tail (most common MVU floor layout).
+    if (after.trim().length === 0 && before.trim() === prevTrimmed) {
+      const leadWs = before.slice(0, before.length - before.trimStart().length);
+      const tailSuffix = displayNarrative.slice(before.trimEnd().length);
+      return `${leadWs}${nextTrimmed}${tailSuffix}`;
+    }
+    // All hidden blocks sit contiguously at the head.
+    if (before.trim().length === 0 && after.trim() === prevTrimmed) {
+      const headPrefix = displayNarrative.slice(0, displayNarrative.length - after.trimStart().length);
+      const trailWs = after.slice(after.trimEnd().length);
+      return `${headPrefix}${nextTrimmed}${trailWs}`;
+    }
+  }
+
+  // Single interior block: only allow edits confined cleanly to one side of the block.
+  if (blocks.length === 1) {
+    const normBefore = before.trim();
+    const normAfter = after.trim();
+    if (normBefore && normAfter) {
+      const leadWs = before.slice(0, before.length - before.trimStart().length);
+      const gapBefore = before.slice(before.trimEnd().length);
+      const gapAfter = after.slice(0, after.length - after.trimStart().length);
+      const trailWs = after.slice(after.trimEnd().length);
+      const normGap = (gapBefore + gapAfter).replace(/\n{3,}/g, '\n\n');
+      const prefixAnchor = normBefore + normGap;
+      const suffixAnchor = normGap + normAfter;
+      const startsWithBefore = nextTrimmed.startsWith(prefixAnchor);
+      const endsWithAfter = nextTrimmed.endsWith(suffixAnchor);
+      if (startsWithBefore && !endsWithAfter) {
+        const updatedAfter = nextTrimmed.slice(prefixAnchor.length);
+        if (updatedAfter && !updatedAfter.includes(prefixAnchor)) {
+          return `${leadWs}${normBefore}${gapBefore}${middle}${gapAfter}${updatedAfter}${trailWs}`;
+        }
+      }
+      if (endsWithAfter && !startsWithBefore) {
+        const updatedBefore = nextTrimmed.slice(0, nextTrimmed.length - suffixAnchor.length);
+        if (updatedBefore && !updatedBefore.includes(suffixAnchor)) {
+          return `${leadWs}${updatedBefore}${gapBefore}${middle}${gapAfter}${normAfter}${trailWs}`;
+        }
+      }
+    }
+  }
+
+  return undefined;
+}
+
 /** FNV-1a (32-bit) — dependency-free so this module stays browser-bundleable (no `node:crypto`). */
 function fnv1aHex(input: string): string {
   let h = 2166136261;

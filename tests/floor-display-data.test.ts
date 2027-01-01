@@ -6,6 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { routeAppToolCalls } from './helpers/mcp-client.js';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { resolveStoryKey, StoryLogStore } from '../src/core/story-log.js';
+import { mergeNarrativeIntoDisplayNarrative } from '../src/core/mvu-engine.js';
 
 describe('inline floor display data', () => {
   const tmp = fs.realpathSync(os.tmpdir());
@@ -59,6 +60,102 @@ describe('inline floor display data', () => {
     const plainFloor = plain.storyTurns.find((t: { turnId: string }) => t.turnId === floor.turnId);
     expect(plainFloor.narrative).toBe('Clear skies.');
     expect(plainFloor.displayNarrative).toBeUndefined();
+  });
+
+  it('merges clean extension edits back around hidden MVU blocks and rejects unsafe edits', () => {
+    const mvuBlock = '<UpdateVariable><Analysis>Keep</Analysis><JSONPatch>[{"op":"add","path":"/hp","value":5}]</JSONPatch></UpdateVariable>';
+    // Trailing block (most common layout)
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Scene one.\nScene two.',
+      'Scene one.\n<tag>img</tag>\nScene two.',
+      'Scene one.\nScene two.\n' + mvuBlock,
+    )).toBe('Scene one.\n<tag>img</tag>\nScene two.\n' + mvuBlock);
+    // Leading block
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Scene one.',
+      'Scene one.\n<tag>img</tag>',
+      mvuBlock + '\nScene one.',
+    )).toBe(mvuBlock + '\nScene one.\n<tag>img</tag>');
+    // Single interior block (edit confined cleanly to one side)
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Head.\n\nTail.',
+      'Head.\n\nTail.\n<tag>img</tag>',
+      'Head.\n' + mvuBlock + '\nTail.',
+    )).toBe('Head.\n' + mvuBlock + '\nTail.\n<tag>img</tag>');
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Head.\n\nTail.',
+      'Head.\n<tag>img</tag>\n\nTail.',
+      'Head.\n' + mvuBlock + '\nTail.',
+    )).toBe('Head.\n<tag>img</tag>\n' + mvuBlock + '\nTail.');
+    // Ambiguous boundary edit or multiple non-contiguous blocks fail closed
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Head.\n\nTail.',
+      'Head.\n<tag>img</tag>\nTail.',
+      'Head.\n' + mvuBlock + '\nTail.',
+    )).toBeUndefined();
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'A.\n\nB.\n\nC.',
+      'A.\n\nB.\n\nC.\n<tag>img</tag>',
+      'A.\n' + mvuBlock + '\nB.\n' + mvuBlock + '\nC.',
+    )).toBeUndefined();
+    // Introducing a new MVU block fails closed
+    expect(mergeNarrativeIntoDisplayNarrative(
+      'Scene.',
+      'Scene.\n' + mvuBlock,
+      'Scene.\n' + mvuBlock,
+    )).toBeUndefined();
+  });
+
+  it('allows expected-checked REST/context edits on MVU floors while preserving displayNarrative, summary and statData', async () => {
+    const slot = await call('story_app_new_chat_slot', {});
+    const slotId = slot.activeChatSlot as string;
+    try {
+      const block = '<UpdateVariable><Analysis>Rain begins</Analysis><JSONPatch>[{"op":"add","path":"/mood","value":"calm"}]</JSONPatch></UpdateVariable>';
+      const originalNarrative = 'Street scene.\n<summary>Hero arrived.</summary>';
+      const committed = await call('story_commit_turn', {
+        narrative: originalNarrative + '\n' + block + '\n<memory_summary>Brief recap.</memory_summary>',
+      });
+      const floor = committed.committedTurn;
+      const scope = { cardId, chatSlot: slotId, revision: committed.storyRevision as string };
+      const editWithExpected = (nextNarrative: string, revision = scope.revision) =>
+        client.callTool({
+          name: 'story_app_edit_turn',
+          arguments: {
+            turnId: floor.turnId,
+            narrative: nextNarrative,
+            expected: { ...scope, revision, index: floor.index, previous: originalNarrative },
+          },
+        });
+
+      // Reject injecting <memory_summary>, injecting <UpdateVariable>, or altering <summary>
+      for (const unsafe of [
+        originalNarrative + '\n<memory_summary>tampered</memory_summary>',
+        originalNarrative + '\n' + block,
+        'Street scene.\n<summary>Tampered.</summary>',
+        'Street scene.',
+      ]) {
+        const rejected = (await editWithExpected(unsafe)).structuredContent as Record<string, any>;
+        expect(rejected).toEqual({ saved: false, unsupported: true });
+      }
+      const unchanged = await call('story_app_get_turn_stat_data', { cardId, chatSlot: slotId, turnId: floor.turnId });
+      expect(unchanged).toMatchObject({ found: true, statData: { mood: 'calm' } });
+
+      // Inserting markup into visible prose preserves MVU block, preset <summary>, memorySummary and statData
+      const tagged = 'Street scene.\n<div data-slot="1"></div>\n<summary>Hero arrived.</summary>';
+      const ok = (await editWithExpected(tagged)).structuredContent as Record<string, any>;
+      expect(ok.saved).toBe(true);
+      const updated = ok.storyTurns.find((t: { turnId: string }) => t.turnId === floor.turnId);
+      expect(updated).toMatchObject({
+        narrative: tagged,
+        displayNarrative: tagged + '\n' + block,
+        memorySummary: 'Brief recap.',
+      });
+      expect(await call('story_app_get_turn_stat_data', { cardId, chatSlot: slotId, turnId: floor.turnId }))
+        .toMatchObject({ found: true, statData: { mood: 'calm' } });
+    } finally {
+      await call('story_app_switch_chat_slot', { slotId: 'default' });
+      await call('story_app_delete_chat_slot', { slotId });
+    }
   });
 
   it('marks the opening preview so a delayed launch cannot replace the transcript', async () => {
