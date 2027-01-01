@@ -37,7 +37,7 @@ export function registerPanelActions(deps: Dependencies) {
     title: 'External Model API Proxy',
     description: 'Forward an opted-in card or managed ST extension request to its configured external model endpoint (chat, models, embeddings, or rerank).',
     inputSchema: {
-      mode: z.enum(['status', 'generate', 'models_get', 'embeddings', 'rerank']),
+      mode: z.enum(['status', 'generate', 'models_get', 'embeddings', 'rerank', 'novelai', 'novelai_get']),
       payload: z.record(z.unknown()).optional(),
       url: z.string().optional(),
       apiKey: z.string().optional(),

@@ -54,7 +54,7 @@ export function validateExternalProxyTargetUrl(rawUrl: string): { ok: true; url:
 }
 
 export interface ExternalProxyRequest {
-  mode: 'status' | 'generate' | 'models_get' | 'embeddings' | 'rerank';
+  mode: 'status' | 'generate' | 'models_get' | 'embeddings' | 'rerank' | 'novelai' | 'novelai_get';
   payload?: Record<string, unknown>;
   url?: string;
   apiKey?: string;
@@ -135,7 +135,7 @@ export async function proxyChatApi(
   if (!checked.ok) return proxyResult(400, { error: { message: checked.reason } });
   const base = checked.url;
   const headers = new Headers({ Accept: 'application/json' });
-  const isPostJsonMode = mode === 'generate' || mode === 'embeddings' || mode === 'rerank';
+  const isPostJsonMode = mode === 'generate' || mode === 'embeddings' || mode === 'rerank' || mode === 'novelai';
   let extras;
   try {
     for (const [name, value] of Object.entries(extraFields(payload.custom_include_headers))) {
@@ -148,7 +148,7 @@ export async function proxyChatApi(
     return proxyResult(400, { error: { message: '自定义请求头或请求体格式无效' } });
   }
 
-  const timeoutMs = mode === 'generate' ? 180_000 : (mode === 'embeddings' || mode === 'rerank' ? 60_000 : 30_000);
+  const timeoutMs = mode === 'generate' || mode === 'novelai' ? 180_000 : (mode === 'embeddings' || mode === 'rerank' ? 60_000 : 30_000);
   const signal = AbortSignal.any([callerSignal, AbortSignal.timeout(timeoutMs)]);
   // A redirect must not move credentials or the request to an unvalidated target.
   const init: RequestInit = { headers, signal, redirect: 'error' };
@@ -164,6 +164,30 @@ export async function proxyChatApi(
     if (mode === 'status' || mode === 'models_get') {
       headers.delete('Content-Type');
       return await fetchModels(base, init);
+    }
+    if (mode === 'novelai_get') {
+      headers.delete('Content-Type');
+      const responseNaiGet = await fetchProxyTarget(base, { ...init, method: 'GET' });
+      return proxyResult(responseNaiGet.status, await readBody(responseNaiGet), responseNaiGet.headers.get('Retry-After'));
+    }
+    if (mode === 'novelai') {
+      headers.set('Accept', '*/*');
+      if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+      const responseNai = await fetchProxyTarget(base, { ...init, method: 'POST', body: JSON.stringify(extras) });
+      const contentType = responseNai.headers.get('content-type') || 'application/octet-stream';
+      const buf = Buffer.from(await responseNai.arrayBuffer());
+      if (buf.byteLength > 25 * 1024 * 1024) {
+        return proxyResult(502, { error: { message: 'NovelAI 响应体积超过 25MB 上限' } });
+      }
+      const retryAfter = responseNai.headers.get('Retry-After');
+      return {
+        content: [{ type: 'text' as const, text: `HTTP ${responseNai.status}` }],
+        structuredContent: {
+          status: responseNai.status,
+          body: { __binaryBase64: buf.toString('base64'), contentType },
+          headers: { 'Content-Type': contentType, ...(retryAfter ? { 'Retry-After': retryAfter } : {}) },
+        },
+      };
     }
     if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
     if (mode === 'embeddings') {
