@@ -119,4 +119,15 @@ describe('buildChatRows floor alignment', () => {
     expect(statOf(4)).toEqual({ hp: 8 });   // recent snapshot
     expect(statOf(6)).toEqual({ hp: 9 });   // newest floor reads live statData
   });
+
+  it('assigns stable send_date identifiers across rebuilds without leaking them into messageFields', () => {
+    const turns = [{ turnId: 't1', index: 1, userMessage: 'ask', narrative: 'reply' }];
+    const first = buildChatRows(baseInput(turns, { opening: 'opening' }));
+    const second = buildChatRows(baseInput(turns, { opening: 'opening' }));
+    expect(first.rows.map(r => r.send_date)).toEqual(['greeting:0', 'user:t1', 'assistant:t1']);
+    expect(second.rows.map(r => r.send_date)).toEqual(first.rows.map(r => r.send_date));
+    const store = createMessageFields();
+    store.bind(first);
+    expect(store.snapshot()().changes).toEqual([]);
+  });
 });

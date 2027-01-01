@@ -7,7 +7,7 @@ type Messages = Record<string, Fields>;
 // 正文、候选和变量有各自的写入口。这里只保留扩展附加的 JSON 字段。
 // 开场白按候选编号，玩家行和回复按 turnId 分开，重抽或回滚后不能按数组下标恢复。
 const owned = new Set([
-  'name', 'is_user', 'is_system', 'mes', 'message', 'tavernTurnIndex',
+  'name', 'is_user', 'is_system', 'mes', 'message', 'send_date', 'tavernTurnIndex',
   'swipe_id', 'swipes', 'swipe_info', 'variables', '__proto__', 'constructor', 'prototype',
 ]);
 function fields(row: Fields): Fields {

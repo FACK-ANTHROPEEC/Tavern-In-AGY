@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { shiftDirectorStateOnRollback } from '../../core/story-director.js';
 import { storyTurnText } from '../../core/story-log.js';
-import { splitMvuNarrative } from '../../core/mvu-engine.js';
+import { mergeNarrativeIntoDisplayNarrative, splitMvuNarrative } from '../../core/mvu-engine.js';
 import { clearTurnHandoff } from '../../core/story-turn-handoff.js';
 import type { TableReplySnapshot, TavernConfig } from '../../core/types.js';
 import { DEFAULT_SESSION_ID, getActiveStoryKey, type ActionContext } from './context.js';
@@ -58,25 +58,42 @@ export function registerHistoryActions(deps: Dependencies) {
         const [turn] = matches;
         if (!turn || turn.index !== expected.index ||
             (narrative !== undefined ? turn.narrative : turn.userMessage) !== expected.previous) return stale();
-        // REST 行没有隐藏的 MVU 显示块，不能用纯正文抹掉它，也不能悄悄解析掉新标签。
+        // REST 行不含隐藏的 MVU 显示块，不能用纯正文抹掉它，也不能悄悄解析掉新标签。
+        // 新正文若只修改可见文本（不含新 MVU 块或新摘要标签），则无损合并回原 displayNarrative。
         const unsupported = { content: [], structuredContent: { saved: false, unsupported: true } };
+        let mergedDisplay: string | undefined;
         if (narrative !== undefined) {
           const text = storyTurnText(narrative);
-          if (userMessage !== undefined || turn.userOnly || turn.displayNarrative !== undefined ||
+          const previousText = storyTurnText(turn.narrative);
+          if (userMessage !== undefined || turn.userOnly ||
               splitMvuNarrative(narrative).displayText !== undefined || text.narrative !== narrative ||
-              text.memorySummary !== undefined) return unsupported;
+              text.memorySummary !== previousText.memorySummary) return unsupported;
+          if (turn.displayNarrative !== undefined) {
+            mergedDisplay = mergeNarrativeIntoDisplayNarrative(turn.narrative, narrative, turn.displayNarrative);
+            if (mergedDisplay === undefined) return unsupported;
+          }
         } else if (!userMessage || userMessage.trim() !== userMessage) return unsupported;
         if (storyLog.getFileRevision(storyKey)?.revision !== expected.revision) return stale();
+        if (narrative !== undefined) {
+          storyLog.editTurn(storyKey, turnId, mergedDisplay ?? narrative, expected.revision, { preserveMemorySummary: true });
+        }
+        if (userMessage !== undefined) {
+          storyLog.editTurnUserMessage(storyKey, turnId, userMessage, expected.revision);
+        }
+        return {
+          content: [{ type: 'text', text: 'turn edited' }],
+          structuredContent: { ...buildBootstrapPayload(), saved: true },
+        };
       }
       if (narrative !== undefined) {
-        storyLog.editTurn(storyKey, turnId, narrative, expected?.revision);
+        storyLog.editTurn(storyKey, turnId, narrative);
       }
       if (userMessage !== undefined) {
-        storyLog.editTurnUserMessage(storyKey, turnId, userMessage, expected?.revision);
+        storyLog.editTurnUserMessage(storyKey, turnId, userMessage);
       }
       return {
         content: [{ type: 'text', text: 'turn edited' }],
-        structuredContent: expected ? { ...buildBootstrapPayload(), saved: true } : buildBootstrapPayload(),
+        structuredContent: buildBootstrapPayload(),
       };
     },
   );

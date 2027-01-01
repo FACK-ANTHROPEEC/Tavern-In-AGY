@@ -538,7 +538,13 @@ export class StoryLogStore {
     return true;
   }
 
-  editTurn(storyKey: string, turnId: string, narrative: string, expectedRevision?: string): StoryTurn[] {
+  editTurn(
+    storyKey: string,
+    turnId: string,
+    narrative: string,
+    expectedRevision?: string,
+    options?: { preserveMemorySummary?: boolean },
+  ): StoryTurn[] {
     const turns = this.readTurns(storyKey);
     const idx = turns.findIndex((t) => t.turnId === turnId);
     if (expectedRevision && idx === -1) throw new Error('目标回复已不存在');
@@ -550,7 +556,9 @@ export class StoryLogStore {
         narrative: text.narrative,
         displayNarrative: text.displayNarrative,
       };
-      if (text.memorySummary) target.memorySummary = text.memorySummary;
+      if (!options?.preserveMemorySummary && text.memorySummary) {
+        target.memorySummary = text.memorySummary;
+      }
       turns[idx] = target;
       this.rewrite(storyKey, turns, expectedRevision);
     }
