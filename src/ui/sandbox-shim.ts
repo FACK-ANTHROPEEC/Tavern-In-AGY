@@ -1001,6 +1001,174 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   ${buildSandboxExportBridgeScript()}
   if (IS_HELPER_RUNTIME) {
     window.alert = text => originalParent.postMessage({ type: 'tavern:alert', widgetId: WID, text: String(text) }, '*');
+  } else {
+    // Some host webviews silently return false from native confirm() inside nested iframes even with allow-modals.
+    // When confirm() returns false immediately (< 35ms) right after a click, open an in-iframe dialog and replay the click on confirmation.
+    const __origConfirm = typeof window.confirm === 'function' ? window.confirm.bind(window) : null;
+    const __origAlert = typeof window.alert === 'function' ? window.alert.bind(window) : null;
+    let __lastClickTarget = null;
+    let __lastClickAt = 0;
+    let __confirmModalEl = null;
+    let __approvedConfirmTarget = null;
+    let __approvedConfirmMsgs = null;
+    let __approvedConfirmExpiresAt = 0;
+    let __replayingConfirmClick = false;
+    let __confirmReplaySeq = 0;
+
+    if (typeof document !== 'undefined' && document.addEventListener) {
+      document.addEventListener('click', function(ev) {
+        if (__replayingConfirmClick) return;
+        const t = ev && ev.target;
+        if (t && __confirmModalEl && __confirmModalEl.contains(t)) return;
+        __approvedConfirmTarget = null;
+        __approvedConfirmMsgs = null;
+        __approvedConfirmExpiresAt = 0;
+        __lastClickTarget = (typeof Element !== 'undefined' && t instanceof Element) ? t : (t && t.parentElement ? t.parentElement : null);
+        __lastClickAt = Date.now();
+      }, true);
+    }
+
+    function __showInlineConfirmModal(message, clickTarget) {
+      if (typeof document === 'undefined' || !document.body) return false;
+      if (__confirmModalEl) {
+        try { __confirmModalEl.remove(); } catch {}
+        __confirmModalEl = null;
+      }
+      const overlay = document.createElement('div');
+      overlay.setAttribute('role', 'dialog');
+      overlay.setAttribute('aria-modal', 'true');
+      overlay.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,0.58);display:flex;align-items:flex-start;justify-content:center;padding:16px;box-sizing:border-box;overflow-y:auto;font-family:system-ui,-apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;';
+
+      const box = document.createElement('div');
+      box.style.cssText = 'background:#1b202b;color:#eef2ff;border:1px solid rgba(140,180,255,0.38);border-radius:10px;box-shadow:0 12px 36px rgba(0,0,0,0.55);max-width:440px;width:100%;padding:16px 18px;box-sizing:border-box;';
+      try {
+        if (clickTarget && clickTarget.getBoundingClientRect) {
+          const rect = clickTarget.getBoundingClientRect();
+          const vh = Math.max(window.innerHeight || 0, document.documentElement ? document.documentElement.clientHeight : 0, 240);
+          const topPx = Math.max(12, Math.min(Math.round(rect.top - 40), Math.max(12, vh - 220)));
+          box.style.marginTop = topPx + 'px';
+        } else {
+          box.style.marginTop = '24px';
+        }
+      } catch {
+        box.style.marginTop = '24px';
+      }
+
+      const title = document.createElement('div');
+      title.textContent = '确认操作';
+      title.style.cssText = 'font-size:14px;font-weight:600;color:#9cc7ff;margin-bottom:8px;';
+
+      const body = document.createElement('div');
+      body.textContent = String(message ?? '');
+      body.style.cssText = 'font-size:13px;line-height:1.55;white-space:pre-wrap;word-break:break-word;color:#e6ecff;margin-bottom:14px;max-height:240px;overflow-y:auto;';
+
+      const actions = document.createElement('div');
+      actions.style.cssText = 'display:flex;justify-content:flex-end;gap:8px;';
+
+      const cancelBtn = document.createElement('button');
+      cancelBtn.type = 'button';
+      cancelBtn.textContent = '取消';
+      cancelBtn.style.cssText = 'padding:6px 14px;border-radius:6px;border:1px solid rgba(255,255,255,0.22);background:rgba(255,255,255,0.08);color:#d7deee;font-size:12px;cursor:pointer;';
+
+      const okBtn = document.createElement('button');
+      okBtn.type = 'button';
+      okBtn.textContent = '确认';
+      okBtn.style.cssText = 'padding:6px 14px;border-radius:6px;border:1px solid rgba(90,175,255,0.68);background:#2563eb;color:#ffffff;font-size:12px;font-weight:600;cursor:pointer;';
+
+      const closeModal = function() {
+        document.removeEventListener('keydown', onKeyDown, true);
+        if (__confirmModalEl === overlay) __confirmModalEl = null;
+        try { overlay.remove(); } catch {}
+      };
+      const onKeyDown = function(ev) {
+        if (ev.key === 'Escape') {
+          ev.preventDefault();
+          closeModal();
+        } else if (ev.key === 'Enter') {
+          ev.preventDefault();
+          onConfirm();
+        }
+      };
+      const onConfirm = function() {
+        closeModal();
+        if (!clickTarget || !clickTarget.isConnected) return;
+        if (__approvedConfirmTarget !== clickTarget || !__approvedConfirmMsgs) {
+          __approvedConfirmTarget = clickTarget;
+          __approvedConfirmMsgs = new Set();
+        }
+        __approvedConfirmMsgs.add(String(message ?? ''));
+        __approvedConfirmExpiresAt = Date.now() + 3000;
+        const seq = ++__confirmReplaySeq;
+        __replayingConfirmClick = true;
+        try {
+          if (typeof clickTarget.click === 'function') {
+            clickTarget.click();
+          } else {
+            clickTarget.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, view: window }));
+          }
+        } finally {
+          __replayingConfirmClick = false;
+          setTimeout(function() {
+            if (seq === __confirmReplaySeq && !__confirmModalEl) {
+              __approvedConfirmTarget = null;
+              __approvedConfirmMsgs = null;
+              __approvedConfirmExpiresAt = 0;
+            }
+          }, 300);
+        }
+      };
+
+      cancelBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); closeModal(); });
+      okBtn.addEventListener('click', function(ev) { ev.preventDefault(); ev.stopPropagation(); onConfirm(); });
+      overlay.addEventListener('click', function(ev) { if (ev.target === overlay) { ev.preventDefault(); ev.stopPropagation(); closeModal(); } });
+      document.addEventListener('keydown', onKeyDown, true);
+
+      actions.appendChild(cancelBtn);
+      actions.appendChild(okBtn);
+      box.appendChild(title);
+      box.appendChild(body);
+      box.appendChild(actions);
+      overlay.appendChild(box);
+      document.body.appendChild(overlay);
+      __confirmModalEl = overlay;
+      try { box.scrollIntoView({ block: 'nearest' }); okBtn.focus({ preventScroll: true }); } catch {}
+      return true;
+    }
+
+    window.confirm = function(message) {
+      const text = String(message ?? '');
+      const now = Date.now();
+      if (__approvedConfirmTarget && __approvedConfirmMsgs && now <= __approvedConfirmExpiresAt && __approvedConfirmMsgs.has(text)) {
+        return true;
+      }
+      if (__origConfirm) {
+        const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        let nativeRes = false;
+        try { nativeRes = Boolean(__origConfirm(text)); } catch { nativeRes = false; }
+        const elapsed = (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()) - t0;
+        if (nativeRes) return true;
+        if (elapsed >= 35) return false;
+      }
+      if (__lastClickTarget && __lastClickTarget.isConnected && (now - __lastClickAt) < 1500) {
+        __showInlineConfirmModal(text, __lastClickTarget);
+        return false;
+      }
+      return false;
+    };
+
+    window.alert = function(message) {
+      const text = String(message ?? '');
+      if (__origAlert) {
+        const t0 = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now();
+        try { __origAlert(text); } catch {}
+        const elapsed = (typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now() : Date.now()) - t0;
+        if (elapsed >= 35) return;
+      }
+      try {
+        if (window.toastr && typeof window.toastr.info === 'function') window.toastr.info(text);
+        else originalParent.postMessage({ widgetId: WID, type: 'tavern:toast', text: text }, '*');
+      } catch {}
+    };
   }
 
   function reportScriptError(scriptName, err, loc){
@@ -1141,10 +1309,24 @@ export function buildSandboxedSrcDoc(rawHtml: string, opts: SandboxShimOptions):
   }
 
   if (!window.toastr) {
-    const showToast = function(msg){
-      try { originalParent.postMessage({ widgetId: WID, type: 'tavern:toast', text: String(msg || '') }, '*'); } catch(e){}
+    const makeToast = function(level){
+      const bg = level === 'error' ? '#7f1d1d' : level === 'warning' ? '#78350f' : level === 'success' ? '#14532d' : '#1e293b';
+      const border = level === 'error' ? '#ef4444' : level === 'warning' ? '#f59e0b' : level === 'success' ? '#22c55e' : '#60a5fa';
+      return function(msg, title){
+        const text = [title, msg].filter(Boolean).map(v => String(v)).join(' · ');
+        try { originalParent.postMessage({ widgetId: WID, type: 'tavern:toast', level, text }, '*'); } catch(e){}
+        if (IS_HELPER_RUNTIME || !text || typeof document === 'undefined' || !document.body) return;
+        try {
+          const el = document.createElement('div');
+          el.setAttribute('role', level === 'error' || level === 'warning' ? 'alert' : 'status');
+          el.textContent = text;
+          el.style.cssText = 'position:fixed;right:12px;bottom:12px;z-index:2147483647;max-width:min(360px,calc(100vw - 24px));padding:8px 12px;border-radius:8px;font:12px/1.45 system-ui,-apple-system,sans-serif;color:#f8fafc;background:' + bg + ';border:1px solid ' + border + ';box-shadow:0 8px 24px rgba(0,0,0,0.4);pointer-events:none;';
+          document.body.appendChild(el);
+          setTimeout(function(){ try { el.remove(); } catch(e){} }, 2600);
+        } catch(e){}
+      };
     };
-    window.toastr = { info: showToast, success: showToast, warning: showToast, error: showToast };
+    window.toastr = { info: makeToast('info'), success: makeToast('success'), warning: makeToast('warning'), error: makeToast('error') };
   }
 
   function ownedCallback(fn, ownerScript = String(window.__TAVERN_CURRENT_SCRIPT__ || ''), ownerId = String(window.__TAVERN_CURRENT_SCRIPT_ID__ || '')){
