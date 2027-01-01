@@ -297,4 +297,105 @@ describe('backend proxyChatApi for embeddings and rerank', () => {
       server.close();
     }
   });
+
+  it('forwards NovelAI image generation (lossless binary) and subscription queries through the opt-in relay', async () => {
+    const fakeZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0xff, 0x00, 0xfe]);
+    const received: Array<{ method?: string; url?: string; auth?: string; accept?: string; body?: string }> = [];
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on('data', chunk => chunks.push(chunk));
+      req.on('end', () => {
+        received.push({
+          method: req.method,
+          url: req.url,
+          auth: req.headers.authorization,
+          accept: req.headers.accept,
+          body: Buffer.concat(chunks).toString('utf8'),
+        });
+        if (req.method === 'POST' && req.url === '/v1/ai/generate-image') {
+          res.writeHead(200, { 'Content-Type': 'application/x-zip-compressed' });
+          res.end(fakeZip);
+          return;
+        }
+        if (req.method === 'GET' && req.url === '/v1/user/subscription') {
+          res.writeHead(200, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ tier: 3, active: true }));
+          return;
+        }
+        res.writeHead(404);
+        res.end();
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    const { port } = server.address() as { port: number };
+    const ac = new AbortController();
+
+    try {
+      // Disabled relay rejects novelai requests with 403.
+      const denied = await proxyChatApi(
+        { mode: 'novelai', payload: { custom_url: `http://127.0.0.1:${port}/v1/ai/generate-image`, custom_include_body: { input: '1girl' } } },
+        false,
+        ac.signal,
+      );
+      expect(denied.structuredContent.status).toBe(403);
+
+      // End-to-end through createChatApiFetch (also verifies standalone .toString() compatibility).
+      const isolatedCreate = new Function(`${createChatApiFetch.toString()}; return createChatApiFetch;`)() as typeof createChatApiFetch;
+      const wrappedFetch = isolatedCreate(
+        async () => { throw new Error('unexpected passthrough'); },
+        async (mode, payload) => (await proxyChatApi({ mode, payload }, true, ac.signal)).structuredContent as any,
+        'https://sandbox.example/',
+      );
+
+      const zipRes = await wrappedFetch(`http://127.0.0.1:${port}/v1/ai/generate-image`, {
+        method: 'POST',
+        headers: { Authorization: 'Bearer nai-fixture', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ input: '1girl', model: 'nai-diffusion-4-5-full', action: 'generate', parameters: { steps: 23 } }),
+      });
+      expect(zipRes.status).toBe(200);
+      expect(zipRes.headers.get('content-type')).toBe('application/x-zip-compressed');
+      expect(Buffer.from(await zipRes.arrayBuffer()).equals(fakeZip)).toBe(true);
+
+      const subRes = await wrappedFetch(`http://127.0.0.1:${port}/v1/user/subscription`, {
+        method: 'GET',
+        headers: { Authorization: 'Bearer nai-fixture' },
+      });
+      expect(subRes.status).toBe(200);
+      expect(await subRes.json()).toEqual({ tier: 3, active: true });
+
+      // Non-localhost custom base path carrying NovelAI payload fields routes to novelai mode.
+      const mockProxy = vi.fn<SandboxApiProxy>(async () => ({
+        status: 200,
+        body: { __binaryBase64: fakeZip.toString('base64'), contentType: 'application/zip' },
+      }));
+      const routed = isolatedCreate(async () => new Response('pass'), mockProxy, 'https://sandbox.example/');
+      await routed('https://provider.example/v1', {
+        method: 'POST',
+        headers: { Authorization: 'Bearer nai-fixture' },
+        body: JSON.stringify({ input: '1girl', model: 'nai-diffusion-3', parameters: { steps: 28 } }),
+      });
+      expect(mockProxy).toHaveBeenCalledWith('novelai', expect.objectContaining({
+        custom_url: 'https://provider.example/v1',
+        proxy_password: 'nai-fixture',
+      }), undefined);
+
+      // Localhost unrelated endpoints stay untouched.
+      const passMock = vi.fn(async () => new Response('local-ok'));
+      const passFetch = isolatedCreate(passMock, mockProxy, 'https://sandbox.example/');
+      expect(await (await passFetch('http://localhost:7860/sdapi/v1/txt2img', { method: 'POST', body: '{}' })).text()).toBe('local-ok');
+      expect(passMock).toHaveBeenCalledTimes(1);
+
+      expect(received[0]).toMatchObject({ method: 'POST', url: '/v1/ai/generate-image', auth: 'Bearer nai-fixture', accept: '*/*' });
+      expect(received[1]).toMatchObject({ method: 'GET', url: '/v1/user/subscription', auth: 'Bearer nai-fixture' });
+
+      // replyToApiProxy forwards novelai and novelai_get modes.
+      const postMessage = vi.fn();
+      const relayProxy = vi.fn<SandboxApiProxy>(async () => ({ status: 200, body: { ok: true } }));
+      await replyToApiProxy({ postMessage } as unknown as Window, { widgetId: 'w1', requestId: 'r1', mode: 'novelai' }, relayProxy);
+      await replyToApiProxy({ postMessage } as unknown as Window, { widgetId: 'w1', requestId: 'r2', mode: 'novelai_get' }, relayProxy);
+      expect(relayProxy).toHaveBeenCalledTimes(2);
+    } finally {
+      server.close();
+    }
+  });
 });

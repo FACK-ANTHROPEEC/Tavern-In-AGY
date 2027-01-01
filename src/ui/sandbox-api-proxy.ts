@@ -1,4 +1,4 @@
-export type SandboxProxyMode = 'status' | 'generate' | 'embeddings' | 'rerank';
+export type SandboxProxyMode = 'status' | 'generate' | 'embeddings' | 'rerank' | 'novelai' | 'novelai_get';
 export interface SandboxProxyResult {
   status: number;
   body: unknown;
@@ -54,9 +54,24 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
     let mode: SandboxProxyMode | undefined;
     if (external) {
       if (method === 'GET' && /\/models\/?$/i.test(external.pathname)) mode = 'status';
+      if (method === 'GET' && /\/user\/subscription\/?$/i.test(external.pathname)) mode = 'novelai_get';
       if (method === 'POST' && /\/chat\/completions\/?$/i.test(external.pathname)) mode = 'generate';
       if (method === 'POST' && /\/(?:embeddings|embed)\/?$/i.test(external.pathname)) mode = 'embeddings';
       if (method === 'POST' && /\/rerank\/?$/i.test(external.pathname)) mode = 'rerank';
+      if (
+        method === 'POST' &&
+        (
+          /\/ai\/(?:generate-image(?:-stream)?|encode-vibe|augment-image)\/?$/i.test(external.pathname) ||
+          (
+            !/^(?:localhost|127\.0\.0\.1|\[::1\])$/i.test(external.hostname) &&
+            typeof init?.body === 'string' &&
+            /"nai-[a-z0-9-]+"/i.test(init.body) &&
+            /"parameters"\s*:/i.test(init.body)
+          )
+        )
+      ) {
+        mode = 'novelai';
+      }
     } else if (method === 'POST') {
       if (localPath === '/api/backends/chat-completions/status') mode = 'status';
       if (localPath === '/api/backends/chat-completions/generate') mode = 'generate';
@@ -105,6 +120,8 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
           delete parameters[field];
         }
         payload.custom_include_body = parameters;
+      } else if (mode === 'novelai') {
+        payload.custom_include_body = body;
       }
     }
     const result = await proxy(mode, payload, signal);
@@ -136,6 +153,15 @@ export function createChatApiFetch(nativeFetch: typeof fetch, proxy: SandboxApiP
       headers.set('Content-Type', 'text/event-stream');
       return new Response(`data: ${JSON.stringify(chunk)}\n\ndata: [DONE]\n\n`, { status, headers });
     }
+    // Keep binary decoding self-contained so createChatApiFetch.toString() works inside sandboxed iframes.
+    if (result.body && typeof result.body === 'object' && typeof (result.body as { __binaryBase64?: unknown }).__binaryBase64 === 'string') {
+      const binPayload = result.body as { __binaryBase64: string; contentType?: unknown };
+      const binStr = atob(binPayload.__binaryBase64);
+      const bytes = new Uint8Array(binStr.length);
+      for (let idx = 0; idx < binStr.length; idx++) bytes[idx] = binStr.charCodeAt(idx);
+      headers.set('Content-Type', typeof binPayload.contentType === 'string' && binPayload.contentType ? binPayload.contentType : 'application/octet-stream');
+      return new Response(bytes, { status, headers });
+    }
     return new Response(JSON.stringify(result.body), { status, headers });
   };
 }
@@ -146,7 +172,8 @@ export async function replyToApiProxy(
 ) {
   if (
     typeof msg.requestId !== 'string' ||
-    (msg.mode !== 'status' && msg.mode !== 'generate' && msg.mode !== 'embeddings' && msg.mode !== 'rerank')
+    (msg.mode !== 'status' && msg.mode !== 'generate' && msg.mode !== 'embeddings' &&
+      msg.mode !== 'rerank' && msg.mode !== 'novelai' && msg.mode !== 'novelai_get')
   ) return;
   let result: SandboxProxyResult;
   try {

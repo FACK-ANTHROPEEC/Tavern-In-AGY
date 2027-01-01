@@ -453,7 +453,7 @@ export function AppView() {
             appRef.current,
             'story_app_proxy_chat_api',
             { mode, payload },
-            { timeout: mode === 'generate' ? 185_000 : (mode === 'embeddings' || mode === 'rerank' ? 65_000 : 35_000), signal },
+            { timeout: mode === 'generate' || mode === 'novelai' ? 185_000 : (mode === 'embeddings' || mode === 'rerank' ? 65_000 : 35_000), signal },
           )
         : undefined;
       const value = result?.structuredContent as SandboxProxyResult | undefined;
