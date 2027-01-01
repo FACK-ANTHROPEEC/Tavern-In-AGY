@@ -1,4 +1,4 @@
-import { stripLiteral } from 'strip-literal';
+import { stripLiteralDetailed } from 'strip-literal';
 import { withHelperScriptIds } from '../../core/helper-scripts';
 import type { TavernHelperScript } from '../../core/types';
 
@@ -109,6 +109,43 @@ const INLINE_HELPER_MODULE_RESOLVER = `(module, member) => {
   throw new Error('Tavern Helper: ' + module + ' does not provide export ' + member);
 }`;
 
+function maskScriptLiterals(content: string, fillChar = '_'): string {
+  // strip-literal 3.1.0 only matches a single regex flag (`\w?`) and slices TemplateTail from 0..-2.
+  // Multi-flag regexes containing unbalanced brackets then leave the depth counter non-zero, so
+  // top-level `export` declarations are skipped and throw `SyntaxError: Unexpected token 'export'`.
+  const { tokens } = stripLiteralDetailed(content, { fillChar });
+  let out = '';
+  for (const token of tokens) {
+    if (token.type === 'SingleLineComment') {
+      out += ' '.repeat(token.value.length);
+    } else if (token.type === 'MultiLineComment') {
+      out += token.value.replace(/[^\n]/g, ' ');
+    } else if (token.type === 'StringLiteral') {
+      if (!token.closed) out += token.value;
+      else {
+        const body = token.value.slice(1, -1);
+        out += token.value[0] + fillChar.repeat(body.length) + token.value[token.value.length - 1];
+      }
+    } else if (token.type === 'NoSubstitutionTemplate') {
+      if (!token.closed) out += token.value;
+      else out += '`' + token.value.slice(1, -1).replace(/[^\n]/g, fillChar) + '`';
+    } else if (token.type === 'RegularExpressionLiteral') {
+      if (!token.closed) out += token.value;
+      else out += token.value.replace(/^\/(.*)\/(\w*)$/, (_m, body: string, flags: string) => `/${fillChar.repeat(body.length)}/${flags}`);
+    } else if (token.type === 'TemplateHead') {
+      out += '`' + token.value.slice(1, -2).replace(/[^\n]/g, fillChar) + '${';
+    } else if (token.type === 'TemplateMiddle') {
+      out += '}' + token.value.slice(1, -2).replace(/[^\n]/g, fillChar) + '${';
+    } else if (token.type === 'TemplateTail') {
+      if (!token.closed) out += token.value;
+      else out += '}' + token.value.slice(1, -1).replace(/[^\n]/g, fillChar) + '`';
+    } else {
+      out += token.value;
+    }
+  }
+  return out;
+}
+
 /** Only rewrite module declarations. Cards often embed example scripts in template strings. */
 export function sanitizeHelperScriptForInlineStage(content: string, resolver = '__tavernImport'): string {
   // Some community cards accidentally paste scripts wrapped in Markdown code fences (```js ... ```).
@@ -120,7 +157,7 @@ export function sanitizeHelperScriptForInlineStage(content: string, resolver = '
   let result = '';
   let cursor = 0;
   if (/(?<![\w$.])(?:import|export)\b/.test(content)) {
-    const code = stripLiteral(content, { fillChar: '_' });
+    const code = maskScriptLiterals(content, '_');
     // Must also catch `...;import{...}from'...'` and `import*as e from'...'` inside minified scripts.
     const tokens = /(?<![\w$.])(?:import|export)\b|[()[\]{}]/gm;
     const dynamicImport = /import\s*\(\s*(['"])([^'"\r\n]+)\1\s*\)/y;
