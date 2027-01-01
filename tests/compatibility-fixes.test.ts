@@ -182,6 +182,18 @@ describe('classic helper script stages', () => {
     expect(new vm.Script(`(() => { ${code}\n return __tavernDefaultExport; })()`).runInNewContext()).toBe(3);
   });
 
+  it('masks multi-flag regex literals and template tails so top-level exports are still stripped', () => {
+    const source = [
+      'const re = /\\[|\\(/gi;',
+      'const text = `prefix ${re.source} suffix`;',
+      'export const Schema = { text };',
+    ].join('\n');
+    const code = sanitizeHelperScriptForInlineStage(source);
+    expect(code).not.toMatch(/^\s*export\s+/m);
+    const result = new vm.Script(`(() => { ${code}\n return Schema.text; })()`).runInNewContext();
+    expect(result).toBe('prefix \\[|\\( suffix');
+  });
+
   it('runs aliased builtin imports in the real helper stage and preserves script-local jQuery ownership', () => {
     const stage = runStage([
       { id: 'builtin', name: '变量结构', content: [
