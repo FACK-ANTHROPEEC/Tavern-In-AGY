@@ -3,13 +3,19 @@ import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { handlePreInvocation } from '../src/agy/hook-pre-invocation.js';
 import { resolvePeriodicAnalyzerConfig, resolvePlotPlannerConfig, resolveTableDatabaseConfig } from '../src/core/types.js';
-import { root, story, writer, writerFixture } from './mcp-once.fixture.js';
+import { prose, root, story, writer, writerFixture } from './mcp-once.fixture.js';
 
 const restart = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
   '<SYSTEM_MESSAGE>\n[Message] timestamp=2026-01-01T10:00:02Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] ' +
   'All your subagents and background tasks have been stopped due to server restart. ' +
   'If you want a subagent to continue working, it needs to be revived by sending it a new message. ' +
   'If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>';
+
+const desktopInput = (text: string) => '<USER_REQUEST>\n' + text + '\n</USER_REQUEST>\n' +
+  '<ADDITIONAL_METADATA>\nThe current local time is: 2026-01-01T18:00:00+08:00.\n</ADDITIONAL_METADATA>';
+const desktopHook = (text: string) =>
+  'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n' +
+  '<SYSTEM_MESSAGE>\nThe following system message was injected by a PreInvocation hook:\n' + text + '\n</SYSTEM_MESSAGE>';
 
 // Simulate the host by performing the action in the actual router message, not by
 // sharing its implementation with the parser. Desktop JSON-quotes string arguments.
@@ -34,6 +40,88 @@ function afterDispatch(marker: string, step = 1, desktop = false, notice = '') {
 
 describe('director after a single MCP dispatch', () => {
   const f = writerFixture();
+
+  it('lets the desktop deliver idle after the receipt hook and dispatch the next sidebar turn', async () => {
+    for (const [floor, step] of [[1, 1], [2, 8]]) {
+      const submissionId = randomUUID();
+      const text = '走到灯塔旁，数到 ' + floor;
+      const staged = await f.call('story_app_call', { action: 'story_app_stage_director_input', params: {
+        text, submissionId, paneId: 'test-pane', source: 'ui',
+        expected: { cardId: story, chatSlot: 'default', turnId: f.log.readTurns(story).at(-1)?.turnId ?? null },
+      } });
+      expect(staged.isError).not.toBe(true);
+      const signal = '第 #' + floor + ' 楼 · 开始演绎 [' + submissionId + ']';
+      f.append(f.user(step, desktopInput(signal)));
+      const marker = f.pre(root, signal).injectSteps![0].systemMessage.systemMessage;
+      expect(marker).toContain(floor === 1 ? 'invoke_subagent' : 'send_message');
+      const event = afterDispatch(marker, step, true);
+      event.router.content = desktopHook(marker);
+      f.append(...event.rows);
+      expect(f.pre(root, signal)).toEqual({ terminationBehavior: 'terminate' });
+      if (floor === 1) f.boot();
+      else expect(JSON.stringify(f.pre(writer))).toContain('Current Story Turn');
+      await f.commit();
+      expect(f.pre(writer)).toEqual({ terminationBehavior: 'terminate' });
+
+      // On desktop 2.43.1 the host publishes idle AFTER PreInvocation. The
+      // transcript still ends in the dispatch result when the parent wakes.
+      const done = f.pre(root, signal);
+      expect(done.terminationBehavior).toBeUndefined();
+      const note = done.injectSteps![0].systemMessage.systemMessage;
+      expect(note).toContain('第 #' + floor + ' 楼已保存');
+      expect(note).not.toContain(prose);
+      f.append({ ...event.router, step_index: step + 4, content: desktopHook(note) },
+        { ...event.router, step_index: step + 5, source: 'SYSTEM', content: 'Subagent ' + writer + ' went idle' },
+        { type: 'PLANNER_RESPONSE', source: 'MODEL', status: 'DONE', step_index: step + 6, content: '已保存' });
+      expect(f.log.readTurns(story).at(-1)?.userMessage).toBe(text);
+      expect(f.pre()).toEqual({});
+    }
+    expect(f.log.readTurns(story)).toHaveLength(2);
+  });
+
+  it('skips the same dispatch at most once if the commit beats the parent callback', async () => {
+    for (const step of [1, 11]) {
+      const event = afterDispatch(f.dispatch(step), step, true);
+      f.append(...event.rows);
+      if (step === 1) f.boot();
+      else expect(JSON.stringify(f.pre(writer))).toContain('Current Story Turn');
+      await f.commit();
+      expect(f.pre()).toEqual({ terminationBehavior: 'terminate' });
+      expect(f.pre()).toEqual({});
+      const command = step === 1 ? event.args.Prompt : event.args.Message;
+      expect(f.pre(writer, command)).toEqual({ terminationBehavior: 'terminate' });
+      const done = f.pre();
+      expect(done.terminationBehavior).toBeUndefined();
+      expect(JSON.stringify(done)).toContain(step === 1 ? '第 #1 楼已保存' : '第 #2 楼已保存');
+      expect(f.pre()).toEqual({});
+    }
+  });
+
+  it('allows failure delivery on an unchanged transcript after a rejected save', () => {
+    f.append(...afterDispatch(f.dispatch()).rows);
+    expect(f.pre().terminationBehavior).toBe('terminate');
+    f.boot();
+    expect(f.tool({ narrative: ' ' }).decision).toBe('deny');
+    expect(f.pre()).toEqual({});
+    expect(f.pre()).toEqual({});
+    expect(f.log.readTurns(story)).toHaveLength(0);
+  });
+
+  it.each(['wrapped', 'mismatched input', 'extra metadata', 'extra instruction', 'tool error', 'extra call'])(
+    'checks the complete desktop record when lastUserInput is empty (%s)', variant => {
+      const input = '等一等\n继续';
+      const request = desktopInput(variant === 'mismatched input' ? '停止' : input);
+      const content = variant === 'extra metadata' ? request.replace('</ADDITIONAL_METADATA>', 'stop\n</ADDITIONAL_METADATA>') : request;
+      f.append(f.user(1, content.replaceAll('\n', '\r\n')));
+      const marker = f.pre(root, input).injectSteps![0].systemMessage.systemMessage;
+      const event = afterDispatch(marker, 1, true, restart);
+      event.router.content = desktopHook(variant === 'extra instruction' ? marker + '\nstop' : marker).replaceAll('\n', '\r\n');
+      if (variant === 'tool error') Object.assign(event.plan.tool_calls[0], { is_error: true });
+      if (variant === 'extra call') event.plan.tool_calls.push(event.plan.tool_calls[0]);
+      f.append(...event.rows);
+      expect(f.pre().terminationBehavior).toBe(variant === 'wrapped' ? 'terminate' : undefined);
+    },
+  );
 
   it.each(['CLI', 'desktop', 'restart'])('ends one empty %s parent call, then delivers the saved floor across reuse', async transport => {
     f.storage.saveConfig({ writerModel: 'pro' });
@@ -79,12 +167,14 @@ describe('director after a single MCP dispatch', () => {
 
   it.each(['batch', 'error', 'flagged error', 'unrecognized reply', 'wrong model', 'wrong turn', 'gap', 'changed router',
     'new input', 'new slot', 'unknown notice', 'bad JSON', 'different root', 'stale stamp', 'command',
-    'different writer', 'new job', 'wrong tool', 'changed mode', 'oversize tail'])(
+    'different writer', 'new job', 'wrong tool', 'changed mode', 'oversize tail', 'wrong input hash', 'flagged tool'])(
     'keeps the normal parent invocation for %s', change => {
       const marker = f.dispatch();
       const e = afterDispatch(marker, 1, false, change === 'unknown notice' ? restart + ' changed' : '');
       if (change === 'batch') e.plan.tool_calls.push(e.plan.tool_calls[0]);
       if (change === 'flagged error') Object.assign(e.result, { isError: true });
+      if (change === 'flagged tool') Object.assign(e.plan.tool_calls[0], { isError: true });
+      if (change === 'wrong input hash') f.storage.saveSession({ ...f.storage.getSession(root), lastUserInputHash: 'stale' });
       if (change === 'error') e.result.status = 'ERROR';
       if (change === 'unrecognized reply') e.result.content += ' failed';
       if (change === 'wrong model') e.args.Model = 'flash_lite';
@@ -139,6 +229,7 @@ describe('director after a single MCP dispatch', () => {
     f.append(...afterDispatch(marker).rows);
     f.boot();
     await f.commit();
+    expect(f.pre()).toEqual({});
     expect(f.pre(writer)).toEqual({ terminationBehavior: 'terminate' });
     const receipt = f.pre().injectSteps?.[0]?.systemMessage.systemMessage;
     expect(receipt).toContain('第 #1 楼已保存');

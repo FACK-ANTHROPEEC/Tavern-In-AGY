@@ -2,6 +2,12 @@ import { formatWriterDispatch } from '../core/story-turn-handoff.js';
 import { resolveDirectorWriterModel, type TavernConfig } from '../core/types.js';
 import { ANALYZER_PROMPT_MARKER } from './analyzer-runner.js';
 
+// The desktop transcript can JSON-quote a string argument. Match only the
+// complete command, including when the host echoes it back to the writer.
+export function matchesWriterArgument(actual: unknown, expected: string): boolean {
+  return actual === expected || actual === JSON.stringify(expected);
+}
+
 // Use the same action for the director hint and the check against the host transcript.
 // The writer still gets the complete delta from PreInvocation or story_get_state.
 export function writerAction(config: TavernConfig, turn: string, recipient?: string) {
