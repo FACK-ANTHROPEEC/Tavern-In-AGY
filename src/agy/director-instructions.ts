@@ -1,4 +1,5 @@
 import { formatWriterDispatch } from '../core/story-turn-handoff.js';
+import { formatLeaseRetire } from '../core/writer-lease.js';
 import { resolveDirectorWriterModel, type TavernConfig } from '../core/types.js';
 import { ANALYZER_PROMPT_MARKER } from './analyzer-runner.js';
 
@@ -10,7 +11,7 @@ export function matchesWriterArgument(actual: unknown, expected: string): boolea
 
 // Use the same action for the director hint and the check against the host transcript.
 // The writer still gets the complete delta from PreInvocation or story_get_state.
-export function writerAction(config: TavernConfig, turn: string, recipient?: string) {
+export function writerAction(config: TavernConfig, turn: string, recipient?: string, retire?: string) {
   const name = recipient ? 'send_message' : 'invoke_subagent';
   const args: Record<string, string> = recipient ? {
     Recipient: recipient,
@@ -19,12 +20,13 @@ export function writerAction(config: TavernConfig, turn: string, recipient?: str
     TypeName: 'story-writer', Role: 'Story Turn Writer', Model: resolveDirectorWriterModel(config.writerModel),
     Prompt: formatWriterDispatch(turn, 'mcp_once'),
   };
-  const header = recipient ? '[Story Director · Turn Router · Reuse]' : '[Story Director · Turn Router]';
+  const header = retire ? `[Story Director · Turn Router · Replace] 先 ${formatLeaseRetire('writer', retire)}，再`
+    : recipient ? '[Story Director · Turn Router · Reuse]' : '[Story Director · Turn Router]';
   const params = Object.entries(args).map(([key, value]) => `${key}=${JSON.stringify(value)}`).join(', ');
   const message = `${header} ${name}(${params})` +
     ' 按原参数仅派一次。进度只随派工发一次（如「✍️ 正在落笔喵～」），不展示内部信息。随后静候，勿轮询、追问或关闭写手。' +
     '收到本机保存回执或写手确认后，按待分析标记处理，只回楼号，不复述正文。';
-  return { name, args, message };
+  return { name, args, message, retire };
 }
 
 // The queue owns the dispatch limit. Describe its protocol only when the commit

@@ -26,7 +26,7 @@ function afterDispatch(marker: string, step = 1, desktop = false, notice = '') {
   for (const [, key, value] of marker.matchAll(/(TypeName|Role|Model|Prompt|Recipient|Message)=("(?:[^"\\]|\\.)*")/g)) {
     args[key] = desktop ? value : JSON.parse(value);
   }
-  const call = { name, args };
+  const call: { name: string; args: Record<string, unknown> } = { name, args };
   const body = reuse ? `Message sent to "${writer}".` :
     'Created the following subagent:\n' + JSON.stringify({ conversationId: writer }) +
     '\nThe subagent will send you a message when it has completed its task or requires guidance. There is no need to poll for its response.';
@@ -241,7 +241,43 @@ describe('director after a single MCP dispatch', () => {
     expect(f.shared().pendingAnalyzerQueue?.length).toBeGreaterThan(0);
   });
 
-  it('preserves normal writer retirement', async () => {
+  it.each(['desktop', 'plain', 'wrong writer', 'extra target', 'missing result', 'failed retirement',
+    'failed creation', 'old id', 'out of order', 'wrong action'])('checks both writer replacement results (%s)', async variant => {
+    f.storage.saveConfig({ writerLeaseMaxTurns: 1 });
+    f.dispatch();
+    f.boot();
+    await f.commit();
+    f.pre(writer);
+    f.pre();
+    const desktop = variant !== 'plain';
+    f.append(f.user(11, desktop ? desktopInput('继续') : '继续'));
+    const marker = f.pre(root, '继续').injectSteps![0].systemMessage.systemMessage;
+    expect(marker).toContain('Turn Router · Replace');
+    expect(marker).toContain('ConversationIds=["' + writer + '"]');
+    const e = afterDispatch(marker, 11, desktop, desktop ? restart : '');
+    if (desktop) e.router.content = desktopHook(marker);
+    const ids = [variant === 'wrong writer' ? randomUUID() : writer];
+    if (variant === 'extra target') ids.push(randomUUID());
+    const action = variant === 'wrong action' ? 'list' : 'kill';
+    const retire = { name: 'manage_subagents', args: {
+      Action: desktop ? JSON.stringify(action) : action, ConversationIds: desktop ? JSON.stringify(ids) : ids,
+    } };
+    e.plan.tool_calls.unshift(retire);
+    if (variant === 'out of order') e.plan.tool_calls.reverse();
+    const retired = { ...e.result, content: 'Created At: 10:00\nCompleted At: 10:01\n' +
+      'Successfully killed 1 subagent(s) and their descendants.\nKilled roles: Story Turn Writer' };
+    if (variant === 'failed retirement') retired.content = 'Failed to kill subagent';
+    if (variant === 'failed creation') e.result.content = 'Failed to create subagent';
+    if (variant !== 'old id') e.result.content = e.result.content.replace(writer, randomUUID());
+    e.result.step_index++;
+    f.append(...e.rows.slice(0, -1), retired);
+    if (variant !== 'missing result') f.append(e.result);
+    const success = variant === 'desktop' || variant === 'plain';
+    expect(f.pre().terminationBehavior).toBe(success ? 'terminate' : undefined);
+    expect(f.pre().terminationBehavior).toBeUndefined();
+  });
+
+  it('keeps normal waiting when the planned retirement is missing', async () => {
     f.storage.saveConfig({ writerLeaseMaxTurns: 1 });
     f.dispatch();
     f.boot();

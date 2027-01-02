@@ -426,8 +426,8 @@ export interface SessionRuntime {
   lastDispatchedUserStep?: string;
   /** The RP window expects one verified receipt, scoped to its last dispatched input. */
   mcpOnceTurnId?: string;
-  /** Set only for a single writer action on the current mcpOnceTurnId. */
-  pendingWriterWait?: { storyKey: string; recipient?: string };
+  /** One dispatch on the current mcpOnceTurnId, optionally replacing a spent writer. */
+  pendingWriterWait?: { storyKey: string; recipient?: string; retire?: string };
   /** USER_INPUT step stamp of the latest `/rp` bind so follow-up tool invocations in the same `/rp` turn never rotate activeRpRelayToken */
   lastRpBindStepStamp?: string;
   /** Timestamp (`stagedSidePaneInputAt`) of the side-pane staged input already dispatched by PreInvocation */

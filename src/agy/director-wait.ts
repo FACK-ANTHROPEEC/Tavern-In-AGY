@@ -41,41 +41,60 @@ function restartNotice(row: Record<string, unknown>): boolean {
     'If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>';
 }
 
+function resultBody(row: Record<string, unknown>): string | undefined {
+  if (row.type !== 'GENERIC' || row.source !== 'MODEL' || typeof row.content !== 'string') return;
+  return row.content.replace(/\r\n/g, '\n').replace(/^Created At: [^\n]+\nCompleted At: [^\n]+\n/, '').trim();
+}
+
+function retiredWriter(call: Record<string, unknown>, result: Record<string, unknown>, expected: string): boolean {
+  if (call.name !== 'manage_subagents' || !call.args || typeof call.args !== 'object') return false;
+  const args = call.args as Record<string, unknown>;
+  if (Object.keys(args).length !== 2 || !matchesWriterArgument(args.Action, 'kill')) return false;
+  const ids = typeof args.ConversationIds === 'string' ? JSON.parse(args.ConversationIds) : args.ConversationIds;
+  return Array.isArray(ids) && ids.length === 1 && ids[0] === expected &&
+    resultBody(result) === 'Successfully killed 1 subagent(s) and their descendants.\nKilled roles: Story Turn Writer';
+}
+
 // invocationNum can still be 1 after an asynchronous tool. Require the complete
-// adjacent user → router → single action → success chain instead.
+// adjacent user → router → plan → result(s) chain instead.
 function confirmedChild(path: string, stamp: string, action: ReturnType<typeof writerAction>, input: string, hash: string) {
   const tail = readTailLines(path, 64 * 1024).lines;
-  const rows = tail.slice(-4).map(line => JSON.parse(line));
-  if (rows.length !== 4) return;
-  if (rows[0]?.type === 'SYSTEM_MESSAGE' && tail.length >= 5 && restartNotice(rows[1])) {
-    rows.unshift(JSON.parse(tail[tail.length - 5]));
+  const count = action.retire ? 2 : 1;
+  const size = 3 + count;
+  const rows = tail.slice(-size).map(line => JSON.parse(line));
+  if (rows.length !== size) return;
+  if (rows[0]?.type === 'SYSTEM_MESSAGE' && tail.length > size && restartNotice(rows[1])) {
+    rows.unshift(JSON.parse(tail[tail.length - size - 1]));
   }
+  const planIndex = rows.length - count - 1;
   if (rows.some((row, i) => row?.status !== 'DONE' || row.error || row.isError || row.is_error || !Number.isSafeInteger(row.step_index) ||
-      (i > 0 && row.step_index !== rows[i - 1].step_index + 1) || (i !== rows.length - 2 && row.tool_calls))) return;
+      (i > 0 && row.step_index !== rows[i - 1].step_index + 1) || (i !== planIndex && row.tool_calls))) return;
   const [user, router] = rows;
-  const plan = rows[rows.length - 2], result = rows[rows.length - 1];
+  const plan = rows[planIndex];
   if (user.type !== 'USER_INPUT' || user.source !== 'USER_EXPLICIT' ||
       `${user.step_index}|${user.created_at}` !== stamp || !matchesUser(user.content, input, hash) ||
       router.type !== 'SYSTEM_MESSAGE' || router.source !== 'SYSTEM_SDK' || !matchesRouter(router.content, action.message) ||
       plan.type !== 'PLANNER_RESPONSE' || plan.source !== 'MODEL' ||
-      !Array.isArray(plan.tool_calls) || plan.tool_calls.length !== 1 ||
-      result.type !== 'GENERIC' || result.source !== 'MODEL' || typeof result.content !== 'string') return;
-  // Do not stop a turn carrying a second instruction or a failed tool result.
-  const call = plan.tool_calls[0];
-  if (!call || call.error || call.isError || call.is_error) return;
-  const { name, args } = call;
+      !Array.isArray(plan.tool_calls) || plan.tool_calls.length !== count) return;
+  for (const call of plan.tool_calls) {
+    if (!call || call.error || call.isError || call.is_error) return;
+  }
+  // Only the exact retirement requested by this window can precede creation.
+  if (action.retire && !retiredWriter(plan.tool_calls[0], rows[planIndex + 1], action.retire)) return;
+  const { name, args } = plan.tool_calls[count - 1];
   if (name !== action.name || !args || typeof args !== 'object' || Array.isArray(args) ||
       Object.keys(args).length !== Object.keys(action.args).length) return;
   for (const [key, value] of Object.entries(action.args)) {
     if (!matchesWriterArgument(args[key], value)) return;
   }
-  const body = result.content.replace(/\r\n/g, '\n').replace(/^Created At: [^\n]+\nCompleted At: [^\n]+\n/, '').trim();
+  const body = resultBody(rows[rows.length - 1]);
+  if (!body) return;
   const recipient = action.args.Recipient;
   if (recipient) return body === `Message sent to "${recipient}".` ? recipient : undefined;
   const created = /^Created the following subagent:\n(\{[\s\S]+\})\nThe subagent will send you a message when it has completed its task or requires guidance\. There is no need to poll for its response\.$/.exec(body);
   if (!created) return;
   const id = JSON.parse(created[1]).conversationId;
-  if (typeof id === 'string' && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return id;
+  if (typeof id === 'string' && id !== action.retire && /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(id)) return id;
 }
 
 export function skipDirectorWait(
@@ -90,7 +109,7 @@ export function skipDirectorWait(
     const parent = storage.getSession(root);
     const wait = parent.pendingWriterWait, turn = parent.mcpOnceTurnId;
     if (!parent.rpModeActive || !wait || !turn || !parent.lastDispatchedUserStep) return;
-    const action = writerAction(config, turn, wait.recipient);
+    const action = writerAction(config, turn, wait.recipient, wait.retire);
     const child = confirmedChild(payload.transcriptPath, parent.lastDispatchedUserStep, action, input, parent.lastUserInputHash);
     if (!child || child === root) return;
 

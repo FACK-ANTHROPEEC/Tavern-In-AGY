@@ -736,14 +736,15 @@ export function handlePreInvocation(
       }
     }
 
-    // Only a single, ordinary writer dispatch has an empty follow-up. Keep the
-    // existing router for retirement, planning and outstanding background work.
+    // A replacement needs proof of both retirement and dispatch. Keep the
+    // existing router for planning, planner retirement and background work.
     if (session.mcpOnceTurnId === turnId && payload.rootConversationId === convId &&
-        writerType === 'story-writer' && !retiredWriterLease && !plannerRetireNote && !directorDue &&
+        writerType === 'story-writer' && !plannerRetireNote && !directorDue &&
         !shared.activeAnalyzerJob && !shared.pendingAnalyzerQueue?.length) {
       const recipient = reuseWriter ? existingLease?.conversationId : undefined;
-      const { message } = writerAction(config, turnId, recipient);
-      session.pendingWriterWait = { storyKey: leaseStoryKey, recipient };
+      const retire = retiredWriterLease?.conversationId;
+      const { message } = writerAction(config, turnId, recipient, retire);
+      session.pendingWriterWait = { storyKey: leaseStoryKey, recipient, retire };
       storage.saveSession(session);
       return { injectSteps: [{ systemMessage: { systemMessage: message } }] };
     }
